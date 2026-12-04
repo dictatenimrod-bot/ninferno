@@ -34,8 +34,8 @@ unsigned long long capture_id(cudaStream_t stream) {
 }
 
 std::size_t pieces_for(LinkTransport transport, std::size_t bytes) {
-    // A device-to-device slot has no second copy to overlap with.
-    if (transport == LinkTransport::Local || bytes < kLinkMinimumPipelinedBytes) { return 1; }
+    // A device-to-device slot has no second copy to overlap with, and a peer copy is one hop.
+    if (transport != LinkTransport::StagedHost || bytes < kLinkMinimumPipelinedBytes) { return 1; }
     return kLinkPipelineDepth;
 }
 
@@ -55,6 +55,9 @@ StageLink::StageLink(const DeviceContext& context, std::size_t from_rank, std::s
     to_device_   = context.rank(to_rank).device;
     transport_   = (from_device_ == to_device_ && !options.force_staged)
                        ? LinkTransport::Local
+                   : (options.peer && !options.force_staged &&
+                      context.peer_access(from_rank, to_rank))
+                       ? LinkTransport::Peer
                        : LinkTransport::StagedHost;
     ring_.resize(slots_);
 
@@ -104,7 +107,7 @@ void StageLink::release() noexcept {
         {
             DeviceBinding bind(to_device_);
             for (cudaEvent_t& event : slot.drained) { destroy_event(event); }
-            if (slot.data != nullptr && transport_ == LinkTransport::Local) {
+            if (slot.data != nullptr && transport_ != LinkTransport::StagedHost) {
                 (void)ninfer::free_device_memory(slot.data);
                 slot.data = nullptr;
             }

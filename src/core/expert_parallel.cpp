@@ -6,7 +6,8 @@
 namespace ninfer {
 
 ExpertParallelExchange::ExpertParallelExchange(const DeviceContext& context,
-                                               std::size_t input_bytes, std::size_t part_bytes)
+                                               std::size_t input_bytes, std::size_t part_bytes,
+                                               bool prefer_peer)
     : input_bytes_(input_bytes), part_bytes_(part_bytes) {
     if (context.size() < 2) {
         throw std::invalid_argument("expert parallelism needs at least two ranks");
@@ -19,9 +20,9 @@ ExpertParallelExchange::ExpertParallelExchange(const DeviceContext& context,
     for (std::size_t r = 1; r < context.size(); ++r) {
         Peer& peer = peers_[r];
         peer.down  = std::make_unique<StageLink>(
-            context, 0, r, StageLinkOptions{.slot_bytes = input_bytes, .slots = 2});
+            context, 0, r, StageLinkOptions{.slot_bytes = input_bytes, .slots = 2, .peer = prefer_peer});
         peer.up = std::make_unique<StageLink>(
-            context, r, 0, StageLinkOptions{.slot_bytes = part_bytes, .slots = 2});
+            context, r, 0, StageLinkOptions{.slot_bytes = part_bytes, .slots = 2, .peer = prefer_peer});
         {
             RankBinding bind(context, r);
             peer.input = DeviceBuffer(input_bytes);
@@ -87,9 +88,23 @@ std::vector<void*> ExpertParallelExchange::collect(std::span<const std::size_t> 
     return out;
 }
 
+namespace {
+// The device memory a link's slots hold: pinned host slots cost no device bytes.
+std::size_t link_device_bytes(const StageLink& link) {
+    return link.transport() == LinkTransport::StagedHost ? 0 : link.slots() * link.slot_bytes();
+}
+} // namespace
+
 std::size_t ExpertParallelExchange::device_bytes(std::size_t rank) const {
-    if (rank == 0) { return (peers_.size() - 1) * part_bytes_; }
-    return input_bytes_ + part_bytes_;
+    if (rank == 0) {
+        std::size_t bytes = (peers_.size() - 1) * part_bytes_;
+        for (const Peer& peer : peers_) {
+            if (peer.up) { bytes += link_device_bytes(*peer.up); }
+        }
+        return bytes;
+    }
+    const Peer& peer = peers_.at(rank);
+    return input_bytes_ + part_bytes_ + link_device_bytes(*peer.down);
 }
 
 } // namespace ninfer

@@ -28,8 +28,10 @@ namespace ninfer {
 class ExpertParallelExchange {
 public:
     // `input_bytes` and `part_bytes`: the largest input and part of one call.
+    // `prefer_peer` crosses a pair of devices with peer access by a device-to-device copy instead
+    // of staging through pinned host memory; a pair without peer access stages either way.
     ExpertParallelExchange(const DeviceContext& context, std::size_t input_bytes,
-                           std::size_t part_bytes);
+                           std::size_t part_bytes, bool prefer_peer = false);
     ~ExpertParallelExchange();
 
     ExpertParallelExchange(const ExpertParallelExchange&)            = delete;

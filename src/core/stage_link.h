@@ -45,15 +45,17 @@ namespace ninfer {
 // pass (`wait_filled`, and `recv`'s) pair with the send just issued in that same pass, so they are
 // always legal.
 //
-// Two transports, chosen once from the topology:
+// Three transports, chosen once from the topology:
 //   StagedHost  D2H into a pinned host slot, then H2D on the receiver. Works between any two cards,
 //               peer access or not, and is an ordinary graph node on both sides.
 //   Local       both ranks are the same physical device: a device-to-device copy through a device
 //               slot. Tests set `force_staged` to run the real protocol on one card.
-//
-// No direct peer transport yet: cudaMemcpyPeerAsync cannot be captured, and no card measured so far
-// (2x 3090 and 2x A4000, PCIe) exposes peer access to justify writing one.
-enum class LinkTransport { StagedHost, Local };
+//   Peer        different devices with peer access: the slot is device memory of the receiver and
+//               the payload crosses the link with cudaMemcpyAsync(DeviceToDevice) over UVA, which
+//               runtime captures as an ordinary memcpy node. cudaMemcpyPeerAsync stays out: it
+//               cannot be captured. Falls back to StagedHost without peer access, and `force_staged`
+//               or `peer = false` pins the staged protocol.
+enum class LinkTransport { StagedHost, Local, Peer };
 
 struct StageLinkOptions {
     // Largest payload one slot carries.
@@ -61,6 +63,8 @@ struct StageLinkOptions {
     std::size_t slots      = 2;
     // Use the staged protocol even when both ranks share a physical device.
     bool force_staged = false;
+    // Cross devices with peer access directly instead of staging through pinned host memory.
+    bool peer = false;
 };
 
 // How many pieces an eager transfer is split into so the D2H of one piece overlaps the H2D of the
