@@ -13,7 +13,8 @@ namespace ninfer::ops {
 
 /**
  * Recurrent-depth loop Ops: a loop adapter's low-rank products, its workspace entry and
- * cross-pass mixer, LoopCD-Hidden and LoopCD-Logits (docs/looped-qwen.md, docs/inkling2.md).
+ * cross-pass mixer (over one residual or a hyper-connection stack), LoopCD-Hidden and
+ * LoopCD-Logits (docs/looped-qwen.md, docs/inkling2.md).
  *
  * Shapes follow the Tensor convention (ne[0] fastest). Activations are contiguous BF16 [H, T]
  * (column t is token t). A low-rank down matrix is FP32 [K, R] (row r of the adapter's [R, K] matrix
@@ -44,6 +45,22 @@ inline constexpr std::size_t kLowRankMaximumDowns = 4;
 // another fixed order than a narrower one.
 void lowrank_project(const Tensor& x, std::span<const Tensor> downs, Tensor& u,
                      cudaStream_t stream);
+
+// Where a grouped input keeps its groups' columns (lowrank_project_groups): the groups one after
+// another, [G][T][K] (Groups), or each column's groups together, [T][G][K] (Columns).
+enum class LowRankGroupLayout { Groups, Columns };
+
+// The most groups one grouped product reads.
+inline constexpr std::size_t kLowRankMaximumGroups = 16;
+
+// lowrank_project over G groups of one input, each group through its own down matrix: with x_g
+// group g's [K, T] columns of x (BF16 [K, G T] contiguous, laid out as `layout` says),
+// u[offset_g + r, t] = sum_k A_g[k, r] * x_g[k, t] for one to 16 down matrices A_g FP32 [K, R_g]
+// (sum of R_g = R <= 128), u FP32 [R, T] contiguous (DeepSeek-V4.1's grouped output projection keeps
+// both layouts). No workspace. Column t's values do not depend on the other columns of the call; a
+// call of more than 64 columns sums in another fixed order than a narrower one.
+void lowrank_project_groups(const Tensor& x, LowRankGroupLayout layout,
+                            std::span<const Tensor> downs, Tensor& u, cudaStream_t stream);
 
 // destination[n, t] = bf16(destination[n, t] + sum_r B[r, n] * g[r] * u[rank_offset + r, t]) for
 // B FP32 [R, N] contiguous (R a multiple of four up to 128), u FP32 [>= rank_offset + R, T]
@@ -186,6 +203,93 @@ struct LoopLaneOmega {
 };
 void loop_cd_hidden(Tensor& m, const Tensor& reference, const LoopLaneOmega& omega, bool rms_match,
                     cudaStream_t stream);
+
+/**
+ * The same recurrent-depth steps over a hyper-connection stack (Qwen3.8-Flash-Next's loop adapter,
+ * docs/looped-qwen.md): each column t is one token's S streams of H values, FP32 [W, T] contiguous
+ * with W = S * H and stream s at rows [s H, (s + 1) H). Every norm and RMS reads one stream over
+ * its H values with eps 1e-6 (rms(x) = sqrt(mean(x^2) + 1e-6)), the outputs are FP32 and every
+ * vector (norm weights and gate rows) is FP32 [W]. The oracle evaluates in FP64 from the FP32
+ * inputs; the outputs are compared as FP32 sums.
+ */
+
+// How the stack entry scales its normed state to the anchor: s_hat = ns * rms(a) (ReferenceRms,
+// the anchor's RMS times the unit-RMS state) or ns * rms(a) / rms(ns) (RmsMatch).
+enum class LoopEntryScale { ReferenceRms, RmsMatch };
+
+// Workspace of loop_stack_entry for T in [first, last] with S streams and rank R.
+[[nodiscard]] std::size_t loop_stack_entry_workspace_bytes(std::int32_t streams,
+                                                           std::int32_t rank, std::int32_t first,
+                                                           std::int32_t last);
+
+/**
+ * The stack entry of a recurrent pass. With a = anchor[:, t] and m = previous[:, t], per stream:
+ *
+ *   ns    = m / rms(m) * w_s,   na = a / rms(a) * w_a
+ *   s_hat = ns * rms(a)  (ReferenceRms)   or   ns * rms(a) / rms(ns)  (RmsMatch)
+ *   delta = up^T (down^T [ns; na])         down FP32 [2W, R] over all streams, up FP32 [R, W]
+ *   out   = a + tanh(gs) * (s_hat - a) + gm * delta
+ *
+ * w_s, w_a FP32 [W]; gs and gm gate rows of W. anchor, previous and out are FP32 [W, T]; out may
+ * not alias either input. R is a multiple of four up to 128.
+ */
+void loop_stack_entry(const Tensor& anchor, const Tensor& previous, std::int32_t streams,
+                      const Tensor& state_norm, const Tensor& anchor_norm, const Tensor& down,
+                      const Tensor& up, const LoopGateRow& state_gate, const LoopGateRow& mix_gate,
+                      LoopEntryScale scale, Tensor& out, WorkspaceArena& workspace,
+                      cudaStream_t stream);
+
+// Workspace of loop_stream_entry for T in [first, last] with S streams and rank R.
+[[nodiscard]] std::size_t loop_stream_entry_workspace_bytes(std::int32_t streams,
+                                                            std::int32_t rank, std::int32_t first,
+                                                            std::int32_t last);
+
+/**
+ * The stack entry of an adapter whose streams share one projection (DeepSeek-V4.1's loop adapter,
+ * docs/looped-qwen.md#looped-deepseek-v41). Per stream s of column t, with a and m the anchor's and
+ * previous's H values of the stream:
+ *
+ *   ns    = m / rms(m),   na = a / rms(a)
+ *   s_hat = ns * rms(a)  (ReferenceRms)   or   ns * rms(a) / rms(ns)  (RmsMatch)
+ *   delta = up^T (down^T [ns; na])         down FP32 [2H, R] and up FP32 [R, H], every stream's
+ *   out   = a + tanh(gs) (s_hat - a) + gm delta
+ *
+ * gs and gm are gate rows of W, each stream its own H values. anchor, previous and out are FP32
+ * stacks [W, T]; out may not alias either input. R is a multiple of four up to 128.
+ */
+void loop_stream_entry(const Tensor& anchor, const Tensor& previous, std::int32_t streams,
+                       const Tensor& down, const Tensor& up, const LoopGateRow& state_gate,
+                       const LoopGateRow& mix_gate, LoopEntryScale scale, Tensor& out,
+                       WorkspaceArena& workspace, cudaStream_t stream);
+
+/**
+ * The products of a pass's cross-pass mixers over a stack that all read `previous` (FP32 [W, T]):
+ * with m = previous[:, t] and offset_i = R_0 + ... + R_(i-1),
+ *
+ *   u[offset_i + r, t] = sum_k down_i[k, r] * m[k] * w_i[k] / rms_s(m)     s the stream of k
+ *
+ * down_i FP32 [W, R_i], w_i FP32 [W]; u FP32 [>= sum of R_i, T] contiguous. `stats` is FP32
+ * [>= S T] scratch that holds the streams' 1 / rms(m) until the call completes.
+ */
+void loop_stack_mix_project(const Tensor& previous, std::int32_t streams,
+                            std::span<const LoopMixDown> mixers, Tensor& u, Tensor& stats,
+                            cudaStream_t stream);
+
+// One stack mixer's update from its rank rows of a loop_stack_mix_project u, in place on x (FP32
+// [W, T]): x <- x + kappa * x + gamma * up^T u[rank_offset .. rank_offset + R, t].
+void loop_stack_mix_apply(Tensor& x, const Tensor& u, std::int32_t rank_offset, const Tensor& up,
+                          const LoopGateRow& kappa, const LoopGateRow& gamma, cudaStream_t stream);
+
+/**
+ * LoopCD-Hidden over a stack, in place on m (FP32 [W, T]) against reference (FP32 [W, T]):
+ *
+ *   h = m + omega(t) * (m - reference),   m <- h * rms_g(m) / rms_g(h)  (with `rms_match`)
+ *
+ * where g is the whole column (`groups` 1) or each stream (`groups` S, each of W / S rows).
+ * omega(t) as loop_cd_hidden reads it; a column of omega zero is left exactly as it was.
+ */
+void loop_stack_cd_hidden(Tensor& m, const Tensor& reference, std::int32_t groups,
+                          const LoopLaneOmega& omega, bool rms_match, cudaStream_t stream);
 
 // The workspace of loop_cd_logits for a call of T columns.
 [[nodiscard]] std::size_t loop_cd_logits_workspace_bytes(std::int32_t columns);

@@ -47,7 +47,8 @@ the share of a decode call's host or disk expert misses that CPU threads compute
 Qwen3.8-Flash-Next (`Qwen4ExpForCausalLM`,
 `src/models/qwen4_exp`) is a second, explicit family with its own load, executor and Engine core
 (`runtime/engine/qwen4_exp_core`); it shares the Qwen3.5 frontend and Vision tower, runs up to
-64 requests at once (one batched decode step between prompt chunks), and may keep its routed
+64 requests at once (one batched decode step between prompt chunks), takes a loop adapter as the
+dense family does (its core layers' passes as visits of their own, `docs/looped-qwen.md`), and may keep its routed
 experts off the GPU, in pinned host memory with a device cache of the most used
 ones (`--expert-residency host`) or in the artifact's files, read into a device cache as each layer
 routes to them (`--expert-residency disk`). Its n-gram table is stored in the model's artifact or
@@ -60,6 +61,20 @@ release folders (`text_config.latent_moe`): each text layer's routed experts are
 8 groups (NVFP4, or Q3_K and IQ4_NL) between Q8_0 or Q4_0 group encoders and decoders, which
 `moe_latent_gguf` runs with the family's placements, CPU share and tensor parallelism by whole
 groups.
+Dense Qwen4 (`Qwen4ForCausalLM`, `docs/qwen4-dense.md`) is another form of this family: the same
+blocks with a SwiGLU MLP in every layer and in the MTP block in place of the MoE, hidden 2560 or
+5120, 2 or 4 sparse-attention KV heads and no PLE, converted from its safetensors checkpoint. No
+checkpoint is public; transformers implements it as Qwen4 (`Qwen4ForConditionalGeneration`), and
+its geometry is inferred from third-party code. It has no routed experts (device weights only, no
+CPU share), and several GPUs divide its GDN key heads, sparse-attention KV heads and MLP rows
+(`--tensor-parallel`).
+Qwen4-35B-A3B (`docs/qwen4-35b-a3b.md`) is the Flash-Next architecture at hidden 2048: 16 query
+heads over 2 KV heads, 32 GDN value heads and 256 routed experts of width 512, eight a token, with
+the family's placements, CPU share, MTP, Vision and tensor parallelism. Qwen released it on
+2026-12-03 (`Qwen4MoeForConditionalGeneration`); its published artifacts are conversions of
+Unsloth's GGUFs (`qwen3_8_flash_next_gguf`, the MTP block from the model's GGUF), and its
+safetensors convert with `qwen3_8_flash_next` or, for disk residency and tensor parallelism,
+`qwen3_8_flash_next_q8`.
 Native Qwen MoE, Gemma MoE, Flint and Inkling 2 also support host/disk expert placements, with
 whole-layer device banks beside the optional persistent cache and the same CPU share of decode
 misses.
@@ -97,7 +112,8 @@ share of a decode call's misses from the stored IQ1/IQ2 blocks while the GPU cop
 Engram table is embedded or a separate table artifact (`--ngram-table`), read a row at a time or
 held in RAM. It encodes images with the release's vision tower (the artifact's `vision` component,
 from the release's mmproj and its routing bias of image positions; resident or streamed from pinned
-memory).
+memory), and takes a loop adapter (its core blocks' passes as visits of their own, each with its
+own window latents, `docs/looped-qwen.md`).
 No video, rotation scaling or pipeline stages; several GPUs divide its host or disk experts
 (`--tensor-parallel`, each device its own banks and copies).
 Inkling 2 Mini (`Inkling2ForCausalLM`, the text component of

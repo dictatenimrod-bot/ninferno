@@ -39,7 +39,9 @@ The model runs with up to 64 concurrent requests, a context cache of prompt pref
 output, images and video through its Vision tower (`--vision`, from an artifact converted with the
 tower), and MTP speculative decoding (`--spec mtp`). The three published NInfer models above now
 include Unsloth's shared-Q8_0 MTP block. The upstream GSQ-RCO GGUF sources omit it, so new
-conversions must supply it separately; see [MTP](#mtp-speculative-decoding).
+conversions must supply it separately; see [MTP](#mtp-speculative-decoding). `--loop-adapter`
+attaches Jason Titus's loop adapter, which runs layers 16-31 a second time a token
+([Looped Qwen3.8-Flash-Next](looped-qwen.md#looped-qwen38-flash-next)).
 
 Prompt chunks stage the matrix kernel's tiles through `cp.async` (`gguf_matrix/<format>` and
 `gguf_moe_matrix/<format>`, [device profiles](device-profiles.md#what-is-calibrated)) at every
@@ -162,6 +164,9 @@ its name, `weight_scale_inv` is the dequantization multiplier. Source overrides 
 selected checkpoint's layout, including MTP. Unscaled FP8 banks are refused.
 An FP8 text checkpoint still needs a separate supported table source: IQ4_NL GGUF or HF BF16
 shards. Import of the FP8 checkpoint's own n-gram encoding is not implemented.
+`qwen3_8_flash_next_q8` writes every routed and shared expert, the MTP block's too, as GGUF Q8_0
+banks instead (8.5 bits a weight), which disk residency and tensor parallelism take; the other
+recipe's native expert rows take the device and host placements only.
 
 ```bash
 python3.11 -m tools.convert --model /path/to/HF-BF16-checkpoint \

@@ -216,6 +216,22 @@ NINFER_TEST_LOOP_ADAPTER=$PWD/out/looped-qwen3.8-27b-adapter.ninfer NINFER_TEST_
   ctest --test-dir build -R ninfer_qwen3_5_loop_real_test --output-on-failure
 ```
 
+`ninfer_deepseek_v41_loop_real_test` takes a DeepSeek-V4.1 artifact and a loop adapter overlay
+([Looped DeepSeek-V4.1](../docs/looped-qwen.md#looped-deepseek-v41)), the experts from the
+artifact's files (`NINFER_DEEPSEEK_EXPERTS=host` pins them). It compares tokens and logits exactly:
+one pass and, with `NINFER_DEEPSEEK_LOOP_ZERO` (an overlay with zero entry gates and up matrices),
+two and three passes against the base model; CUDA Graphs against eager execution; a restored
+snapshot, a verification's rows and the exact prefill tail against the runs they stand for; LoopCD
+off against the adapter without it; and through the Engine a prompt with thinking off, alone and
+after a LoopCD state in the context cache:
+
+```bash
+NINFER_DEEPSEEK_ARTIFACT=$PWD/models/DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ1_M-ninfer-v3.ninfer \
+NINFER_DEEPSEEK_ENGRAM_TABLE=$PWD/models/DeepSeek-V4.1-Flash-Engram-IQ4_NL-ninfer-v3.ninfer \
+NINFER_DEEPSEEK_LOOP_ADAPTER=$PWD/models/Looped-DeepSeek-V4.1-Flash-r5a-000300-adapter-ninfer-v3.ninfer \
+  ctest --test-dir build -R ninfer_deepseek_v41_loop_real_test --output-on-failure
+```
+
 Run the 35B-A3B MoE route independently:
 
 ```bash
@@ -296,6 +312,14 @@ and requires the device memory taken after startup (`AUTO_CACHE ... grown_after_
 stay within the 384 MiB the cache leaves free.
 `NINFER_FLASH_NEXT_SAMPLING_ONLY=1` repeats the seeded K=1 request over three sequence slots,
 with and without CUDA graphs, and reports the first differing token's top-logprob records.
+`NINFER_FLASH_NEXT_LOOP_ADAPTER=PATH` runs every mode with a loop adapter overlay
+([Looped Qwen3.8-Flash-Next](../docs/looped-qwen.md#looped-qwen38-flash-next));
+`NINFER_FLASH_NEXT_LOOP_PASSES` and `NINFER_FLASH_NEXT_LOOP_CD_OMEGA` set its passes and LoopCD
+weight. `NINFER_FLASH_NEXT_LOOP_ONLY=1` runs the loop checks alone, comparing tokens and log
+probabilities exactly: one pass against the base model, CUDA Graphs against eager execution, and
+three passes with LoopCD 0.15 against 0, where a prompt with thinking off is unchanged (alone, beside
+a prompt with thinking on in one batch, and after that prompt in the context cache, which it does
+not resume from) and a prompt with thinking on changes.
 On Linux, `ninfer_qwen4_exp_peer_copy_order_test` repeats that workload while delaying alternate
 copies of the first prompt chunk's MTP embeddings from GPU 0 to GPU 1. It checks that the next
 chunk cannot overwrite the source before the peer copy consumes it. The delay fixture assumes

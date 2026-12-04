@@ -89,7 +89,7 @@ means the card calibrates once at its first start.
 
 | | GPU | Memory | Line | Profile | Models run |
 |:-:|---|---:|---|---|---|
-| ✅ | RTX 4090 | 24 GB | GeForce | ✓ | Bonsai 2 and 2.5, Qwen3.8-27B, IQ3_S, Flash-Next, Flint (experts in host memory), DeepSeek-V4.1-Flash (experts in host memory, on disk), Inkling 2 Mini; Swift 1.5 IQ3_S ([field reports](performance/field-reports.md#rtx-4090-qwen-code-with-dflash2)); Qwen3.8-27B UD-Q3_K_XL ([field report](performance/field-reports.md#rtx-4090-llmprobe-hard-suite)); Inkling 2 Mini under WSL2 ([field report](performance/field-reports.md#rtx-4090-wsl2)) |
+| ✅ | RTX 4090 | 24 GB | GeForce | ✓ | Bonsai 2 and 2.5, Qwen3.8-27B, IQ3_S, Flash-Next, Flint (experts in host memory), DeepSeek-V4.1-Flash (experts in host memory, on disk) and its loop adapter, Inkling 2 Mini; Swift 1.5 IQ3_S ([field reports](performance/field-reports.md#rtx-4090-qwen-code-with-dflash2)); Qwen3.8-27B UD-Q3_K_XL ([field report](performance/field-reports.md#rtx-4090-llmprobe-hard-suite)); Inkling 2 Mini under WSL2 ([field report](performance/field-reports.md#rtx-4090-wsl2)) |
 | ✅ | RTX 4090 D | 24 GB | GeForce | | Edge0-145B NVFP4 under Windows on a 48 GB board (experts in host memory; [field report](performance/field-reports.md#rtx-4090-d-and-rtx-5090-edge0-under-windows)) |
 | ✅ | RTX 4080 Super | 16 GB | GeForce | ✓ | Inkling 2 Mini (experts in host memory); UD-Q3_K_XL with DSpark and DFlash2 ([field report](performance/field-reports.md#rtx-4080-super-inkling-2-speculation)) |
 | ✅ | RTX 4080 | 16 GB | GeForce | ✓ | IQ3_S ([field report](performance/field-reports.md#rtx-4080-and-rtx-4090-windows-11)) |
@@ -126,14 +126,14 @@ means the card calibrates once at its first start.
 | ✅ | RTX 3060 | 12 GB | GeForce | ✓ | Bonsai 2, IQ3_S, Flash-Next (experts in host memory, on disk), Inkling 2 Mini (experts in host memory; under WSL2 in a [field report](performance/field-reports.md#rtx-3060-wsl2)) |
 | ⬜ | RTX 3060 | 8 GB | GeForce | the 12 GB card's (28 SMs) | |
 | ⬜ | RTX 3050 | 8 GB | GeForce | ✓ | |
-| ✅ | RTX A6000 | 48 GB | Workstation | ✓ | Flash-Next (experts on the GPU, in host memory, on disk), Inkling 2 Mini |
+| ✅ | RTX A6000 | 48 GB | Workstation | ✓ | Flash-Next (experts on the GPU, in host memory, on disk), Inkling 2 Mini, [Qwen4-35B-A3B](qwen4-35b-a3b.md#checks-on-the-release) |
 | ⬜ | RTX A5500 | 24 GB | Workstation | | |
 | ✅ | RTX A5000 | 24 GB | Workstation | ✓ | Inkling 2 Mini |
 | ✅ | RTX A4500 | 20 GB | Workstation | ✓ | Inkling 2 Mini |
 | ✅ | RTX A4000 | 16 GB | Workstation | ✓ | Qwen3.8-27B NVFP4 and groupwise, with tensor parallelism over two and four cards; Inkling 2 Mini (experts in host memory) |
 | ⬜ | RTX A2000 | 12 GB | Workstation | ✓ | |
 | ⬜ | RTX A1000 | 8 GB | Workstation | | |
-| ✅ | A40 | 48 GB | Data center | ✓ | Flint; Edge0-145B and Edge0-120B (experts on the GPU, in host memory, on disk; two tensor-parallel ranks on one card); Inkling 2 Mini |
+| ✅ | A40 | 48 GB | Data center | ✓ | Flint; Edge0-145B and Edge0-120B (experts on the GPU, in host memory, on disk; two tensor-parallel ranks on one card); Inkling 2 Mini; Qwen3.8-Flash-Next UD-IQ2_XS with its loop adapter (experts in host memory, on disk, on the GPU over two cards) |
 | ⬜ | A10 | 24 GB | Data center | ✓ | |
 | ⬜ | A10G | 24 GB | Data center | | |
 | ⬜ | A16 | 16 GB per GPU | Data center | | |

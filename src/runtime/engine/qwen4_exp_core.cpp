@@ -49,6 +49,7 @@
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <mutex>
@@ -104,12 +105,13 @@ bool request_error(const std::exception_ptr& error) {
 // with the same units; the context cache stores them beside the tokens (16 bytes each on disk).
 using MediaMark = ContextMediaMark;
 
-// An image's n-gram context and whether the drafter followed its state cross a record beside its
-// position.
+// An image's n-gram context, whether the drafter followed its state and whether it ran without the
+// loop adapter's LoopCD-Hidden cross a record beside its position.
 struct FlashNextImageHeader {
     static void write(const models::qwen4_exp::SequenceImage& header,
                       std::vector<std::byte>& extra) {
-        const std::uint32_t follows = header.drafter_follows ? 1U : 0U;
+        const std::uint32_t follows =
+            (header.drafter_follows ? 1U : 0U) | (header.loop_cd_off ? 2U : 0U);
         const auto& previous        = header.context.previous;
         extra.resize(4 + 4 * previous.size());
         std::memcpy(extra.data(), &follows, 4);
@@ -120,7 +122,9 @@ struct FlashNextImageHeader {
         if (extra.size() < 4 || extra.size() % 4 != 0) { return false; }
         std::uint32_t follows = 0;
         std::memcpy(&follows, extra.data(), 4);
-        header.drafter_follows = follows != 0;
+        if (follows > 3) { return false; }
+        header.drafter_follows = (follows & 1U) != 0;
+        header.loop_cd_off     = (follows & 2U) != 0;
         header.context.previous.resize((extra.size() - 4) / 4);
         std::memcpy(header.context.previous.data(), extra.data() + 4, extra.size() - 4);
         return true;
@@ -168,20 +172,46 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     if (options.max_context == 0) {
         throw std::invalid_argument("Engine max_context must be nonzero");
     }
+    StartupPhaseScope inspect(options.startup_observer, StartupPhase::ArtifactInspect);
+    // A loop adapter overlay joins the artifact's directory: its `loop` component replaces the
+    // artifact's (artifact::Reader).
+    std::vector<std::filesystem::path> overlays;
+    if (!options.loop_depth.adapter.empty()) { overlays.push_back(options.loop_depth.adapter); }
+    const artifact::Reader reader(options.artifact_path, overlays);
+    const auto text = models::qwen4_exp::parse_text_config(reader.directory(), options.loop_depth);
+    // Qwen3.8-Flash-Next, Qwen4-35B-A3B or dense Qwen4, in messages.
+    const std::string family = models::qwen4_exp::family_name(text);
     if (options.prefill_stall_budget_ms != 0) {
-        throw std::invalid_argument("Qwen3.8-Flash-Next sizes its own prefill steps; --prefill-stall-budget-ms "
-                                    "applies to Qwen3.5-family models");
+        throw std::invalid_argument(family + " sizes its own prefill steps; "
+                                    "--prefill-stall-budget-ms applies to Qwen3.5-family models");
     }
     if (options.enable_vision && options.vision_residency != VisionResidency::Resident) {
-        throw std::invalid_argument(
-            "Qwen3.8-Flash-Next runs its Vision tower resident on the device only");
+        throw std::invalid_argument(family + " runs its Vision tower resident on the device only");
+    }
+    if (text.dense() && options.expert_residency != ExpertResidency::Device) {
+        throw std::invalid_argument("dense Qwen4 has no routed experts: --expert-residency "
+                                    "host and disk apply to MoE models");
+    }
+    if (text.dense() && (options.expert_cache_bytes ||
+                         options.hybrid_experts.dma_share ||
+                         options.hybrid_experts.host_bytes ||
+                         options.hybrid_experts.cpu_threads != 0 ||
+                         options.hybrid_experts.mapped_misses ||
+                         options.hybrid_experts.tail_skip_rank != 0 ||
+                         options.hybrid_experts.prefill_buffers != 0 ||
+                         options.hybrid_experts.adaptive_cache ||
+                         options.hybrid_experts.route_bias != 0 ||
+                         !options.hybrid_experts.routing_profile.empty() ||
+                         !options.hybrid_experts.record_profile.empty())) {
+        throw std::invalid_argument("dense Qwen4 has no routed experts: the expert cache, CPU "
+                                    "share, miss, route bias and profile options apply to MoE "
+                                    "models");
     }
     const SpeculativeOptions& speculative = options.speculative;
     if (speculative.backend == SpeculativeBackend::DFlash ||
         speculative.backend == SpeculativeBackend::DSpark) {
-        throw std::invalid_argument("Qwen3.8-Flash-Next drafts with its MTP block (--spec mtp), "
-                                    "its DFlash2 drafter (--spec dflash2) or a DSpine drafter "
-                                    "(--spec dspine)");
+        throw std::invalid_argument(family + " drafts with its MTP block (--spec mtp), its DFlash2 "
+                                    "drafter (--spec dflash2) or a DSpine drafter (--spec dspine)");
     }
     const bool mtp     = speculative.backend == SpeculativeBackend::Mtp;
     const bool dflash2 = speculative.backend == SpeculativeBackend::DFlash2;
@@ -199,7 +229,7 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     // MTP verifies at most kMaximumSpeculativeRows sequences at once and steps the rest plainly;
     // a block drafter keeps a slot of its own for every sequence.
     if ((dflash2 || dspine) && options.max_concurrency > kMaximumSpeculativeRows) {
-        throw std::invalid_argument("Qwen3.8-Flash-Next's DFlash2 and DSpine drafters run at most " +
+        throw std::invalid_argument(family + "'s DFlash2 and DSpine drafters run at most " +
                                     std::to_string(kMaximumSpeculativeRows) +
                                     " requests at once; --spec mtp drafts past that");
     }
@@ -211,13 +241,12 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
                                     "predicts blocks of 8 positions");
     }
     if (!drafts && speculative.ngram_draft_tokens != 0) {
-        throw std::invalid_argument("n-gram copy proposals are not available for "
-                                    "Qwen3.8-Flash-Next");
+        throw std::invalid_argument("n-gram copy proposals are not available for " + family);
     }
     if (speculative.mtp_attention_window.value_or(0) != 0 ||
         speculative.proposal_head == ProposalHead::Optimized || speculative.ngram_archive_bytes != 0) {
-        throw std::invalid_argument("Qwen3.8-Flash-Next's MTP drafting has no "
-                                    "--mtp-attention-window, --lm-head-draft or n-gram archive");
+        throw std::invalid_argument(family + "'s MTP drafting has no --mtp-attention-window, "
+                                    "--lm-head-draft or n-gram archive");
     }
     if (speculative.lookup_ngram != 0 && !drafts) {
         throw std::invalid_argument("--lookup-ngram requires --spec mtp, dflash2 or dspine");
@@ -226,8 +255,8 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
         throw std::invalid_argument("--adaptive-mtp requires --spec mtp");
     }
     if (options.context_cache.disk_kv_directstorage) {
-        throw std::invalid_argument(
-            "Qwen3.8-Flash-Next's context cache reads its disk tier without DirectStorage");
+        throw std::invalid_argument(family +
+                                    "'s context cache reads its disk tier without DirectStorage");
     }
     const NgramTableOptions& table = options.ngram_table;
     const NgramTableOptions defaults;
@@ -250,16 +279,13 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     if (table.io_depth == 0 || table.io_depth > 1024) {
         throw std::invalid_argument("--ngram-io-depth takes 1..1024 reads");
     }
-    StartupPhaseScope inspect(options.startup_observer, StartupPhase::ArtifactInspect);
-    const artifact::Reader reader(options.artifact_path);
-    const auto text =
-        models::qwen4_exp::parse_text_config(reader.directory().component("text").config);
     const bool has_ple = !text.ple_layers.empty();
     if (!has_ple &&
         (!table.path.empty() || table.residency != defaults.residency || table.io != defaults.io ||
          table.ram_budget_bytes || !table.hot_profile.empty() || table.lock ||
          table.io_depth != defaults.io_depth)) {
-        throw std::invalid_argument("n-gram table options do not apply to a slice without PLE layers");
+        throw std::invalid_argument(
+            "n-gram table options do not apply to a model or slice without PLE layers");
     }
     // The n-gram table, and the hot-row profile of a ram-hot table, are located before anything
     // else starts, so a model without them fails at once.
@@ -280,10 +306,10 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
             ngram->table_format != ngram->model_format) {
             publish_diagnostic(
                 options.diagnostic_observer, DiagnosticLevel::Warning,
-                "Qwen3.8-Flash-Next: n-gram table %s, sha256 %.16s..., in place of the %s table "
-                "the model names, sha256 %.16s...; its hash constants and geometry match the "
-                "model's, its values are not checked",
-                ngram->table_format.c_str(), ngram->table_digest.c_str(),
+                "%s: n-gram table %s, sha256 %.16s..., in place of the %s table the model "
+                "names, sha256 %.16s...; its hash constants and geometry match the model's, its "
+                "values are not checked",
+                family.c_str(), ngram->table_format.c_str(), ngram->table_digest.c_str(),
                 ngram->model_format.c_str(), ngram->model_digest.c_str());
         }
         if (table.residency == NgramResidency::RamHot) {
@@ -313,9 +339,11 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     load.vision       = options.enable_vision;
     load.mtp          = mtp;
     load.dflash2      = dflash2;
+    load.loop_depth   = options.loop_depth;
     if (dspine) { load.dspine = speculative.draft_model; }
-    // Tensor parallelism: every layer's mixer heads, routed experts and shared expert divided over
-    // the devices, and the head's rows; the MTP block, the DFlash2 drafter and Vision on the first.
+    // Tensor parallelism: every layer's mixer heads, routed experts and shared expert (dense Qwen4:
+    // MLP rows) divided over the devices, and the head's rows; the MTP block, the DFlash2 drafter
+    // and Vision on the first.
     // Without --tensor-split each device takes a share of its speed that fits beside what it holds.
     if (options.tensor_parallel) {
         load.tensor_split = options.tensor_split;
@@ -341,12 +369,16 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
         .model    = nullptr,
         .frontend = models::qwen3_5::make_frontend(
             model->resources(), {.chat_template_path      = options.chat_template_path,
-                                 .architecture            = models::Architecture::Qwen4Exp,
+                                 .architecture            = text.dense()
+                                                                ? models::Architecture::Qwen4
+                                                                : models::Architecture::Qwen4Exp,
                                  .vision_enabled          = options.enable_vision,
                                  .max_context             = options.max_context,
                                  .media_cache_bytes       = options.media_cache_bytes,
                                  .media_live_bytes        = options.media_live_bytes,
-                                 .thinking_budget_message = options.thinking_budget_message}),
+                                 .thinking_budget_message = options.thinking_budget_message,
+                                 .loop_cd = text.loop && text.loop->looping() &&
+                                            text.loop->cd_omega != 0}),
         .executor = nullptr,
         .capacity = options.max_context});
     frontend_phase.complete();
@@ -462,18 +494,36 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
                        std::to_string(stored.files_bytes >> 20) + " MiB)" +
                        pinned_block_end_note(stored) + ", read as disk experts";
     }
+    const std::string mlp_place = text.dense() ? "dense MLP" : "experts in " + expert_place;
     publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
-                       "Qwen3.8-Flash-Next: %zu stage(s), prompt chunks of %u tokens, experts in "
-                       "%s, n-gram table %s, state %.0f MiB, workspace %.0f MiB, expert "
-                       "cache %.0f MiB, CUDA Graphs %.0f MiB",
-                       model->stages().stages(), executor.prefill_chunk, expert_place.c_str(),
+                       "%s: %zu stage(s), prompt chunks of %u tokens, %s, n-gram table %s, state "
+                       "%.0f MiB, workspace %.0f MiB, expert cache %.0f MiB, CUDA Graphs %.0f MiB",
+                       family.c_str(), model->stages().stages(), executor.prefill_chunk,
+                       mlp_place.c_str(),
                        table_place.c_str(),
                        double(instance->executor->memory().state_bytes) / 1048576.0,
                        double(instance->executor->memory().workspace_bytes) / 1048576.0,
                        double(instance->executor->memory().expert_cache_bytes) / 1048576.0,
                        double(instance->executor->graph_bytes()) / 1048576.0);
+    if (const auto& loop = model->config().loop) {
+        std::string contrast;
+        if (loop->looping() && loop->cd_omega != 0) {
+            char line[160];
+            std::snprintf(line, sizeof(line),
+                          ", LoopCD-Hidden with omega %g against pass %u (off for prompts with "
+                          "thinking off)",
+                          double(loop->cd_omega),
+                          loop->cd_reference_first && loop->passes >= 3 ? 1U : loop->passes - 1);
+            contrast = line;
+        }
+        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
+                           "Qwen3.8-Flash-Next: loop adapter, core layers %u-%u in %u pass(es), "
+                           "%zu layer visits a token%s",
+                           loop->core_begin, loop->core_end - 1, loop->passes,
+                           loop->visits.size(), contrast.c_str());
+    }
     if (model->tensor_parallel()) {
-        std::string keys, kv, experts, shared, head;
+        std::string keys, kv, experts, shared, rows, head;
         const auto range = [](std::string& out, std::size_t rank, std::uint64_t begin,
                               std::uint64_t end) {
             out += (rank == 0 ? "" : ", ") +
@@ -487,24 +537,32 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
             range(kv, rank, share.kv_head_begin, share.kv_head_end);
             range(experts, rank, share.expert_begin, share.expert_end);
             range(shared, rank, share.shared_begin, share.shared_end);
+            range(rows, rank, share.ffn_begin, share.ffn_end);
             range(head, rank, head_rows.at(rank), head_rows.at(rank + 1));
         }
-        publish_diagnostic(
-            options.diagnostic_observer, DiagnosticLevel::Info,
-            "Qwen3.8-Flash-Next: tensor parallelism, by device Gated DeltaNet key "
-            "heads %s, sparse-attention KV heads %s, %s %s, shared-expert "
-            "middle %s, head rows %s",
-            keys.c_str(), kv.c_str(),
-            model->config().latent_moe
-                ? "latent groups cut in each layer nearest the routed experts' shares"
-                : "routed experts",
-            experts.c_str(), shared.c_str(), head.c_str());
+        if (text.dense()) {
+            publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
+                               "dense Qwen4: tensor parallelism, by device Gated DeltaNet key "
+                               "heads %s, sparse-attention KV heads %s, MLP rows %s, head rows %s",
+                               keys.c_str(), kv.c_str(), rows.c_str(), head.c_str());
+        } else {
+            publish_diagnostic(
+                options.diagnostic_observer, DiagnosticLevel::Info,
+                "Qwen3.8-Flash-Next: tensor parallelism, by device Gated DeltaNet key "
+                "heads %s, sparse-attention KV heads %s, %s %s, shared-expert "
+                "middle %s, head rows %s",
+                keys.c_str(), kv.c_str(),
+                model->config().latent_moe
+                    ? "latent groups cut in each layer nearest the routed experts' shares"
+                    : "routed experts",
+                experts.c_str(), shared.c_str(), head.c_str());
+        }
     }
     if (const auto memory = instance->executor->memory(); memory.streamed_kv) {
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
-                           "Qwen3.8-Flash-Next: sparse-attention KV in pinned host memory "
-                           "(%.0f MiB), %.0f MiB of its blocks on the device",
-                           double(memory.host_kv_bytes) / 1048576.0,
+                           "%s: sparse-attention KV in pinned host memory (%.0f MiB), %.0f MiB "
+                           "of its blocks on the device",
+                           family.c_str(), double(memory.host_kv_bytes) / 1048576.0,
                            double(memory.kv_bytes) / 1048576.0);
     }
     if (const std::string cpu = instance->executor->expert_cpu_description(); !cpu.empty()) {
@@ -518,33 +576,37 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     }
     if (drafts) {
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
-                           "Qwen3.8-Flash-Next: %s speculative decoding, %u drafts a round",
+                           "%s: %s speculative decoding, %u drafts a round", family.c_str(),
                            dflash2 ? "DFlash2" : (dspine ? "DSpine" : "MTP"),
                            speculative.draft_tokens);
         if (speculative.ngram_draft_tokens != 0) {
             publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
-                               "Qwen3.8-Flash-Next drafts with its %s only; n-gram copy "
-                               "proposals (--ngram-draft-tokens) are not available for it",
-                               dflash2 ? "DFlash2 drafter"
+                               "%s drafts with its %s only; n-gram copy proposals "
+                               "(--ngram-draft-tokens) are not available for it",
+                               family.c_str(), dflash2 ? "DFlash2 drafter"
                                        : (dspine ? "DSpine drafter" : "MTP block"));
         }
     }
     if (executor.rope_yarn.active()) {
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
-                           "Qwen3.8-Flash-Next: YaRN at factor %.4g past the native %u positions",
-                           double(executor.rope_yarn.factor), executor.rope_yarn.native_context);
+                           "%s: YaRN at factor %.4g past the native %u positions",
+                           family.c_str(), double(executor.rope_yarn.factor),
+                           executor.rope_yarn.native_context);
     }
     if (table.disabled && has_ple) {
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Warning,
-                           "Qwen3.8-Flash-Next runs WITHOUT its n-gram table (--no-ngram-table): "
-                           "a non-standard experimental mode. The model was trained with the "
-                           "table and degrades badly without it (WikiText-2 perplexity 2.66 -> "
-                           "5.01 on GSQ-RCO Q2_0); use it only for experiments");
+                           "%s runs WITHOUT its n-gram table (--no-ngram-table): a non-standard "
+                           "experimental mode. The model was trained with the table and "
+                           "degrades badly without it (Qwen3.8-Flash-Next's WikiText-2 "
+                           "perplexity 2.66 -> 5.01 on GSQ-RCO Q2_0); use it only for "
+                           "experiments",
+                           family.c_str());
     }
 
     ConstructedQwen4Exp out;
     const auto& stats     = model->storage_stats();
-    out.load.architecture = std::string(models::architecture_name(models::Architecture::Qwen4Exp));
+    out.load.architecture = std::string(models::architecture_name(
+        text.dense() ? models::Architecture::Qwen4 : models::Architecture::Qwen4Exp));
     out.load.model_name   = model->info().name;
     out.load.prefill_signature = "qwen4_exp";
     std::set<std::string> formats;
@@ -624,6 +686,9 @@ struct Qwen4ExpCore::Request {
     // CacheRetentionHint::Disposable: no request continues where this one ends (a decision read),
     // so the store keeps no image of its end.
     bool disposable = false;
+    // A chat prompt with thinking off runs without the loop adapter's LoopCD-Hidden
+    // (PreparedPromptData::loop_cd_off); it resumes only from states computed so.
+    bool loop_cd_off = false;
     // Engine::submit_branches: the prompt is the branches' shared prefix, and once it is in, each
     // branch runs from the snapshot at its end and its first token is read. branch_fed counts the
     // current branch's tokens fed, branch_results the branches read; the first branch's token and
@@ -726,6 +791,7 @@ struct Qwen4ExpCore::Impl {
         std::uint32_t position                   = 0;
         std::uint32_t slot                       = 0;
         bool counts                              = false;
+        bool exempt_penalties                    = false;
         bool logprobs                            = false;
         const std::uint32_t* mask                = nullptr; // a grammar's next-token mask
         // The typed readout's token ids, on a request's first generated token only.
@@ -951,7 +1017,7 @@ struct Qwen4ExpCore::Impl {
         i.executor->set_span_progress(
             [this](std::uint32_t done, std::uint32_t layers) { count_span(done, layers); });
         worker = std::thread([this] {
-            const DeviceWaitWatch watched(device, "Qwen3.8-Flash-Next worker");
+            const DeviceWaitWatch watched(device, "Qwen4-family worker");
             device.bind_to_current_thread();
             loop();
         });
@@ -1381,7 +1447,10 @@ struct Qwen4ExpCore::Impl {
     }
 
     [[nodiscard]] std::uint32_t reuse(const Slot& slot, const Request& prompt) const {
-        if (!reuse_prefixes) { return 0; }
+        const auto s = static_cast<std::uint32_t>(&slot - slots.data());
+        if (!reuse_prefixes || instance.executor->loop_cd_off(s) != prompt.loop_cd_off) {
+            return 0;
+        }
         return std::max(prefix_reuse(slot.fed, slot.media, prompt),
                         prefix_reuse(slot.anchor, slot.anchor_media, prompt));
     }
@@ -1391,7 +1460,8 @@ struct Qwen4ExpCore::Impl {
     // The disk tier's directory for this model and execution profile: an image holds the KV in its
     // storage format and the drafter's state (the MTP block's, or the DFlash2 or DSpine ring
     // lane's) only when it runs. Verify width changes reductions; disabling PLE changes every layer's
-    // recurrent/KV state. Each needs its own store.
+    // recurrent/KV state; a loop adapter (in the artifact identity, an overlay's included) changes
+    // them with its passes and LoopCD-Hidden's weight and reference. Each needs its own store.
     [[nodiscard]] std::string profile_name(const EngineOptions& options) const {
         std::string id;
         for (const std::byte b : instance.model->info().artifact_id) {
@@ -1399,7 +1469,13 @@ struct Qwen4ExpCore::Impl {
             std::snprintf(hex, sizeof(hex), "%02x", std::to_integer<unsigned>(b));
             id += hex;
         }
-        return "qwen4_exp-image2-" + id + "-kv" +
+        std::string loop;
+        if (const auto& run = instance.model->config().loop; run && run->looping()) {
+            loop = "-loop" + std::to_string(run->passes) + "-cd" +
+                   std::to_string(std::bit_cast<std::uint32_t>(run->cd_omega)) +
+                   (run->cd_reference_first ? "f" : "p");
+        }
+        return "qwen4_exp-image2-" + id + loop + "-kv" +
                std::to_string(static_cast<int>(options.kv_cache)) +
                (options.speculative.backend == SpeculativeBackend::DFlash2 ? "-dflash2" : "") +
                (instance.model->dspine() != nullptr
@@ -1422,6 +1498,7 @@ struct Qwen4ExpCore::Impl {
     find_stored(const Request& prompt, bool drafting, bool whole) const {
         return store.best([&](const Store::Image& image) -> std::uint32_t {
             if (drafting && !image.header.drafter_follows) { return 0; }
+            if (image.header.loop_cd_off != prompt.loop_cd_off) { return 0; }
             return prefix_reuse(image.tokens, image.media, prompt, whole);
         });
     }
@@ -1576,10 +1653,14 @@ struct Qwen4ExpCore::Impl {
             // prompt passes skip the block (stop_drafting).
             const bool drafting          = drafts_for(r);
             const bool whole             = r.branches != nullptr;
+            // The sequence's states ran with LoopCD-Hidden on or off, as the prompt runs.
+            const bool same_cd = executor.loop_cd_off(s) == r.loop_cd_off;
             const std::uint32_t live =
-                drafting && !executor.can_draft(s) ? 0 : prefix_reuse(slot.fed, slot.media, r, whole);
+                (drafting && !executor.can_draft(s)) || !same_cd
+                    ? 0
+                    : prefix_reuse(slot.fed, slot.media, r, whole);
             const std::uint32_t anchored =
-                drafting && !slot.snapshot.drafter_follows
+                (drafting && !slot.snapshot.drafter_follows) || !same_cd
                     ? 0
                     : prefix_reuse(slot.anchor, slot.anchor_media, r, whole);
             const auto [image, from_store] = find_stored(r, drafting, whole);
@@ -1616,6 +1697,7 @@ struct Qwen4ExpCore::Impl {
             // The snapshot's prefix is about to be overwritten.
             forget(slot);
         }
+        executor.set_loop_cd(s, !r.loop_cd_off);
         slot.request     = request;
         slot.hold_tokens = 0;
         slot.last_used   = ++use_clock;
@@ -1857,8 +1939,10 @@ struct Qwen4ExpCore::Impl {
             config.top_k             = row.params->top_k;
             config.top_p             = row.params->top_p;
             config.min_p             = row.params->min_p;
-            config.presence_penalty  = row.params->presence_penalty;
-            config.frequency_penalty = row.params->frequency_penalty;
+            config.presence_penalty =
+                row.exempt_penalties ? 0.0F : row.params->presence_penalty;
+            config.frequency_penalty =
+                row.exempt_penalties ? 0.0F : row.params->frequency_penalty;
             config.seed              = row.params->seed;
             config.draw              = row.params->gumbel ? ops::kSampleDrawGumbel
                                                           : ops::kSampleDrawInverseCdf;
@@ -1986,10 +2070,11 @@ struct Qwen4ExpCore::Impl {
             r.post_thinking = true;
         }
         return SampleRow{.params = r.post_thinking ? &*exec.post_thinking_sampling : &exec.sampling,
-                         .position = r.position,
-                         .slot     = r.slot,
-                         .counts   = r.penalties,
-                         .logprobs = exec.logprobs,
+                         .position         = r.position,
+                         .slot             = r.slot,
+                         .counts           = r.penalties,
+                         .exempt_penalties = r.output.in_tool_call(),
+                         .logprobs         = exec.logprobs,
                          .mask     = r.mask ? r.mask->masks() : nullptr,
                          .readout  = exec.logprobs && !exec.readout_tokens.empty() &&
                                              r.first_token == Clock::time_point{}
@@ -2688,7 +2773,7 @@ struct Qwen4ExpCore::Impl {
         r.hold_wanted = false;
         if (slot.fed.size() > back_to) {
             if (r.words_wanted || slot.hold_tokens != back_to) {
-                throw std::logic_error("Qwen3.8-Flash-Next kept no state at a banned word's hold");
+                throw std::logic_error("Qwen4-family core kept no state at a banned word's hold");
             }
             executor.restore(r.slot, slot.hold);
             r.position -= static_cast<std::uint32_t>(slot.fed.size() - back_to);
@@ -3237,8 +3322,10 @@ struct Qwen4ExpCore::Impl {
             config.top_k             = row.params->top_k;
             config.top_p             = row.params->top_p;
             config.min_p             = row.params->min_p;
-            config.presence_penalty  = row.params->presence_penalty;
-            config.frequency_penalty = row.params->frequency_penalty;
+            config.presence_penalty =
+                row.exempt_penalties ? 0.0F : row.params->presence_penalty;
+            config.frequency_penalty =
+                row.exempt_penalties ? 0.0F : row.params->frequency_penalty;
             config.seed              = row.params->seed;
             config.draw              = row.params->gumbel ? ops::kSampleDrawGumbel
                                                           : ops::kSampleDrawInverseCdf;
@@ -3358,7 +3445,8 @@ struct Qwen4ExpCore::Impl {
             const std::int32_t drafts_n   = host[b * w + b + j];
             const std::int32_t* run       = host + j * w;
             if (licensed_n < 1 || licensed_n > columns) {
-                throw std::runtime_error("Qwen3.8-Flash-Next verification returned an invalid licensed run");
+                throw std::runtime_error(
+                    "Qwen4-family verification returned an invalid licensed run");
             }
             // Non-finite logits (the sampler's marker) or an id outside the vocabulary in the run:
             // this request ends, the round's other rows commit.
@@ -3490,6 +3578,8 @@ struct Qwen4ExpCore::Impl {
         // Logits for position p predict token p + 1; the executor keeps at most 512 logit rows.
         const std::uint32_t chunk = std::min<std::uint32_t>(executor.options().prefill_chunk, 512);
         executor.reset(0);
+        // Scoring reads the model as a completion runs it, LoopCD-Hidden on.
+        executor.set_loop_cd(0, true);
         forget(slots[0]);
         std::vector<float> out;
         out.reserve(n - first_target);
@@ -3723,7 +3813,8 @@ Qwen4ExpCore::make_request(GroupMember& member, std::optional<std::uint32_t>& bu
         }
         std::sort(request->media.begin(), request->media.end(),
                   [](const MediaMark& a, const MediaMark& b) { return a.begin < b.begin; });
-        request->reusable = identity.reusable;
+        request->reusable    = identity.reusable;
+        request->loop_cd_off = data.loop_cd_off;
         request->anchor_at   = prompt_n;
         if (identity.rewrite_checkpoint &&
             identity.rewrite_checkpoint->kind ==
@@ -3878,7 +3969,7 @@ std::vector<float> Qwen4ExpCore::score(models::qwen3_5::PreparedPrompt prompt,
             throw RequestError(RequestErrorKind::Unavailable, "inference engine is unavailable");
         }
         if (impl_->outstanding != 0) {
-            throw std::logic_error("score requires an idle Qwen3.8-Flash-Next Engine");
+            throw std::logic_error("score requires an idle Qwen4-family Engine");
         }
         ++impl_->outstanding;
     }
@@ -3892,7 +3983,7 @@ std::vector<float> Qwen4ExpCore::score(models::qwen3_5::PreparedPrompt prompt,
         }
     } release{*impl_};
 
-    const DeviceWaitWatch watched(impl_->device, "Qwen3.8-Flash-Next scoring caller");
+    const DeviceWaitWatch watched(impl_->device, "Qwen4-family scoring caller");
     impl_->device.bind_to_current_thread();
     return impl_->score(tokens, first_target);
 }

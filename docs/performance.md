@@ -29,11 +29,11 @@ drafts with the tokens committed per verify round in brackets.
 | RTX 5090 | 32 GB | `120a` | 575 W; 450 W for IQ3_S; 600 W boards for Flash-Next | [reference](performance/reference-2026-09.md), [Flash-Next](qwen3-8-flash-next.md#measurements), [GGUF](gguf.md#measurements), [Flint](flint.md#measurements), [DeepSeek](deepseek-v41.md#measurements), [GGUF across cards](performance/gguf-cards-2026-11.md), [Bonsai 2.5](performance/bonsai-2-5-2026-11.md) |
 | RTX 5070 Ti | 16 GB | `120a` | 300 W | [field report](performance/field-reports.md#rtx-5070-ti-windows-11) |
 | RTX 5060 Ti, one, two and four | 16 GB each | `120a` | 180 W | [field report](performance/field-reports.md#rtx-5060-ti-two-and-four-cards), [GGUF across cards](performance/gguf-cards-2026-11.md) |
-| RTX 4090 | 24 GB | `89` | 450 W; 500 W boards for Flint | [reference](performance/reference-2026-09.md), [Flash-Next](qwen3-8-flash-next.md#measurements), [GGUF](gguf.md#measurements), [Flint](flint.md#measurements), [DeepSeek](deepseek-v41.md#measurements), [field reports](performance/field-reports.md), [GGUF across cards](performance/gguf-cards-2026-11.md), [Bonsai 2.5](performance/bonsai-2-5-2026-11.md) |
+| RTX 4090 | 24 GB | `89` | 450 W; 500 W boards for Flint | [reference](performance/reference-2026-09.md), [Flash-Next](qwen3-8-flash-next.md#measurements), [GGUF](gguf.md#measurements), [Flint](flint.md#measurements), [DeepSeek](deepseek-v41.md#measurements), [Looped DeepSeek](looped-qwen.md#deepseek-v41-measurements), [field reports](performance/field-reports.md), [GGUF across cards](performance/gguf-cards-2026-11.md), [Bonsai 2.5](performance/bonsai-2-5-2026-11.md) |
 | L40S | 48 GB | `89` | 350 W | [Flash-Next](qwen3-8-flash-next.md#measurements), [GGUF across cards](performance/gguf-cards-2026-11.md) |
 | A100-SXM4-80GB, A100-SXM4-40GB | 80 GB, 40 GB | `80` | 400 W | [GGUF across cards](performance/gguf-cards-2026-11.md), [Bonsai 2.5](performance/bonsai-2-5-2026-11.md) |
 | RTX 3090 Ti, two | 24 GB each | `86` | | [Flash-Next](qwen3-8-flash-next.md#measurements) |
-| A40 | 48 GB | `86` | 300 W | [Flint](flint.md#measurements), [Edge0](edge0.md#measurements) |
+| A40 | 48 GB | `86` | 300 W | [Flint](flint.md#measurements), [Edge0](edge0.md#measurements), [Looped Flash-Next](looped-qwen.md#flash-next-measurements) |
 | RTX 3090 | 24 GB | `86` | 300 to 420 W by campaign | every page |
 | RTX 3060 | 12 GB | `86`, the image | 170 W | [small cards](performance/small-cards-2026-10.md) |
 | RTX 3060 Ti | 8 GB | `86`, the image | 200 W | [small cards](performance/small-cards-2026-10.md) |
@@ -1180,6 +1180,23 @@ five 65,536-token windows of PG-19 on two RTX 5090s: 8.0834 against llama.cpp's 
 disk experts give the same perplexity on every card checked (2.6057 on the V100 over the first
 40 KB, 2.53655 on the TITAN RTX over the first 40,000 bytes of `wikitext/00.txt`, INT8 KV).
 
+## Looped Qwen3.8-Flash-Next
+
+Jason Titus's [loop adapter](looped-qwen.md#looped-qwen38-flash-next) (two passes over layers
+16-31) on the UD-IQ2_XS artifact, two A40 (300 W), December 2, 2026. CLI, 256 greedy tokens after a
+code prompt, decode in tok/s:
+
+| Configuration | `T = 1` | `T = 2` |
+|---|---:|---:|
+| Tensor parallelism over two, device experts | 85.0 | 58.6 |
+| Tensor parallelism, MTP 3 | 132.5 | 96.7 |
+| Tensor parallelism, DFlash2 4 | 131.8 | 98.7 |
+| Two pipeline stages, device experts | 67.9 | 48.0 |
+| One A40, host experts, DFlash2 4 | 115.3 | 90.8 |
+
+Perplexity, the reference slice, KV formats and memory are in
+[the guide's measurements](looped-qwen.md#flash-next-measurements).
+
 ## Edge0-145B and Edge0-120B
 
 Every release on one A40, with each expert placement that fits it, with and without MTP, and against the publisher's engine: [Edge0 measurements](edge0.md#measurements).
@@ -1559,6 +1576,21 @@ short-chat requests of 256 tokens arrive together, EOS ignored; tok/s while all 
 Rounds of more than eight requests run the routed experts on the vector kernels with the CPU's
 share of their misses ([GGUF products](gguf.md#products)): a round of 16 takes 164 ms, one of 64
 486 ms.
+
+## Looped DeepSeek-V4.1-Flash
+
+Jason Titus's [loop adapter](looped-qwen.md#looped-deepseek-v41) (two passes over blocks 24-35) on
+the IQ1_M artifact, one RTX 4090 (450 W) whose host lets the container use 80 GiB of memory:
+56,092 MiB of the experts pinned and 53,156 MiB read from the artifact's files at each step,
+December 2, 2026. CLI, 256 greedy tokens after a 33-token code prompt, thinking off, decode in tok/s:
+
+| Configuration | Base model | `r5a-000300`, `T = 2` |
+|---|---:|---:|
+| Host experts, no drafts | 5.3 | 4.7 |
+| Host experts, DSpark | 5.6 | 4.7 |
+
+The disk reads bound both rates; the rates with every expert pinned were not measured. Perplexity,
+the tests and memory are in [the guide's measurements](looped-qwen.md#deepseek-v41-measurements).
 
 ## Inkling 2 Mini
 
