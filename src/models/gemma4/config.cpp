@@ -82,10 +82,13 @@ TextConfig parse_text_config(const Json& value) {
         }
     }
     // The flash-attention kernels implement widths 256 (two query heads per KV head) and 512
-    // (eight); the decode kernels the same.
+    // (eight for the 26B-A4B and the 31B, sixteen for the 12B's full blocks); the decode kernels
+    // the same.
+    const std::uint32_t full_group = out.num_attention_heads / out.num_global_key_value_heads;
     if (out.head_dim != 256 || out.global_head_dim != 512 ||
         out.num_attention_heads != 2 * out.num_key_value_heads ||
-        out.num_attention_heads != 8 * out.num_global_key_value_heads ||
+        out.num_attention_heads != full_group * out.num_global_key_value_heads ||
+        (full_group != 8 && full_group != 16) ||
         out.rotary_pairs_full == 0 || out.rotary_pairs_full > out.global_head_dim / 2 ||
         out.hidden_size % 256 != 0 || out.intermediate_size % 32 != 0) {
         throw ArtifactError("Gemma 4 config: attention geometry outside the implemented kernels");

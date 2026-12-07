@@ -11,6 +11,16 @@ its section says otherwise. It is its own model family next to Qwen3.5 and Flash
 (`src/models/gemma4`) and Engine core (`src/runtime/engine/gemma4_core`), sharing the Qwen3.5
 frontend for tokenization, chat templates, output parsing and the serving protocols.
 
+**The 12B (Gemma 4 Unified).** The 12B ships as `Gemma4UnifiedForConditionalGeneration` with a
+`gemma4_unified_text` text model; its text decoder and its assistant are the ones above, and the
+converter takes the unified names too. Its full-attention blocks put sixteen query heads on one
+key/value head (the 26B-A4B and the 31B put eight on two), which the attention kernels already ran:
+only the geometry checks in `src/models/gemma4/config.cpp` and the decode dispatch stopped at eight,
+and both now take a group of sixteen. What the artifact cannot carry is the 12B's unified vision
+embedder (`gemma4uv`) and audio projection (`gemma4ua`), which the converter refuses by name: text
+and MTP convert, images and audio do not.
+
+
 ## What runs
 
 - **The model.** 30 blocks of hidden width 2816: five sliding-window blocks (window 1024, head

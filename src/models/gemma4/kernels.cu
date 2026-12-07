@@ -584,17 +584,17 @@ __launch_bounds__(kDecodeThreads) __global__ void decode_attention_kernel(Decode
     }
 }
 
-// Width 512, eight query heads per KV head (the full-attention blocks): block (row, kv head, split)
-// of eight warps, warp h the group's query head h. A tile's 16 keys and values pass through shared
-// memory once for all eight heads; each lane holds dimensions [8 lane, 8 lane + 8) and [256 +
-// 8 lane, 256 + 8 lane + 8) (conflict-free 16-byte reads), and every warp keeps its own online
-// softmax, so a tile costs two barriers (three when the keys are derived from the values).
-constexpr int kWideThreads = 256;
+// Width 512, G query heads per KV head (the full-attention blocks): block (row, kv head, split) of
+// G warps, warp h the group's query head h. G is eight for the 26B-A4B and the 31B, sixteen for the
+// 12B. A tile's 16 keys and values pass through shared memory once for all G heads; each lane holds
+// dimensions [8 lane, 8 lane + 8) and [256 + 8 lane, 256 + 8 lane + 8) (conflict-free 16-byte
+// reads), and every warp keeps its own online softmax, so a tile costs two barriers (three when the
+// keys are derived from the values).
 
-template <bool Derived, KvCoding VC = KvCoding::F16>
-__launch_bounds__(kWideThreads, 2) __global__ void decode_attention_wide_kernel(DecodeAttentionArgs a) {
+template <bool Derived, KvCoding VC = KvCoding::F16, int G = 8>
+__launch_bounds__(32 * G, 2) __global__ void decode_attention_wide_kernel(DecodeAttentionArgs a) {
     ninfer::pdl::arch_enter();
-    constexpr int D = 512, kTile = 16, kHalf = D / 2;
+    constexpr int D = 512, kTile = 16, kHalf = D / 2, kThreads = 32 * G;
     const int b        = blockIdx.x; // rows fastest, as decode_attention_kernel
     const int kv_head  = blockIdx.y;
     const int split    = blockIdx.z;
@@ -612,7 +612,7 @@ __launch_bounds__(kWideThreads, 2) __global__ void decode_attention_wide_kernel(
     __shared__ __align__(16) __half k_s[kTile][D];
     __shared__ __align__(16) __half v_s[kTile][D];
 
-    const int head = kv_head * (kWideThreads / 32) + warp;
+    const int head = kv_head * G + warp;
     float q_r[16], acc[16];
     {
         const float* q = a.q + (std::int64_t(b) * a.query_heads + head) * D;
@@ -629,19 +629,19 @@ __launch_bounds__(kWideThreads, 2) __global__ void decode_attention_wide_kernel(
     const std::int64_t base = std::int64_t(sequence) * a.seq_stride +
                               std::int64_t(kv_head) * a.head_stride;
     constexpr int kWords = D / 8;                         // 16-byte words per row
-    constexpr int kLoads = kTile * kWords / kWideThreads; // per thread and matrix
+    constexpr int kLoads = kTile * kWords / kThreads; // per thread and matrix
     uint4 k_next[kLoads];
     TileRegs<VC, kLoads> v_next;
     // Derived keys: thread t < 128 turns the 8 pairs [8 (t % 8), 8 (t % 8) + 8) of row t / 8 (the
     // first 64 pairs turn, rope_pairs == 64), with their rotations fetched beside the values.
-    static_assert(kTile * 8 <= kWideThreads, "one thread per turned 8-pair chunk");
+    static_assert(kTile * 8 <= kThreads, "one thread per turned 8-pair chunk");
     float2 cs_next[8];
 #pragma unroll
     for (int j = 0; j < 8; ++j) { cs_next[j] = make_float2(1.0f, 0.0f); }
     const auto fetch = [&](int tile, int count) {
 #pragma unroll
         for (int u = 0; u < kLoads; ++u) {
-            const int w = threadIdx.x + u * kWideThreads;
+            const int w = threadIdx.x + u * kThreads;
             const int r = w / kWords, c = w % kWords;
             const std::int64_t at = base + std::int64_t(tile + r) * D + c * 8;
             k_next[u] = make_uint4(0, 0, 0, 0);
@@ -672,7 +672,7 @@ __launch_bounds__(kWideThreads, 2) __global__ void decode_attention_wide_kernel(
         const int count = min(kTile, hi - tile);
 #pragma unroll
         for (int u = 0; u < kLoads; ++u) {
-            const int w = threadIdx.x + u * kWideThreads;
+            const int w = threadIdx.x + u * kThreads;
             const int r = w / kWords, c = w % kWords;
             if constexpr (!Derived) { *reinterpret_cast<uint4*>(&k_s[r][c * 8]) = k_next[u]; }
             *reinterpret_cast<uint4*>(&v_s[r][c * 8]) = tile_word(v_next, u);
@@ -716,7 +716,7 @@ __launch_bounds__(kWideThreads, 2) __global__ void decode_attention_wide_kernel(
             };
             if (threadIdx.x < kTile * 8) { chunk_keys(threadIdx.x >> 3, 8 * (threadIdx.x & 7), cs); }
             // The 24 scaled chunks (pairs 64..255) of each of the 16 rows.
-            for (int w = threadIdx.x; w < kTile * 24; w += kWideThreads) {
+            for (int w = threadIdx.x; w < kTile * 24; w += kThreads) {
                 chunk_keys(w / 24, 64 + 8 * (w % 24), nullptr);
             }
             __syncthreads();
@@ -1575,33 +1575,41 @@ void dispatch_sliding(const DecodeAttentionArgs& args, dim3 grid, cudaStream_t s
 }
 
 // The full-attention blocks' value plane, keys derived from it.
+template <int G>
 void dispatch_derived(const DecodeAttentionArgs& args, dim3 grid, cudaStream_t stream) {
     const KvCoding v = args.v_plane.codes != nullptr ? args.v_plane.coding : KvCoding::F16;
     using C = KvCoding;
     switch (v) {
     case C::F16:
-        ninfer::pdl::launch_arch(grid, kWideThreads, 0, stream, decode_attention_wide_kernel<true>,
-                                 args);
+        ninfer::pdl::launch_arch(grid, 32 * G, 0, stream,
+                                 decode_attention_wide_kernel<true, C::F16, G>, args);
         return;
     case C::Int8G64:
-        ninfer::pdl::launch_arch(grid, kWideThreads, 0, stream,
-                                 decode_attention_wide_kernel<true, C::Int8G64>, args);
+        ninfer::pdl::launch_arch(grid, 32 * G, 0, stream,
+                                 decode_attention_wide_kernel<true, C::Int8G64, G>, args);
         return;
     case C::Int4G32:
-        ninfer::pdl::launch_arch(grid, kWideThreads, 0, stream,
-                                 decode_attention_wide_kernel<true, C::Int4G32>, args);
+        ninfer::pdl::launch_arch(grid, 32 * G, 0, stream,
+                                 decode_attention_wide_kernel<true, C::Int4G32, G>, args);
         return;
     case C::Fp8Row:
-        ninfer::pdl::launch_arch(grid, kWideThreads, 0, stream,
-                                 decode_attention_wide_kernel<true, C::Fp8Row>, args);
+        ninfer::pdl::launch_arch(grid, 32 * G, 0, stream,
+                                 decode_attention_wide_kernel<true, C::Fp8Row, G>, args);
         return;
     case C::Nvfp4G16:
-        ninfer::pdl::launch_arch(grid, kWideThreads, 0, stream,
-                                 decode_attention_wide_kernel<true, C::Nvfp4G16>, args);
+        ninfer::pdl::launch_arch(grid, 32 * G, 0, stream,
+                                 decode_attention_wide_kernel<true, C::Nvfp4G16, G>, args);
         return;
     default: break;
     }
     throw std::invalid_argument("gemma4 decode attention: no derived-key kernel for this coding");
+}
+
+// The full-attention blocks' keys and values in linear caches (no quantized planes).
+template <int G>
+void dispatch_wide(const DecodeAttentionArgs& args, dim3 grid, cudaStream_t stream) {
+    ninfer::pdl::launch_arch(grid, 32 * G, 0, stream,
+                             decode_attention_wide_kernel<false, KvCoding::F16, G>, args);
 }
 
 } // namespace
@@ -1633,7 +1641,7 @@ void decode_attention(const DecodeAttentionArgs& args, cudaStream_t stream) {
                 dim3(args.query_heads, args.batch, 256 / kDecodeCombineThreads),
                 kDecodeCombineThreads, 0, stream, decode_combine_kernel<256>, args);
         }
-    } else if (args.head_dim == 512 && group == 8 && args.ring == 0) {
+    } else if (args.head_dim == 512 && (group == 8 || group == 16) && args.ring == 0) {
         if (derived) {
             if (args.rope_pairs != 64) {
                 throw std::invalid_argument("gemma4 decode attention: derived keys turn 64 pairs");
@@ -1642,10 +1650,17 @@ void decode_attention(const DecodeAttentionArgs& args, cudaStream_t stream) {
                 throw std::invalid_argument("gemma4 decode attention: derived keys need an "
                                             "unrotated value plane");
             }
-            dispatch_derived(args, grid, stream);
+            if (group == 16) {
+                dispatch_derived<16>(args, grid, stream);
+            } else {
+                dispatch_derived<8>(args, grid, stream);
+            }
         } else if (!k_planed && !v_planed) {
-            ninfer::pdl::launch_arch(grid, kWideThreads, 0, stream,
-                                     decode_attention_wide_kernel<false>, args);
+            if (group == 16) {
+                dispatch_wide<16>(args, grid, stream);
+            } else {
+                dispatch_wide<8>(args, grid, stream);
+            }
         } else {
             throw std::invalid_argument("gemma4 decode attention: width 512 stores no quantized keys");
         }

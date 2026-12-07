@@ -54,7 +54,11 @@ from .sources.logical import LogicalSource, array_source
 from .sources.safetensors import SafetensorsSource, tensor_source
 from .ternary import rows
 
-ARCHITECTURES = ("Gemma4ForConditionalGeneration", "Gemma4ForCausalLM")
+ARCHITECTURES = ("Gemma4ForConditionalGeneration", "Gemma4ForCausalLM",
+                 "Gemma4UnifiedForConditionalGeneration", "Gemma4UnifiedForCausalLM")
+# The text model's model_type: Gemma 4, and the 12B's Gemma 4 Unified, whose text decoder is the
+# same (only its vision embedder and audio projection differ, and the artifact carries text only).
+TEXT_MODEL_TYPES = ("gemma4_text", "gemma4_unified_text")
 # The masked block drafters a Gemma 4 artifact can carry: DFlash, and DSpark (DFlash's backbone with
 # a Markov head over the drafted chain).
 DRAFTERS = ("dflash", "dspark")
@@ -82,8 +86,8 @@ def text_config(source: dict) -> dict:
     if not (isinstance(architectures, list) and architectures and architectures[0] in ARCHITECTURES):
         raise ValueError(f"unsupported Gemma 4 architecture {architectures!r}")
     raw = source.get("text_config", source)
-    if raw.get("model_type") != "gemma4_text":
-        raise ValueError("text.model_type must be gemma4_text")
+    if raw.get("model_type") not in TEXT_MODEL_TYPES:
+        raise ValueError(f"text.model_type must be one of {', '.join(TEXT_MODEL_TYPES)}")
     if raw.get("hidden_activation") != "gelu_pytorch_tanh":
         raise ValueError("Gemma 4 uses the tanh GELU")
     if raw.get("hidden_size_per_layer_input", 0) or raw.get("num_kv_shared_layers", 0):
