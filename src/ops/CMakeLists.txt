@@ -7,6 +7,14 @@ target_link_libraries(ninfer_ops PUBLIC ninfer_core)
 # ops/linear_swiglu/q4cublas/w4_cublas_prefill.h for why that route exists.
 target_link_libraries(ninfer_ops PRIVATE ${NINFER_CUBLAS_TARGET})
 
+# ninfer-all fork (port of Stranfer): the q4_g64 fused-dequant + FP16 tensor-core SwiGLU
+# prototype, sm_70 only and opt-in at runtime (NINFER_STRATA_FUSED_GEMM=1); see
+# ops/volta_fused_dequant_g64.cuh. In a build of several architectures the sm70 route family
+# below takes this unit for 70-real alone.
+if(NINFER_ARCH_VOLTA)
+  target_sources(ninfer_ops PRIVATE "${CMAKE_CURRENT_LIST_DIR}/volta_fused_dequant_g64.cu")
+endif()
+
 # Warp-specialized SM120 NVFP4 kernels use setmaxnreg to transfer registers from
 # producer to consumer warpgroups. RDC makes ptxas discard that contract. These
 # self-contained kernels therefore use a non-RDC archive and host launchers.
@@ -103,11 +111,12 @@ if(_ninfer_ops_architecture_count GREATER 1)
       "/nvfp4/[^/]+_(w4a4|a4)\\.cu$|/causal_cache/nvfp4/prompt_fast\\.cu$")
   endif()
   if(NINFER_ARCH_VOLTA)
-    ninfer_ops_route_family(sm70 70-real "/linear/sm70/[^/]+\\.cu$")
+    ninfer_ops_route_family(sm70 70-real
+      "/linear/sm70/[^/]+\\.cu$|/volta_fused_dequant_g64\\.cu$")
   else()
     list(GET NINFER_ARCHITECTURES 0 _ninfer_ops_first_architecture)
     ninfer_ops_route_family(sm70 "${_ninfer_ops_first_architecture}-real"
-      "/linear/sm70/[^/]+\\.cu$")
+      "/linear/sm70/[^/]+\\.cu$|/volta_fused_dequant_g64\\.cu$")
   endif()
 endif()
 

@@ -30,6 +30,23 @@
 #include <stdexcept>
 
 namespace ninfer::ops {
+
+#if defined(NINFER_TIER_VOLTA)
+// Host API of the opt-in Volta fused q4_g64 SwiGLU prototype
+// (ops/volta_fused_dequant_g64.cuh). Declared here rather than including that header: this TU is
+// compiled as host C++, while the .cuh drags in sm_70 device code that a host compiler cannot
+// parse. Signatures mirror the .cuh verbatim.
+namespace detail {
+[[nodiscard]] bool volta_fused_dequant_g64_enabled() noexcept;
+[[nodiscard]] std::size_t volta_fused_dequant_g64_workspace_bytes(std::int32_t rows,
+                                                                  std::int32_t k,
+                                                                  std::int32_t tokens) noexcept;
+bool volta_fused_dequant_g64_supported(const Weight& gate_up, std::int32_t tokens) noexcept;
+void volta_fused_dequant_g64_swiglu_launch(const Tensor& x, const Weight& gate_up, Tensor& out,
+                                           WorkspaceArena& ws, cudaStream_t stream);
+} // namespace detail
+#endif
+
 namespace {
 
 bool aligned_to(const void* pointer, std::uintptr_t alignment) {
@@ -82,12 +99,24 @@ std::size_t linear_swiglu_route_workspace_bytes(QType qtype, std::int32_t gate_u
         return 0;
     }
     if (qtype == QType::Q4_G64_FP16) {
+#if defined(NINFER_TIER_VOLTA)
+        // The opt-in Volta fused prototype stages its own transposed FP16 activation plane, so the
+        // arena must also hold it on top of whichever incumbent route the resolver picks. Using
+        // max_tokens gives the upper bound for every width in the interval; with the flag off this
+        // is zero and every return below is byte-identical to the pre-prototype path.
+        const std::size_t fused = detail::volta_fused_dequant_g64_enabled()
+            ? detail::volta_fused_dequant_g64_workspace_bytes(gate_up_rows, input_rows, max_tokens)
+            : 0;
+        const auto with_fused = [fused](std::size_t bytes) { return std::max(bytes, fused); };
+#else
+        const auto with_fused = [](std::size_t bytes) { return bytes; };
+#endif
         // Every valid policy admits the A16 route (upstream relaxed the A16-only check); the
         // integer-A8 policies additionally admit the q4a8 prefill and small-T decode routes.
         const std::size_t a16 = detail::q4_linear_swiglu_capacity_workspace_bytes(
             gate_up_rows, gate_up_rows / 2, input_rows, input_rows, min_tokens, max_tokens);
         const bool integer_a8 = allows_a8_int(policy);
-        if (!integer_a8 || gate_up_rows != 34816 || input_rows != 5120) { return a16; }
+        if (!integer_a8 || gate_up_rows != 34816 || input_rows != 5120) { return with_fused(a16); }
         // The cuBLAS route holds a materialised int8 weight and an int32 output tile, so it is far
         // and away the widest claimant wherever it is admitted. An interval it takes any width of
         // reserves for it from the narrowest such width, which the device profile places, on top
@@ -97,9 +126,9 @@ std::size_t linear_swiglu_route_workspace_bytes(QType qtype, std::int32_t gate_u
                 qtype, gate_up_rows, input_rows, LinearPolicy::AllowA8Int, min_tokens, max_tokens);
             const std::int32_t first =
                 detail::cublas_prefill_first_width(detail::kCublasGateUp, min_tokens, max_tokens);
-            if (first == 0) { return integer; }
-            return std::max(integer, detail::w4_cublas_prefill_workspace_capacity_bytes(
-                                         gate_up_rows, input_rows, first, max_tokens));
+            if (first == 0) { return with_fused(integer); }
+            return with_fused(std::max(integer, detail::w4_cublas_prefill_workspace_capacity_bytes(
+                                                  gate_up_rows, input_rows, first, max_tokens)));
         }
         // The small-T integer route stages quantised activations too, over its padded tile width.
         const auto decode_bytes = [&](std::int32_t t) -> std::size_t {
@@ -112,17 +141,17 @@ std::size_t linear_swiglu_route_workspace_bytes(QType qtype, std::int32_t gate_u
         // the resolver will pick. Across an interval the answer is an upper bound over both.
         if (min_tokens == max_tokens) {
             if (detail::q4a8_tokens_supported(min_tokens)) {
-                return detail::q4a8_swiglu_workspace_capacity_bytes(min_tokens, max_tokens);
+                return with_fused(detail::q4a8_swiglu_workspace_capacity_bytes(min_tokens, max_tokens));
             }
             const std::size_t decode = decode_bytes(min_tokens);
-            return decode != 0 ? decode : a16;
+            return with_fused(decode != 0 ? decode : a16);
         }
         std::size_t widest = std::max(
             a16, detail::q4a8_swiglu_workspace_capacity_bytes(min_tokens, max_tokens));
         for (std::int32_t t = min_tokens; t <= max_tokens; ++t) {
             widest = std::max(widest, decode_bytes(t));
         }
-        return widest;
+        return with_fused(widest);
     }
     if (qtype == QType::NVFP4 && gate_up_rows == 34816 && input_rows == 5120) {
         return detail::nvfp4_linear_swiglu_workspace_capacity_bytes(policy, min_tokens, max_tokens);
@@ -213,6 +242,19 @@ void linear_swiglu(const Tensor& x, const Weight& gate_up_weight, Tensor& out, L
     if (!q4_weight && !q8_weight && !nvfp4_weight && !fp8_weight && !t2_weight) {
         throw std::invalid_argument("linear_swiglu: unsupported weight");
     }
+
+#if defined(NINFER_TIER_VOLTA)
+    // Opt-in prototype (NINFER_STRATA_FUSED_GEMM=1, off by default): fused dequant ->
+    // FP16 tensor-core GEMM -> SwiGLU in one sm_70 kernel reading the native q4_g64 planes.
+    // Runs ahead of sm70::covers and the cuBLAS route. NOTE: the prototype has no shared staging
+    // and no split-K, so it can be slower than the established routes at some widths; with the
+    // flag off this branch is skipped and the dispatch below is unchanged.
+    if (q4_weight && detail::volta_fused_dequant_g64_enabled() &&
+        detail::volta_fused_dequant_g64_supported(gate_up_weight, t)) {
+        detail::volta_fused_dequant_g64_swiglu_launch(x, gate_up_weight, out, ws, stream);
+        return;
+    }
+#endif
 
     if (policy != LinearPolicy::AllowNvfp4Int8 && detail::sm70::covers(gate_up_weight, t)) {
         auto scope            = ws.scope();

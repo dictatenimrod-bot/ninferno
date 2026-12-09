@@ -19,6 +19,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <fstream>
@@ -324,6 +325,11 @@ struct ExpertDelivery::Impl {
 
     RankContext rank;
     ExpertDeliveryOptions options;
+    // NINFER_STRATA_PREFETCH=1: with host or disk experts, prefetch the next layer in program
+    // order instead of waiting for the learned wide successor (Strata's static lookahead). Read
+    // once in the constructor so ranks cannot disagree; off by default, so the legacy path is
+    // byte-identical unless the variable is set.
+    bool strata_prefetch = false;
     std::vector<Layer> layers;
     std::uint32_t max_experts = 0;
     // Per blob: a lent slot's offset/size (aligned for the largest blob and tail of any layer), the
@@ -439,6 +445,11 @@ struct ExpertDelivery::Impl {
     Impl(const RankContext& r, std::vector<std::filesystem::path> paths,
          std::vector<ExpertDeliveryLayer> specs, ExpertDeliveryOptions o)
         : rank(r), options(o) {
+        if (const char* prefetch = std::getenv("NINFER_STRATA_PREFETCH"); prefetch != nullptr) {
+            strata_prefetch = !(std::strcmp(prefetch, "0") == 0 ||
+                                std::strcmp(prefetch, "false") == 0 ||
+                                std::strcmp(prefetch, "off") == 0);
+        }
         DeviceBinding bind(rank.device);
         if (specs.empty() || options.pair_capacity == 0) {
             throw std::invalid_argument("expert delivery: layers and pair capacity are required");
@@ -1969,8 +1980,21 @@ struct ExpertDelivery::Impl {
         // A wide call with the CPU's operands does not bring in the next layer's bank: the next
         // call's misses are then split between the CPU and the bus by the measured times (a
         // decode round of many requests), where the whole layer would cross the bus.
-        if (bank_state.size() == 2 && layer.successor >= 0 && !call_cpu_operands) {
-            const auto next = std::size_t(layer.successor);
+        // With NINFER_STRATA_PREFETCH set, the target is the next layer in program order (Strata's
+        // static lookahead) and the CPU-operand guard does not apply: the next layer is staged
+        // while this one's consumers read the other bank.
+        std::size_t next      = 0;
+        bool prefetch         = false;
+        if (strata_prefetch) {
+            if (layers.size() > 1) {
+                next     = (li + 1) % layers.size();
+                prefetch = true;
+            }
+        } else if (layer.successor >= 0 && !call_cpu_operands) {
+            next     = std::size_t(layer.successor);
+            prefetch = true;
+        }
+        if (prefetch && bank_state.size() == 2) {
             const bool held = std::any_of(bank_state.begin(), bank_state.end(),
                                           [&](const Bank& b) { return b.layer == std::int64_t(next); });
             std::vector<std::int32_t> experts;
