@@ -3927,7 +3927,8 @@ struct Executor::Impl {
 
     void pass_tp_body(std::vector<PassPiece>& pieces, int t, bool branching, bool several,
                       bool kv_only, std::span<const ChunkMedia> media,
-                      std::span<const std::uint32_t> branches) {
+                      std::span<const std::uint32_t> branches,
+                      runtime::VisionEmbeddingCache* media_cache = nullptr) {
         const int window         = int(config.sliding_window);
         const bool bidirectional = !media.empty() && model.vision_config()->bidirectional_attention;
         const bool q8            = t <= gguf::kMaxVectorColumns;
@@ -3987,7 +3988,7 @@ struct Executor::Impl {
         media_timed = !media.empty();
         if (media_timed) {
             CUDA_CHECK(cudaEventRecord(media_begin, stream));
-            place_media(media, h[0]);
+            place_media(media, h[0], media_cache);
             CUDA_CHECK(cudaEventRecord(media_end, stream));
         }
         CUDA_CHECK(ninfer::wait_for_stream(stream));
@@ -4157,7 +4158,7 @@ struct Executor::Impl {
         }
         stage(tokens, pos, {}, {}, blocks, unit_rows, slots, starts);
         if (tp_) {
-            pass_tp_body(pieces, t, branching, several, kv_only, media, branches);
+            pass_tp_body(pieces, t, branching, several, kv_only, media, branches, media_cache);
             return;
         }
         const auto* d_branch_starts =

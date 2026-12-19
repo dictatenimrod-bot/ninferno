@@ -1574,8 +1574,7 @@ void gemm_bf16(cudaStream_t stream, int m, int n, int k, const __nv_bfloat16* a,
     const cublasHandle_t handle = blas_handle();
     check_blas(cublasSetStream(handle, stream), "set stream");
     const float one = 1.0f, zero = 0.0f;
-    const cudaDataType_t dt =
-        std::is_same_v<T, __half> ? CUDA_R_16F : CUDA_R_16BF;
+    const cudaDataType_t dt = CUDA_R_16BF;
     check_blas(cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, m, n, k, &one, a, dt, k, b,
                             dt, k, &zero, c, CUDA_R_32F, m, CUBLAS_COMPUTE_32F,
                             CUBLAS_GEMM_DEFAULT_TENSOR_OP),
@@ -2155,8 +2154,9 @@ void read(const Tensor& stack, const Tensor* y, const Tensor* previous_inject,
     // The normalisation starts under the kernel before it (core/pdl_arch.cuh) in a call of several
     // tokens and before Q8_0 or 12-bit rows; before BF16 rows a one-token call measured 1.2% slower
     // with it (Qwen4-35B-A3B on an RTX 5090).
-    normalize<G>(stack, y, previous_inject, *weights.norm, eps, weights.unit_offset, normalized_p,
-                 nullptr, tokens > 1 || q8(weights.down) || coded(weights.down), stream);    // The inject rows join the down GEMV when they share its format; an inject of the other
+    normalize<G, __nv_bfloat16>(stack, y, previous_inject, *weights.norm, eps,
+                                weights.unit_offset, normalized_p, nullptr,
+                                tokens > 1 || q8(weights.down) || coded(weights.down), stream);    // The inject rows join the down GEMV when they share its format; an inject of the other
     // format (a BF16 prompt injection beside Q8_0 matrices) runs as the wide path's inject rows.
     const bool joined = has_inject && weights.inject.format == weights.down.format;
     if (has_inject && !joined) {

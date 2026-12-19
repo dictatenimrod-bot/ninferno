@@ -125,10 +125,6 @@ constexpr std::size_t kDeviceExpertSelectBytes =
 // The narrowest prompt call whose indexer launches end at the blocks its last query sees; a
 // narrower call is as wide as a verification, whose Graphs replay at later positions.
 constexpr std::uint32_t kPromptSelectTokens = 64;
-// The family name of Flash-Next's built-in routing profiles (models/expert_profile.h), and of a
-// latent MoE's (Edge0), whose experts route as they were trained for it.
-constexpr std::string_view kExpertProfileFamily = "qwen3.8-flash-next";
-constexpr std::string_view kLatentProfileFamily = "edge0";
 // Zero bytes after every device slot's down matrix (see expert_stream.cpp and moe_experts_gguf).
 constexpr std::uint64_t kSlotTail = 256;
 
@@ -4028,28 +4024,6 @@ struct Executor::Impl {
         }
     }
 
-    void wait_media(std::uint32_t s) {
-        if (vision_parallel == nullptr) { return; }
-        VisionParallel& vp = *vision_parallel;
-        if (!vp.pending[s]) { return; }
-        const std::int32_t region = vp.region[s];
-        if (region >= 0) {
-            CUDA_CHECK(cudaStreamWaitEvent(ranks[0].stream, vp.slots[region].done, 0));
-        }
-        vp.pending[s] = 0;
-    }
-
-    void reset_media(std::uint32_t s) {
-        if (vision_parallel == nullptr) { return; }
-        VisionParallel& vp = *vision_parallel;
-        const std::int32_t region = vp.region[s];
-        if (region >= 0 && vp.slots[region].owner == static_cast<std::int32_t>(s)) {
-            vp.slots[region].owner = -1;
-        }
-        vp.region[s]   = -1;
-        vp.pending[s]  = 0;
-    }
-
     // The planes of the sparse-attention layers' KV storage, in LayerState::kv's order (K, V,
     // K scales, V scales), each a row width and dtype; absent scale planes have width 0. `draft`:
     // the MTP block's.
@@ -6438,7 +6412,7 @@ struct Executor::Impl {
             std::memcpy(own, from, wave_bytes);
             CUDA_CHECK(cudaMemcpyAsync(rank.rows, own, wave_bytes, cudaMemcpyHostToDevice,
                                        rank.stream));
-            CUDA_CHECK(cudaEventRecord(rank.staged, rank.stream));
+            CUDA_CHECK(cudaEventRecord(rank.inputs[rank.turn].read, rank.stream));
             return;
         }
         RankState& reader       = ranks[rows_rank];
@@ -14334,7 +14308,6 @@ std::uint32_t Executor::draft_tokens() const noexcept {
     return impl_->mtp || impl_->drafter ? impl_->options.draft_tokens : 0;
 }
 
-std::uint32_t Executor::verify_width() const noexcept { return impl_->verify_width; }
 std::uint32_t Executor::verify_columns() const noexcept { return impl_->verify_columns; }
 std::uint32_t Executor::verify_tokens() const noexcept {
     return impl_->verify_width > 0 ? impl_->verify_width - 1 : 0;
