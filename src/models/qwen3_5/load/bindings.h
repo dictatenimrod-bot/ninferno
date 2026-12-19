@@ -13,6 +13,7 @@
 #include <map>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace ninfer::models::qwen3_5::loading {
@@ -113,6 +114,11 @@ public:
     // input, whose columns a piece would have to carry. The parts lie in the object in order.
     [[nodiscard]] std::vector<WeightId> joint_piece(std::span<const JointPart> parts,
                                                     std::size_t rank, const ParameterPiece& piece);
+    // As joint_piece, but each part takes its own row range `ranges[i]` = [begin, end) of its own
+    // rows: one device selection on `rank` holding the parts' runs side by side in part order.
+    [[nodiscard]] std::vector<WeightId>
+    joint_rows(std::span<const JointPart> parts,
+               std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, std::size_t rank);
 
     // Where a column piece of matrix parameter `name` (`shape`, read through `inputs`) may end:
     // out[c] for c in [0, columns] says whether the columns [0, c) are whole runs of its stored

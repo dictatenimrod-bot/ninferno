@@ -342,6 +342,13 @@ __global__ void f32_to_bf16_kernel(const float* in, __nv_bfloat16* out, std::int
     if (i < n) { out[i] = __float2bfloat16(in[i]); }
 }
 
+__global__ void copy_floats_kernel(const float* __restrict__ in, float* __restrict__ out,
+                                   std::int64_t n) {
+    ninfer::pdl::arch_enter_glue();
+    const std::int64_t i = std::int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n) { out[i] = in[i]; }
+}
+
 __global__ void swiglu_kernel(const float* __restrict__ x, int width,
                               __nv_bfloat16* __restrict__ out) {
     ninfer::pdl::arch_enter_glue();
@@ -707,6 +714,12 @@ void f32_to_bf16(const float* in, __nv_bfloat16* out, std::int64_t n, cudaStream
     if (n <= 0) { return; }
     ninfer::pdl::launch_arch(blocks_for(n, 256), 256, 0, stream, f32_to_bf16_kernel, in, out, n);
     check_launch("f32_to_bf16");
+}
+
+void copy_floats(const float* src, float* dst, std::int64_t n, cudaStream_t stream) {
+    if (n <= 0) { return; }
+    ninfer::pdl::launch_arch(blocks_for(n, 256), 256, 0, stream, copy_floats_kernel, src, dst, n);
+    check_launch("copy_floats");
 }
 
 void swiglu(const float* x, int tokens, int width, __nv_bfloat16* out, cudaStream_t stream) {

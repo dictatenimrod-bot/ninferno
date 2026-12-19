@@ -2352,8 +2352,8 @@ struct Executor::Impl {
             std::max(expert_input(t, false).bytes, expert_input(gguf::kMaxVectorColumns, true).bytes);
         const std::size_t part = std::size_t(t) * hidden * 8;
         expert_pack            = DeviceBuffer(input);
-        expert_exchange        = std::make_unique<ExpertParallelExchange>(device, input, part,
-                                                                          /*prefer_peer=*/true);
+        expert_exchange        = std::make_unique<ExpertParallelExchange>(
+            device, input, part, /*force_staged=*/false, /*prefer_peer=*/true);
         expert_peers.resize(device.size());
         for (std::size_t r = 1; r < device.size(); ++r) {
             RankBinding bind(device, r);

@@ -87,6 +87,9 @@ void build_mask(__half* mask, int tokens, int slots, int first, int ring, int wi
 
 void f32_to_bf16(const float* in, __nv_bfloat16* out, std::int64_t n, cudaStream_t stream);
 
+// dst[i] = src[i] for n values (a capturable copy across peer ranks).
+void copy_floats(const float* src, float* dst, std::int64_t n, cudaStream_t stream);
+
 // Copies the K and V rows of positions [begin, end) of one sequence from one ring to another.
 struct RingCopyArgs {
     const __half* src_k = nullptr;

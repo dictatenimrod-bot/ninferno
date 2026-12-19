@@ -17,6 +17,7 @@
 #include "models/qwen3_5/weights.h"
 #include "ninfer/ops/weight_input.h"
 
+#include <cstdint>
 #include <filesystem>
 #include <memory>
 #include <optional>
@@ -48,6 +49,21 @@ struct TextWeights {
     std::vector<LayerWeights> layers;
 };
 
+// A tensor-parallel rank's share of the divided dimensions: its contiguous KV heads (with the
+// query heads that read them) and its rows of the dense FFN.
+struct TensorShare {
+    std::uint32_t kv_head_begin = 0, kv_head_end = 0;
+    std::uint32_t ffn_begin = 0, ffn_end = 0;
+};
+
+// One tensor-parallel rank's text weights beyond the token table and head (which stay on rank 0):
+// its layer pieces, a replica of the final norm, and the replicas of the ablation directions.
+struct RankTextWeights {
+    std::vector<LayerWeights> layers;
+    WeightId final_norm;
+    std::vector<WeightId> attention_directions, mlp_directions;
+};
+
 struct VisionLayerWeights {
     WeightId norm1_weight, norm1_bias, norm2_weight, norm2_bias;
     WeightId query, key, value, output;                     // MXFP8
@@ -76,6 +92,10 @@ struct LoadOptions {
     // Applies the artifact's ablation (its `ablation` component) when it has one; false runs the
     // release's model from an artifact that carries one (the real-artifact tests compare both).
     bool ablation = true;
+    // Dense tensor parallelism over the devices of the context (one share weight per rank), and
+    // each rank's relative share of the attention KV heads and dense FFN rows; empty: even.
+    bool tensor_parallel = false;
+    std::vector<double> tensor_split;
 };
 
 class Model {
@@ -88,6 +108,11 @@ public:
     [[nodiscard]] const TextWeights& weights() const noexcept { return weights_; }
     [[nodiscard]] const BoundWeight& weight(WeightId id) const { return bound_.at(id.index); }
     [[nodiscard]] std::span<const BoundWeight> weight_data() const noexcept { return bound_; }
+    [[nodiscard]] bool tensor_parallel() const noexcept { return tensor_parallel_; }
+    [[nodiscard]] std::span<const TensorShare> tensor_shares() const noexcept { return shares_; }
+    [[nodiscard]] const RankTextWeights& rank_text(std::size_t rank) const {
+        return rank_text_.at(rank);
+    }
     [[nodiscard]] ops::WeightInput input(WeightId id) const;
     [[nodiscard]] const FrontendResources& resources() const noexcept { return resources_; }
     [[nodiscard]] const InstanceInfo& info() const noexcept { return info_; }
@@ -139,6 +164,9 @@ private:
     std::optional<dflash2::Operands> dflash2_;
     std::optional<AblationConfig> ablation_config_;
     std::optional<AblationWeights> ablation_;
+    bool tensor_parallel_ = false;
+    std::vector<TensorShare> shares_;
+    std::vector<RankTextWeights> rank_text_;
 };
 
 // Whether the artifact's text component is Muse Glimmer's, and which of its other components it

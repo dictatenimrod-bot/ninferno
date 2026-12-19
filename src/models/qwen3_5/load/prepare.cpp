@@ -496,6 +496,73 @@ std::vector<WeightId> Bindings::joint_piece(std::span<const JointPart> parts, st
     return out;
 }
 
+std::vector<WeightId>
+Bindings::joint_rows(std::span<const JointPart> parts,
+                     std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges,
+                     std::size_t rank) {
+    if (parts.empty() || parts.size() != ranges.size()) {
+        throw std::invalid_argument("a joint row piece needs one range per part");
+    }
+    const auto& bindings = binder.reader().directory().bindings;
+    const auto columns   = parts.front().shape.back();
+    std::optional<artifact::ObjectHandle> object;
+    artifact::ObjectSelection selection;
+    for (std::size_t i = 0; i < parts.size(); ++i) {
+        const JointPart& part = parts[i];
+        const auto found      = bindings.find(part.name);
+        if (found == bindings.end()) {
+            throw artifact::ArtifactError("missing logical parameter " + part.name);
+        }
+        if (part.shape.size() != 2 || part.shape[1] != columns ||
+            weight_element_count(part.shape) != found->second.elements ||
+            found->second.parts.size() != 1) {
+            throw artifact::ArtifactError(part.name +
+                                          ": a joint row piece needs one stored run of each part");
+        }
+        const auto& stored = found->second.parts.front();
+        if (object && stored.object.index != object->index) {
+            throw artifact::ArtifactError(part.name +
+                                          ": a joint row piece needs its parameters in one object");
+        }
+        object              = stored.object;
+        const auto geometry = binder.reader().geometry(stored.object);
+        if (geometry.shape.size() != 2 || geometry.shape[1] != columns ||
+            stored.begin % columns != 0 || stored.end % columns != 0) {
+            throw artifact::ArtifactError(part.name +
+                                          ": a joint row piece needs parts of whole rows");
+        }
+        const std::uint64_t first = stored.begin / columns;
+        const std::uint64_t rows  = (stored.end - stored.begin) / columns;
+        const auto [begin, end]   = ranges[i];
+        if (begin >= end || end > rows) {
+            throw std::invalid_argument(part.name + ": a joint row piece leaves the parameter");
+        }
+        selection.rows.emplace_back(first + begin, first + end);
+    }
+    selection.columns                   = {{0, columns}};
+    const artifact::ObjectHandle handle = binder.select_device(*object, std::move(selection), rank);
+    std::vector<WeightId> out;
+    out.reserve(parts.size());
+    std::uint64_t row = 0; // the part's first row in the selected object
+    for (std::size_t i = 0; i < parts.size(); ++i) {
+        const JointPart& part = parts[i];
+        const std::uint64_t rows = ranges[i].second - ranges[i].first;
+        artifact::Binding binding;
+        binding.elements = rows * columns;
+        binding.parts.push_back({handle, row * columns, (row + rows) * columns});
+        row += rows;
+        PendingWeight pending;
+        pending.reference = {part.name + "@" + std::to_string(rank), artifact::Shape{rows, columns},
+                             std::move(binding), artifact::Residency::Device};
+        add_uses(pending, part.name, part.inputs, true, false);
+        pending.source_objects.push_back(binder.object_id(handle));
+        pending.rank = rank;
+        out.push_back({weights.size()});
+        weights.push_back(std::move(pending));
+    }
+    return out;
+}
+
 std::vector<bool> Bindings::column_ends(const std::string& name, const artifact::Shape& shape,
                                         const std::vector<std::string>& inputs) {
     const auto found = binder.reader().directory().bindings.find(name);

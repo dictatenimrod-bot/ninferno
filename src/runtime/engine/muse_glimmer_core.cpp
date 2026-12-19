@@ -44,8 +44,9 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& options, Devi
         throw std::invalid_argument("Muse Glimmer sizes its own prefill steps; "
                                     "--prefill-stall-budget-ms applies to Qwen3.5-family models");
     }
-    if (device.size() != 1 || options.tensor_parallel) {
-        throw std::invalid_argument("Muse Glimmer runs on one GPU");
+    if (options.tensor_parallel ? device.size() < 2 : device.size() != 1) {
+        throw std::invalid_argument("Muse Glimmer runs on one GPU, or divides its dense layers "
+                                    "over several with --tensor-parallel");
     }
     const auto& hybrid = options.hybrid_experts;
     if (options.expert_residency != ExpertResidency::Device ||
@@ -109,8 +110,11 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& options, Devi
     }
     install_device_route_profile_for(options, device);
     StartupPhaseScope materialize(options.startup_observer, StartupPhase::TargetPlan);
-    mg::LoadOptions load{
-        .artifact = options.artifact_path, .vision = options.enable_vision, .dflash2 = dflash2};
+    mg::LoadOptions load{.artifact         = options.artifact_path,
+                         .vision           = options.enable_vision,
+                         .dflash2          = dflash2,
+                         .tensor_parallel  = options.tensor_parallel,
+                         .tensor_split     = options.tensor_split};
     auto model = mg::load_model(reader, load, device, &options.startup_observer);
     device.synchronize();
     materialize.complete();

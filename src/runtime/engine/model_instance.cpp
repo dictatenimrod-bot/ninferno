@@ -25,6 +25,7 @@
 #include "models/qwen3_5/expert_admission.h"
 #include "models/qwen3_5/measurement.h"
 #include "runtime/engine/host_memory.h"
+#include "runtime/engine/muse_glimmer_core.h"
 #include "runtime/engine/pinned_block.h"
 #include "runtime/engine/weight_values.h"
 #include "runtime/contract/rope_scaling.h"
@@ -883,6 +884,10 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
     // (or with room the estimate did not give it) loads the model again with the shares
     // refit_tensor_split moves, so a device gives up only what it lacks. A second refit corrects
     // what the first one sized from the artifact alone; there is no third.
+    if (options.tensor_parallel && options.tensor_split.empty() &&
+        is_muse_glimmer_artifact(options.artifact_path)) {
+        options.tensor_split.assign(device.size(), 1.0);
+    }
     const bool automatic_split = options.tensor_parallel && options.tensor_split.empty();
     std::vector<double> split_speed;
     models::qwen3_5::StageSizing split_sizing;

@@ -3,20 +3,26 @@
 #include "artifact/binder.h"
 #include "artifact/reader.h"
 #include "core/qtype.h"
+#include "core/tensor_split.h"
 #include "core/weight_view.h"
 #include "models/qwen3_5/frontend/tokenizer.h"
 #include "models/qwen3_5/load/bindings.h"
 #include "ops/common/device_tier.h"
 
+#include <algorithm>
 #include <array>
+#include <cmath>
+#include <numeric>
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace ninfer::models::muse_glimmer {
 namespace {
 
 using qwen3_5::loading::Bindings;
+using qwen3_5::loading::ParameterPiece;
 
 FrontendResources bind_resources(artifact::Binder& binder, const TextConfig& config, bool vision) {
     const auto resource = [&](std::string_view role, std::string_view component = "text") {
@@ -51,6 +57,139 @@ bool component_is(const artifact::Reader& reader, std::string_view component,
            config.at("architectures").is_array() && config.at("architectures").size() == 1 &&
            config.at("architectures")[0].is_string() &&
            config.at("architectures")[0].get_ref<const std::string&>() == architecture;
+}
+
+ParameterPiece rows_range(std::uint64_t begin, std::uint64_t end) {
+    return {ParameterPiece::Cut::Rows, {{begin, end}}};
+}
+
+ParameterPiece columns_range(std::uint64_t begin, std::uint64_t end) {
+    return {ParameterPiece::Cut::Columns, {{begin, end}}};
+}
+
+WeightId bind_vector_replica(Bindings& b, const std::string& name, std::uint64_t width,
+                             QType format, std::size_t rank) {
+    return b.piece(name, {width}, {}, format, rank, columns_range(0, width));
+}
+
+// Each rank's contiguous KV heads (with their query heads) and dense FFN rows in proportion to
+// the split weights, ending where every layer's stored projections permit a cut.
+std::vector<TensorShare> plan_tensor_shares(Bindings& b, const TextConfig& config,
+                                            const LoadOptions& options, std::size_t ranks) {
+    if (ranks < 2) { throw std::invalid_argument("Muse Glimmer TP needs two or more ranks"); }
+    std::vector<double> weights = options.tensor_split;
+    if (weights.empty()) { weights.assign(ranks, 1.0); }
+    if (weights.size() != ranks) {
+        throw std::invalid_argument("--tensor-split needs one weight per device");
+    }
+    for (const double w : weights) {
+        if (!(std::isfinite(w) && w > 0)) {
+            throw std::invalid_argument("--tensor-split weights must be positive and finite");
+        }
+    }
+    const auto h      = config.hidden_size;
+    const auto d      = config.head_dim;
+    const auto q      = config.query_width();
+    const auto kv     = config.key_width();
+    const auto width  = config.intermediate_size;
+    const auto heads  = config.num_attention_heads;
+    const auto kvh    = config.num_key_value_heads;
+    const auto group  = heads / kvh;
+    std::vector<std::uint64_t> kv_allowed;
+    for (std::uint32_t k = 1; k < kvh; ++k) { kv_allowed.push_back(k); }
+    std::vector<std::uint64_t> ffn_allowed;
+    for (std::uint64_t r = 1; r < width; ++r) { ffn_allowed.push_back(r); }
+    for (std::uint32_t i = 0; i < config.num_hidden_layers; ++i) {
+        const std::string p = "text/layers/" + std::to_string(i) + "/";
+        const std::string a = p + "attention/";
+        const auto qr = b.row_ends(a + "query", {q, h});
+        const auto kr = b.row_ends(a + "key", {kv, h});
+        const auto vr = b.row_ends(a + "value", {kv, h});
+        const auto gr = b.row_ends(a + "gate", {q, h});
+        const auto oc = b.column_ends(a + "output", {h, q}, {a + "gated_output"});
+        std::erase_if(kv_allowed, [&](std::uint64_t k) {
+            return !(qr[k * group * d] && gr[k * group * d] && kr[k * d] && vr[k * d] &&
+                     oc[k * group * d]);
+        });
+        const auto gate = b.row_ends(p + "mlp/gate", {width, h});
+        const auto up   = b.row_ends(p + "mlp/up", {width, h});
+        const auto down = b.column_ends(p + "mlp/down", {h, width}, {p + "mlp_product"});
+        std::erase_if(ffn_allowed, [&](std::uint64_t r) {
+            return !(gate[r] && up[r] && down[r]);
+        });
+    }
+    const auto kv_parts  = split_shares(kvh, kv_allowed, weights);
+    const auto ffn_parts = split_shares(width, ffn_allowed, weights);
+    std::vector<TensorShare> out(ranks);
+    for (std::size_t rank = 0; rank < ranks; ++rank) {
+        out[rank] = {.kv_head_begin = static_cast<std::uint32_t>(kv_parts[rank]),
+                     .kv_head_end   = static_cast<std::uint32_t>(kv_parts[rank + 1]),
+                     .ffn_begin     = static_cast<std::uint32_t>(ffn_parts[rank]),
+                     .ffn_end       = static_cast<std::uint32_t>(ffn_parts[rank + 1])};
+    }
+    return out;
+}
+
+// One rank's share of one text block: replicas of the centered norms, the query/key/value/gate
+// rows of its KV heads (one fused parent), the matching columns of the output projection, its rows
+// of the fused gate/up parent and their input columns of down.
+LayerWeights bind_layer_share(Bindings& b, const TextConfig& config, std::uint32_t i,
+                              std::size_t rank, const TensorShare& share) {
+    const std::uint64_t h     = config.hidden_size;
+    const std::uint64_t d     = config.head_dim;
+    const std::uint64_t q     = config.query_width();
+    const std::uint64_t kv    = config.key_width();
+    const std::uint64_t width = config.intermediate_size;
+    const std::uint64_t group = config.num_attention_heads / config.num_key_value_heads;
+    const std::uint64_t q_begin = std::uint64_t(share.kv_head_begin) * group * d;
+    const std::uint64_t q_end   = std::uint64_t(share.kv_head_end) * group * d;
+    const std::uint64_t kv_begin = std::uint64_t(share.kv_head_begin) * d;
+    const std::uint64_t kv_end   = std::uint64_t(share.kv_head_end) * d;
+    const std::string p = "text/layers/" + std::to_string(i) + "/";
+    const std::string a = p + "attention/";
+    LayerWeights layer;
+    if (rank == 0) {
+        layer.input_norm          = b.direct(p + "input_norm", {h}, QType::FP32);
+        layer.post_attention_norm = b.direct(p + "post_attention_norm", {h}, QType::FP32);
+        layer.ffn_norm            = b.direct(p + "ffn_norm", {h}, QType::FP32);
+        layer.post_ffn_norm       = b.direct(p + "post_ffn_norm", {h}, QType::FP32);
+    } else {
+        layer.input_norm = bind_vector_replica(b, p + "input_norm", h, QType::FP32, rank);
+        layer.post_attention_norm =
+            bind_vector_replica(b, p + "post_attention_norm", h, QType::FP32, rank);
+        layer.ffn_norm      = bind_vector_replica(b, p + "ffn_norm", h, QType::FP32, rank);
+        layer.post_ffn_norm = bind_vector_replica(b, p + "post_ffn_norm", h, QType::FP32, rank);
+    }
+    const std::vector<std::string> attn_input{p + "attention_input"};
+    const std::array<Bindings::JointPart, 4> attention_parts{
+        Bindings::JointPart{a + "query", {q, h}, attn_input},
+        Bindings::JointPart{a + "key", {kv, h}, attn_input},
+        Bindings::JointPart{a + "value", {kv, h}, attn_input},
+        Bindings::JointPart{a + "gate", {q, h}, attn_input}};
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 4> attention_ranges{
+        std::pair{q_begin, q_end}, std::pair{kv_begin, kv_end},
+        std::pair{kv_begin, kv_end}, std::pair{q_begin, q_end}};
+    const auto qkvg = b.joint_rows(attention_parts, attention_ranges, rank);
+    layer.query  = qkvg[0];
+    layer.key    = qkvg[1];
+    layer.value  = qkvg[2];
+    layer.gate   = qkvg[3];
+    layer.output = b.piece(a + "output", {h, q}, {a + "gated_output"}, {}, rank,
+                           columns_range(q_begin, q_end));
+    const std::vector<std::string> mlp_input{p + "mlp_input"};
+    const std::array<Bindings::JointPart, 2> mlp_parts{
+        Bindings::JointPart{p + "mlp/gate", {width, h}, mlp_input},
+        Bindings::JointPart{p + "mlp/up", {width, h}, mlp_input}};
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 2> mlp_ranges{
+        std::pair{std::uint64_t(share.ffn_begin), std::uint64_t(share.ffn_end)},
+        std::pair{std::uint64_t(share.ffn_begin), std::uint64_t(share.ffn_end)}};
+    const auto gate_up = b.joint_rows(mlp_parts, mlp_ranges, rank);
+    layer.mlp_gate = gate_up[0];
+    layer.mlp_up   = gate_up[1];
+    layer.mlp_down =
+        b.piece(p + "mlp/down", {h, width}, {p + "mlp_product"}, {}, rank,
+                columns_range(share.ffn_begin, share.ffn_end));
+    return layer;
 }
 
 } // namespace
@@ -92,8 +231,9 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     if (!is_muse_glimmer(reader)) {
         throw artifact::ArtifactError("the artifact's text component is not MuseGlimmerForCausalLM");
     }
-    if (device.size() != 1) {
-        throw std::invalid_argument("Muse Glimmer runs on one device");
+    if (options.tensor_parallel ? device.size() < 2 : device.size() != 1) {
+        throw std::invalid_argument("Muse Glimmer runs on one device, or divides its dense "
+                                    "layers over several with --tensor-parallel");
     }
     if (options.vision && !has_vision(reader)) {
         throw artifact::ArtifactError("the artifact has no Muse Glimmer vision tower (convert "
@@ -114,23 +254,42 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     weights.token_embedding = b.parameter("text/token_embedding", {rows, h});
     weights.output_head     = b.parameter("text/output_head", {rows, h}, {"text/final_hidden"});
     weights.final_norm      = b.direct("text/final_norm", {h}, QType::FP32);
-    for (std::uint32_t i = 0; i < config.num_hidden_layers; ++i) {
-        const std::string p = "text/layers/" + std::to_string(i) + "/";
-        const std::string a = p + "attention/";
-        LayerWeights layer;
-        layer.input_norm          = b.direct(p + "input_norm", {h}, QType::FP32);
-        layer.post_attention_norm = b.direct(p + "post_attention_norm", {h}, QType::FP32);
-        layer.ffn_norm            = b.direct(p + "ffn_norm", {h}, QType::FP32);
-        layer.post_ffn_norm       = b.direct(p + "post_ffn_norm", {h}, QType::FP32);
-        layer.query    = b.parameter(a + "query", {q, h}, {p + "attention_input"});
-        layer.key      = b.parameter(a + "key", {kv, h}, {p + "attention_input"});
-        layer.value    = b.parameter(a + "value", {kv, h}, {p + "attention_input"});
-        layer.gate     = b.parameter(a + "gate", {q, h}, {p + "attention_input"});
-        layer.output   = b.parameter(a + "output", {h, q}, {a + "gated_output"});
-        layer.mlp_gate = b.parameter(p + "mlp/gate", {width, h}, {p + "mlp_input"});
-        layer.mlp_up   = b.parameter(p + "mlp/up", {width, h}, {p + "mlp_input"});
-        layer.mlp_down = b.parameter(p + "mlp/down", {h, width}, {p + "mlp_product"});
-        weights.layers.push_back(layer);
+    std::vector<TensorShare> shares;
+    std::vector<RankTextWeights> rank_text;
+    if (options.tensor_parallel) {
+        shares = plan_tensor_shares(b, config, options, device.size());
+        rank_text.resize(device.size());
+        rank_text[0].final_norm = weights.final_norm;
+        for (std::size_t rank = 1; rank < device.size(); ++rank) {
+            rank_text[rank].final_norm =
+                bind_vector_replica(b, "text/final_norm", h, QType::FP32, rank);
+        }
+        for (std::uint32_t i = 0; i < config.num_hidden_layers; ++i) {
+            weights.layers.push_back(bind_layer_share(b, config, i, 0, shares[0]));
+            for (std::size_t rank = 1; rank < device.size(); ++rank) {
+                rank_text[rank].layers.push_back(bind_layer_share(b, config, i, rank, shares[rank]));
+            }
+        }
+        rank_text[0].layers = weights.layers;
+    } else {
+        for (std::uint32_t i = 0; i < config.num_hidden_layers; ++i) {
+            const std::string p = "text/layers/" + std::to_string(i) + "/";
+            const std::string a = p + "attention/";
+            LayerWeights layer;
+            layer.input_norm          = b.direct(p + "input_norm", {h}, QType::FP32);
+            layer.post_attention_norm = b.direct(p + "post_attention_norm", {h}, QType::FP32);
+            layer.ffn_norm            = b.direct(p + "ffn_norm", {h}, QType::FP32);
+            layer.post_ffn_norm       = b.direct(p + "post_ffn_norm", {h}, QType::FP32);
+            layer.query    = b.parameter(a + "query", {q, h}, {p + "attention_input"});
+            layer.key      = b.parameter(a + "key", {kv, h}, {p + "attention_input"});
+            layer.value    = b.parameter(a + "value", {kv, h}, {p + "attention_input"});
+            layer.gate     = b.parameter(a + "gate", {q, h}, {p + "attention_input"});
+            layer.output   = b.parameter(a + "output", {h, q}, {a + "gated_output"});
+            layer.mlp_gate = b.parameter(p + "mlp/gate", {width, h}, {p + "mlp_input"});
+            layer.mlp_up   = b.parameter(p + "mlp/up", {width, h}, {p + "mlp_input"});
+            layer.mlp_down = b.parameter(p + "mlp/down", {h, width}, {p + "mlp_product"});
+            weights.layers.push_back(layer);
+        }
     }
     std::optional<VisionConfig> vision_config;
     std::optional<VisionWeights> vision;
@@ -248,6 +407,19 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
             aw.attention.push_back(b.direct(p + "attention", {h}, QType::FP32));
             aw.mlp.push_back(b.direct(p + "mlp", {h}, QType::FP32));
         }
+        if (options.tensor_parallel) {
+            rank_text[0].attention_directions = aw.attention;
+            rank_text[0].mlp_directions       = aw.mlp;
+            for (std::size_t rank = 1; rank < device.size(); ++rank) {
+                for (std::uint32_t i = 0; i < config.num_hidden_layers; ++i) {
+                    const std::string p = "ablation/layers/" + std::to_string(i) + "/";
+                    rank_text[rank].attention_directions.push_back(
+                        bind_vector_replica(b, p + "attention", h, QType::FP32, rank));
+                    rank_text[rank].mlp_directions.push_back(
+                        bind_vector_replica(b, p + "mlp", h, QType::FP32, rank));
+                }
+            }
+        }
     }
     InstanceInfo info;
     info.name = reader.directory().metadata.value("name", std::string("Muse-Glimmer-1.5"));
@@ -257,8 +429,12 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     // The stored NVFP4 A4 permissions hold only where the device runs the 120a code; elsewhere the
     // projections run their A16 routes, which decode the stored codes before the product. Muse has
     // no --ada-fp8 knob: it stores no A8 permission.
-    const std::array tiers{ops::device_tier(device.rank(0).device)};
-    const std::array ccs{ops::device_compute_capability(device.rank(0).device)};
+    std::vector<ops::DeviceTier> tiers(device.size());
+    std::vector<int> ccs(device.size());
+    for (std::size_t rank = 0; rank < device.size(); ++rank) {
+        tiers[rank] = ops::device_tier(device.rank(rank).device);
+        ccs[rank]   = ops::device_compute_capability(device.rank(rank).device);
+    }
     qwen3_5::loading::apply_rank_policies(b, tiers, ccs, false);
     auto pending         = std::move(b.weights);
     auto materialization = std::move(binder).finish();
@@ -272,6 +448,9 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     model->vision_          = std::move(vision);
     model->ablation_config_ = std::move(ablation_config);
     model->ablation_        = std::move(ablation);
+    model->tensor_parallel_ = options.tensor_parallel;
+    model->shares_          = std::move(shares);
+    model->rank_text_       = std::move(rank_text);
     if (dflash2_ids) {
         const auto tensor = [&](WeightId id, std::initializer_list<std::int32_t> extents) {
             const Tensor t = weight_tensor(model->weight(id).view, extents);
