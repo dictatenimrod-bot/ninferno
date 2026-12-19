@@ -9,6 +9,8 @@ target_sources(ninfer_model_loading PRIVATE
 )
 target_sources(ninfer_model_runtime PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/executor.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/head_lora.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/head_lora.cu"
   "${CMAKE_CURRENT_LIST_DIR}/dflash2.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/dmtp.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/draft_mentions.cpp"

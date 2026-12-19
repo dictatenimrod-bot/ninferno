@@ -440,13 +440,14 @@ struct GraftSource {
     std::filesystem::path path;
 };
 
-// A LoRA adapter in llama.cpp's GGUF form (convert_lora_to_gguf.py, `adapter.type` lora). NInfer
-// runs the adapters that remove one residual direction r: rank one at every site, the same
-// B = -r everywhere and A = r^T W, on the token embedding and on the outputs of the layers that
-// write the residual (attn_output, ssm_out, ffn_down), as abliteration tools write them. Each
-// site's output o becomes o - s * alpha * r (r^T o), which is what llama.cpp computes for such an
-// adapter. A request selects its scale s (PromptOptions::lora); `scale` is the default for
-// requests that name none. Qwen3.5-core models only.
+// A LoRA adapter in llama.cpp's GGUF form (convert_lora_to_gguf.py, `adapter.type` lora). On
+// Qwen3.5-core models NInfer runs the adapters that remove one residual direction r: rank one at
+// every site, the same B = -r everywhere and A = r^T W, on the token embedding and on the outputs
+// of the layers that write the residual (attn_output, ssm_out, ffn_down), as abliteration tools
+// write them. Each site's output o becomes o - s * alpha * r (r^T o), which is what llama.cpp
+// computes for such an adapter. On Qwen4Exp artifacts NInfer runs output-head adapters instead:
+// `output.weight` only, whose scaled logits llama.cpp-style LoRA adds to the head's. A request
+// selects its scale s (PromptOptions::lora); `scale` is the default for requests that name none.
 struct LoraAdapterSource {
     std::filesystem::path path;
     float scale = 1.0F;

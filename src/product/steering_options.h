@@ -40,9 +40,9 @@ struct SteeringFlags {
 };
 
 inline constexpr std::string_view kSteeringHelp =
-    "  --lora FNAME[,FNAME...]       load llama.cpp LoRA adapters (GGUF) that remove a\n"
-    "                                residual direction, at scale 1; repeatable, at\n"
-    "                                most 8 (Qwen3.5-core models)\n"
+    "  --lora FNAME[,FNAME...]       load llama.cpp LoRA adapters (GGUF) at scale 1; repeatable,\n"
+    "                                at most 8. Qwen3.5-core models run them on the residual;\n"
+    "                                Qwen4Exp models on the output head (output.weight only)\n"
     "  --lora-scaled FNAME:SCALE[,...]\n"
     "                                load adapters at the given scales\n"
     "  --lora-init-without-apply     run every adapter at scale 0 unless a request\n"

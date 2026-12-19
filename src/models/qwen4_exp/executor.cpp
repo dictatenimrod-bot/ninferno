@@ -955,6 +955,9 @@ struct SequenceState {
     bool drafter_follows = true;
     // The loop adapter's LoopCD-Hidden is off for the sequence's tokens (Executor::set_loop_cd).
     bool loop_cd_off = false;
+    // The request's scale for each loaded output-head adapter (Executor::set_lora_scales), the
+    // adapters' default scales until set (ExecutorOptions::head_lora).
+    std::array<float, kMaximumLoraAdapters> lora_scales{};
     // The last verify(): the n-gram context before it and the tokens it ran.
     NgramContext verify_context;
     std::vector<std::int32_t> verify_tokens;
@@ -1347,6 +1350,11 @@ struct Executor::Impl {
     // Tensor parallelism: the whole head on rank 0, for a prompt pass of many logits
     // (run_whole_head); `head` is then rank 0's rows of it, for the divided head.
     Projection whole_head;
+    // The output-head LoRA adapters on the head rank's device (ExecutorOptions::head_lora), and
+    // the coefficients of the head call being launched ([columns][adapters] FP32, filled by the
+    // head rank's launch thread).
+    HeadLora head_lora;
+    std::vector<float> head_lora_coefs;
     HcPlan final_mixer;
     std::vector<LayerPlan> layers;
     static constexpr std::size_t kSegmentLayers = 6;
@@ -1822,6 +1830,11 @@ struct Executor::Impl {
             throw std::invalid_argument(
                 "qwen4_exp executor: tensor parallelism serves --prefill-chunk up to 4096");
         }
+        if (!options.head_lora.empty()) {
+            // A request's per-column adapter scales cannot be baked into a captured graph: every
+            // head call uploads its own coefficients.
+            options.cuda_graphs = false;
+        }
         if (options.ngram) {
             table = std::make_unique<NgramTableReader>(options.ngram->layout, options.ngram_read);
         }
@@ -2111,6 +2124,9 @@ struct Executor::Impl {
         if (auto_positions != 0) { stream_kv(auto_positions); }
         plan_vision();
         allocate_ranks();
+        if (!options.head_lora.empty()) {
+            head_lora = HeadLora(options.head_lora, device, model.head_rank(), max_logit_rows);
+        }
         allocate_loop();
         allocate_exchange();
         allocate_vision();
@@ -2455,6 +2471,91 @@ struct Executor::Impl {
             CUDA_CHECK(cudaMemcpyAsync(static_cast<float*>(rank.loop_omega.p) + sequence, &omega,
                                        sizeof(omega), cudaMemcpyHostToDevice, rank.stream));
         }
+    }
+
+    void set_lora_scales(std::uint32_t sequence, std::span<const float> scales) {
+        auto& stored = sequences.at(sequence).lora_scales;
+        stored.fill(0.0F);
+        const std::size_t count = std::min(scales.size(), std::size_t(kMaximumLoraAdapters));
+        std::copy_n(scales.begin(), count, stored.begin());
+    }
+
+    // The loaded output-head adapters' count.
+    [[nodiscard]] std::size_t head_lora_count() const noexcept {
+        return head_lora.empty() ? 0 : head_lora.size();
+    }
+
+    // One sequence's `columns` logits columns' head LoRA coefficients, into `out`
+    // ([columns][adapters] FP32): the sequence's request scale, per adapter.
+    void fill_head_lora_coefs(const SequenceState& sequence, std::int32_t columns,
+                              float* out) const {
+        const std::size_t na = head_lora_count();
+        for (std::int32_t j = 0; j < columns; ++j) {
+            for (std::size_t a = 0; a < na; ++a) {
+                out[std::size_t(j) * na + a] = sequence.lora_scales[a];
+            }
+        }
+    }
+
+    // The same over a head call's parts: logits column j is the sequence of pass column
+    // `first + j` (the parts cover the pass's columns [0, t) in order); a branch pass's columns
+    // are each branch's last, all one sequence's.
+    void fill_head_lora_coefs(std::span<const Part> parts, std::int32_t first, std::int32_t columns,
+                              float* out) const {
+        const std::size_t na = head_lora_count();
+        if (parts.empty()) {
+            std::fill_n(out, std::size_t(columns) * na, 0.0F);
+            return;
+        }
+        if (branch_origin != nullptr) {
+            fill_head_lora_coefs(*parts.front().sequence, columns, out);
+            return;
+        }
+        std::size_t part = 0;
+        for (std::int32_t j = 0; j < columns; ++j) {
+            const std::int32_t column = first + j;
+            while (part + 1 < parts.size() &&
+                   parts[part].column + parts[part].count <= column) {
+                ++part;
+            }
+            const auto& scales = parts[part].sequence->lora_scales;
+            for (std::size_t a = 0; a < na; ++a) {
+                out[std::size_t(j) * na + a] = scales[a];
+            }
+        }
+    }
+
+    // Adds the adapters' scaled contribution to a head call's BF16 logits columns, once per
+    // call: `x` is the head's BF16 [hidden, columns] read and `logits` the BF16 [vocab, columns]
+    // the projection wrote, on the head rank's `stream`. Nothing without adapters or when every
+    // column's scales are zero.
+    void apply_head_lora(const void* x, void* logits, const float* scales, std::int32_t columns,
+                         cudaStream_t stream) {
+        if (head_lora.empty() || columns <= 0) { return; }
+        const std::size_t na = head_lora_count();
+        bool any            = false;
+        for (std::size_t j = 0; j < std::size_t(columns) * na && !any; ++j) {
+            any = scales[j] != 0.0F;
+        }
+        if (any) { head_lora.apply(x, logits, scales, columns, stream); }
+    }
+
+    // The same for one sequence's columns (a span's chunk read).
+    void apply_head_lora(const SequenceState& sequence, std::int32_t columns, const void* x,
+                         void* logits, cudaStream_t stream) {
+        if (head_lora.empty() || columns <= 0) { return; }
+        head_lora_coefs.resize(std::size_t(columns) * head_lora_count());
+        fill_head_lora_coefs(sequence, columns, head_lora_coefs.data());
+        apply_head_lora(x, logits, head_lora_coefs.data(), columns, stream);
+    }
+
+    // The same for a head call whose logits columns belong to `parts`' sequences.
+    void apply_head_lora(std::span<const Part> parts, std::int32_t first, std::int32_t columns,
+                         const void* x, void* logits, cudaStream_t stream) {
+        if (head_lora.empty() || columns <= 0) { return; }
+        head_lora_coefs.resize(std::size_t(columns) * head_lora_count());
+        fill_head_lora_coefs(parts, first, columns, head_lora_coefs.data());
+        apply_head_lora(x, logits, head_lora_coefs.data(), columns, stream);
     }
 
     // LoopCD's lanes of a pass's columns [column, column + count): each column's staged slot.
@@ -6096,6 +6197,9 @@ struct Executor::Impl {
         sequence.media_rope.clear();
         sequence.rope_delta  = 0;
         sequence.drafter_follows = true;
+        for (std::size_t a = 0; a < head_lora_count(); ++a) {
+            sequence.lora_scales[a] = options.head_lora.at(a).default_scale;
+        }
         for (std::size_t i = 0; i < layers.size(); ++i) {
             each_part(sequence, i, [&](std::size_t r, const LayerPlan&, LayerState& state) {
                 RankBinding bind(device, r);
@@ -8754,6 +8858,10 @@ struct Executor::Impl {
         Tensor logits(base, DType::BF16,
                       {static_cast<std::int32_t>(config.vocab_size), head_mixed.ne[1]});
         project(head, head_mixed, logits, *rank.workspace, rank.stream);
+        // The output-head adapters' scaled contribution, once per column.
+        apply_head_lora(parts, t - static_cast<std::int32_t>(logit_rows),
+                        static_cast<std::int32_t>(logit_rows), head_mixed.data, base,
+                        rank.stream);
     }
 
     // Tensor parallelism: a prompt pass's logits of more than one gather's columns, which rank 0
@@ -8773,6 +8881,8 @@ struct Executor::Impl {
                           DType::BF16, {vocab, count});
             project(whole_head, x, logits, *rank.workspace, rank.stream);
         }
+        // The output-head adapters' scaled contribution, once over all the columns.
+        apply_head_lora(parts, t - columns, columns, head_mixed.data, rank.logits, rank.stream);
     }
 
     // Tensor parallelism: the head divided over the ranks, in every pass but a prompt's of more
@@ -8837,6 +8947,11 @@ struct Executor::Impl {
                 }
             });
         }
+        // The output-head adapters' scaled contribution, once over all the columns rank 0
+        // gathered: the other ranks projected only their rows, which arrived here whole.
+        apply_head_lora(parts, t - static_cast<std::int32_t>(logit_rows),
+                        static_cast<std::int32_t>(logit_rows), mixed[0].data, first.logits,
+                        first.stream);
     }
 
     // The read of the last `logit_rows` columns of `rank`'s stack through `mixer` (the rank's
@@ -10893,7 +11008,8 @@ struct Executor::Impl {
             // gets the logits forward() leaves for it.
             const auto rows      = static_cast<std::int32_t>(logit_rows);
             const auto vocab     = static_cast<std::int32_t>(config.vocab_size);
-            const auto read_head = [&](float* stack, std::int32_t n, std::size_t column) {
+            const auto read_head = [&](float* stack, std::int32_t n, std::size_t column,
+                                       const SequenceState& sequence) {
                 const Tensor read(stack, DType::FP32, {h, hc, n});
                 Tensor head_mixed(rank.mixed, DType::BF16, {h, n});
                 {
@@ -10901,21 +11017,22 @@ struct Executor::Impl {
                     ops::hyper_connection_read(read, final_mixer.weights(), config.rms_norm_eps,
                                                *rank.workspace, head_mixed, nullptr, st);
                 }
-                Tensor logits(static_cast<std::byte*>(rank.logits) +
-                                  column * std::size_t(vocab) * 2,
-                              DType::BF16, {vocab, n});
+                auto* base = static_cast<std::byte*>(rank.logits) + column * std::size_t(vocab) * 2;
+                Tensor logits(base, DType::BF16, {vocab, n});
                 project(head, head_mixed, logits, *rank.workspace, st);
+                // The output-head adapters' scaled contribution, once per column.
+                apply_head_lora(sequence, n, head_mixed.data, base, st);
             };
             for (std::size_t p = 0; p < lasts.size(); ++p) {
                 if (rows == 0 || wanted[p] == 0) { continue; }
                 const SpanChunk& chunk = chunks[lasts[p]];
                 read_head(chunk_stack(lasts[p]) + width * std::size_t(chunk.count - rows), rows,
-                          p * std::size_t(rows));
+                          p * std::size_t(rows), *chunk.sequence);
             }
             for (std::size_t k = 0; k < chunks.size(); ++k) {
                 const auto rows_read = std::size_t(chunks[k].count);
                 if (!score.before(chunks[k].at + rows_read)) { continue; }
-                read_head(chunk_stack(k), chunks[k].count, 0);
+                read_head(chunk_stack(k), chunks[k].count, 0, *chunks[k].sequence);
                 score.hand(chunks[k].at, row_logits(rows_read));
             }
             for (const SpanChunk& chunk : chunks) {
@@ -14143,6 +14260,9 @@ void Executor::mention(std::span<const std::int32_t> tokens) {
 void Executor::set_loop_cd(std::uint32_t sequence, bool on) { impl_->set_loop_cd(sequence, on); }
 bool Executor::loop_cd_off(std::uint32_t sequence) const {
     return impl_->sequences.at(sequence).loop_cd_off;
+}
+void Executor::set_lora_scales(std::uint32_t sequence, std::span<const float> scales) {
+    impl_->set_lora_scales(sequence, scales);
 }
 
 void Executor::warm_up() {

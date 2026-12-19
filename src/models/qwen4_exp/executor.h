@@ -29,6 +29,7 @@
 #include "ninfer/kv_cache_storage.h"
 #include "ninfer/observability/resources.h"
 #include "models/qwen4_exp/expert_cache.h"
+#include "models/qwen4_exp/head_lora.h"
 #include "models/qwen4_exp/hybrid_experts.h"
 #include "models/qwen4_exp/kv_pages.h"
 #include "models/qwen4_exp/model.h"
@@ -175,6 +176,11 @@ struct ExecutorOptions {
     // whether a prompt chunk's partials cross rounded to BF16 (Rounded partials there).
     TensorParallelTransport tensor_parallel_transport = TensorParallelTransport::Auto;
     TensorParallelPartials tensor_parallel_prompt_partials = TensorParallelPartials::Fp32;
+    // Output-head LoRA adapters (llama.cpp GGUF, output.weight only), loaded against the model's
+    // geometry: each request scales them through set_lora_scales(), and every head pass adds
+    // their contribution to the logits. Loading adapters turns the CUDA Graphs off (a
+    // request's per-column scales cannot be baked into a captured graph).
+    std::vector<HeadLoraAdapter> head_lora;
 };
 
 // One media item of a prompt for the Vision tower: its patches, the frontend's control and the name
@@ -359,6 +365,11 @@ public:
     // (loop_cd_off) and restoring them sets it. No effect without LoopCD-Hidden.
     void set_loop_cd(std::uint32_t sequence, bool on);
     [[nodiscard]] bool loop_cd_off(std::uint32_t sequence) const;
+    // The request's scale for each loaded output-head adapter (ExecutorOptions::head_lora, in
+    // order), up to kMaximumLoraAdapters floats: the sequence's passes from now on add each
+    // adapter's contribution times its scale to their logits. A reset restores the adapters'
+    // default scales. No effect without adapters.
+    void set_lora_scales(std::uint32_t sequence, std::span<const float> scales);
     // Discards a pass interrupted inside a layer, draining its row reads and device work before
     // releasing provisional state. The caller must discard this sequence's reusable prefix.
     void abort(std::uint32_t sequence);

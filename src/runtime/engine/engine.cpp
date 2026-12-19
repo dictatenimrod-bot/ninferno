@@ -151,13 +151,18 @@ EngineOptions with_family_kv_host_tier(EngineOptions options) {
     return options;
 }
 
-// LoRA adapters and control vectors edit the Qwen3.5 text layers' residual.
+// LoRA adapters and control vectors edit the Qwen3.5 text layers' residual. Qwen4Exp's family
+// scales its output head's logits instead: its core loads output-head adapters (its own
+// `output.weight` LoRA), and control vectors have no site there.
 EngineOptions with_family_steering(EngineOptions options) {
-    if ((!options.lora_adapters.empty() || !options.control_vectors.empty()) &&
-        own_family_artifact(options.artifact_path)) {
+    if (!options.control_vectors.empty() && own_family_artifact(options.artifact_path)) {
         throw std::invalid_argument(
-            "--lora and --control-vector apply to Qwen3_5ForCausalLM and Qwen3_5MoeForCausalLM "
-            "artifacts");
+            "--control-vector applies to Qwen3_5ForCausalLM and Qwen3_5MoeForCausalLM artifacts");
+    }
+    if (!options.lora_adapters.empty() && own_family_artifact(options.artifact_path) &&
+        !runtime::is_qwen4_exp_artifact(options.artifact_path)) {
+        throw std::invalid_argument(
+            "--lora applies to Qwen3_5ForCausalLM, Qwen3_5MoeForCausalLM and Qwen4Exp artifacts");
     }
     return options;
 }

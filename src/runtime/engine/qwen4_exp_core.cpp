@@ -15,9 +15,11 @@
 #include "core/startup.h"
 #include "core/tensor_parallel.h"
 #include "models/qwen3_5/frontend/prepared_prompt.h"
+#include "models/qwen3_5/frontend/steering.h"
 #include "models/qwen3_5/program/vision_control.h"
 #include "models/qwen3_5/program/vision_embedding_key.h"
 #include "models/qwen4_exp/ngram_component.h"
+#include "models/qwen4_exp/head_lora.h"
 #include "models/qwen4_exp/streamed_kv_policy.h"
 #include "models/qwen4_exp/ngram_profile.h"
 #include "models/qwen4_exp/verification.h"
@@ -197,6 +199,21 @@ std::uint64_t unit_key(const models::qwen3_5::VisionItem& item, std::size_t unit
     for (const double stamp : item.timestamps) { mix(std::bit_cast<std::uint64_t>(stamp)); }
     mix(unit);
     return key;
+}
+
+// The frontend's steering for the output-head adapters: only the identity resolve_lora_scales and
+// lora_identity read -- path, default scale and the file's digest. The residual direction fields
+// stay empty: Qwen4 scales the head's logits, not the residual.
+std::shared_ptr<const models::qwen3_5::Steering> make_head_lora_steering(
+    const std::vector<models::qwen4_exp::HeadLoraAdapter>& adapters) {
+    auto steering = std::make_shared<models::qwen3_5::Steering>();
+    for (const models::qwen4_exp::HeadLoraAdapter& adapter : adapters) {
+        steering->adapters.push_back(models::qwen3_5::DirectionAdapter{
+            .path          = adapter.path,
+            .default_scale = adapter.default_scale,
+            .digest        = adapter.digest});
+    }
+    return steering;
 }
 
 } // namespace
@@ -428,6 +445,12 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
         }
     }
     inspect.complete();
+    // Output-head LoRA adapters (llama.cpp GGUF): validated against the model's geometry here,
+    // the Executor uploads them to the head rank, and the frontend carries their identity for the
+    // requests' scales and cache keys.
+    const std::vector<models::qwen4_exp::HeadLoraAdapter> head_lora =
+        models::qwen4_exp::load_head_lora_adapters(options.lora_adapters, text.hidden_size,
+                                                   text.vocab_size);
     install_device_route_profile_for(options, device);
     models::qwen4_exp::LoadOptions load;
     load.artifact     = options.artifact_path;
@@ -515,6 +538,8 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
              .vision_max_merged_tokens = options.vision_max_merged_tokens,
              .vision_adaptive_video    = options.vision_adaptive_video,
              .thinking_budget_message  = options.thinking_budget_message,
+             .steering = head_lora.empty() ? nullptr
+                                           : make_head_lora_steering(head_lora),
              .loop_cd = text.loop && text.loop->looping() && text.loop->cd_omega != 0}),
         .executor = nullptr,
         .capacity = options.max_context});
@@ -558,6 +583,10 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
     // Flash-Next and Edge0 keep their graphs with host or disk experts on every driver: Edge0's
     // host experts served with them on Windows (#357).
     executor.cuda_graphs = options.cuda_graph_mode != CudaGraphMode::Off;
+    // The output-head adapters' per-request, per-column scales cannot be baked into a captured
+    // graph: every head call uploads its own coefficients.
+    if (!head_lora.empty()) { executor.cuda_graphs = false; }
+    executor.head_lora = head_lora;
     executor.sampled_drafts = !dmtp && options.gumbel_sampling;
     // The controller of --adaptive-mtp picks each round's steps once the host has the run.
     executor.follow_drafts            = speculative.mtp_policy != MtpDraftPolicy::Adaptive;
@@ -1088,6 +1117,9 @@ struct Qwen4ExpCore::Request {
     // A chat prompt with thinking off runs without the loop adapter's LoopCD-Hidden
     // (PreparedPromptData::loop_cd_off); it resumes only from states computed so.
     bool loop_cd_off = false;
+    // The request's scale for each loaded output-head adapter (PreparedPromptData::lora_scales);
+    // zero for all without adapters. Set on the sequence when the request is admitted.
+    std::array<float, kMaximumLoraAdapters> lora_scales{};
     // Engine::submit_branches: the prompt is the branches' shared prefix, and once it is in, each
     // branch runs from the snapshot at its end and its first token is read. branch_fed counts the
     // current branch's tokens fed, branch_results the branches read; the first branch's token and
@@ -2374,6 +2406,8 @@ struct Qwen4ExpCore::Impl {
         }
         // A previous request's look-ahead encode (NINFER_VISION_PARALLEL) is not this one's.
         executor.reset_media(s);
+        // The request's output-head adapter scales, before its first pass.
+        executor.set_lora_scales(s, r.lora_scales);
         refill(r);
         executor.expect_context(s, prompt_n);
         executor.set_loop_cd(s, !r.loop_cd_off);
@@ -4931,6 +4965,15 @@ Qwen4ExpCore::make_request(GroupMember& member, std::optional<std::uint32_t>& bu
                   [](const MediaMark& a, const MediaMark& b) { return a.begin < b.begin; });
         request->reusable    = options.execution.allow_prefix_reuse && identity.reusable;
         request->loop_cd_off = data.loop_cd_off;
+        std::copy(data.lora_scales.begin(), data.lora_scales.end(),
+                  request->lora_scales.begin());
+        // The adapters' scales change every token's logits: a prefix cached under another scale
+        // would corrupt the request, so one that runs any adapter at a nonzero scale reuses
+        // nothing and feeds nothing. A request that runs them all at zero behaves as before.
+        if (std::any_of(request->lora_scales.begin(), request->lora_scales.end(),
+                        [](float scale) { return scale != 0.0F; })) {
+            request->reusable = false;
+        }
         request->anchor_at   = prompt_n;
         if (identity.rewrite_checkpoint &&
             identity.rewrite_checkpoint->kind ==
