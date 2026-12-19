@@ -8,10 +8,12 @@
 #include "core/mapped_host_copy.h"
 #include "core/paged_kv_view.h"
 #include "core/paged_kv_storage.h"
+#include "core/sealed_kv.h"
 #include "core/stage_plan.h"
 #include "core/tensor_split.h"
 #include "models/qwen3_5/load/bindings.h"
 #include "models/qwen3_5/load/vision_cpu.h"
+#include "runtime/engine/diagnostics.h"
 
 #include <algorithm>
 #include <cmath>
@@ -30,6 +32,7 @@ struct LoadPlan::Impl {
     std::filesystem::path artifact_path;
     ModelWeights weights;
     std::vector<loading::PendingWeight> pending;
+    loading::Bindings::PolicyTally activation_tally;
     artifact::MaterializationPlan materialization;
     FrontendResources resources;
     InstanceInfo info;
@@ -88,8 +91,18 @@ std::vector<ops::DeviceTier> rank_tiers(const DeviceContext& device) {
     return tiers;
 }
 
+std::vector<int> rank_compute_capabilities(const DeviceContext& device) {
+    std::vector<int> ccs;
+    ccs.reserve(device.size());
+    for (std::size_t rank = 0; rank < device.size(); ++rank) {
+        ccs.push_back(ops::device_compute_capability(device.rank(rank).device));
+    }
+    return ccs;
+}
+
 LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options,
-                   std::filesystem::path artifact_path, std::vector<ops::DeviceTier> rank_tiers) {
+                   std::filesystem::path artifact_path, std::vector<ops::DeviceTier> rank_tiers,
+                   std::vector<int> rank_ccs) {
     auto out     = std::make_unique<LoadPlan::Impl>();
     out->options = options;
     out->artifact_path = std::move(artifact_path);
@@ -169,7 +182,11 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options,
     }
     loading::apply_storage_trades(bindings, out->config, out->weights, options);
     if (rank_tiers.empty()) { rank_tiers.assign(options.ranks, ops::current_device_tier()); }
-    loading::apply_rank_policies(bindings, rank_tiers);
+    if (rank_ccs.empty()) {
+        rank_ccs.assign(options.ranks, ops::current_device_compute_capability());
+    }
+    loading::apply_rank_policies(bindings, rank_tiers, rank_ccs, options.ada_fp8);
+    bindings.finalize_tally();
     loading::apply_device_layouts(bindings, out->weights, rank_tiers);
     if (options.overlay_vision()) {
         loading::apply_vision_overlay_placement(bindings, out->weights, mtp_parameters,
@@ -199,14 +216,16 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options,
             bindings.use(out->weights.draft->output_head,
                          std::string(options.speculative_component()) + "/final_hidden");
     }
-    out->pending         = std::move(bindings.weights);
-    out->materialization = std::move(binder).finish(
+    out->activation_tally = bindings.policy_tally();
+    out->pending          = std::move(bindings.weights);
+    out->materialization  = std::move(binder).finish(
         options.overlay_vision() ? EvictableWeightPool::kChunkBytes : 1);
     out->info.name       = reader.directory().metadata.value(
         "name", std::string(architecture_name(text.architecture)));
     out->info.metadata_json   = reader.directory().metadata.dump();
     out->info.provenance_json = reader.directory().provenance.dump();
     out->info.artifact_id     = reader.artifact_id();
+    out->info.expert_counts   = reader.directory().expert_counts;
     return LoadPlan(std::move(out));
 }
 
@@ -311,9 +330,19 @@ std::uint64_t head_stage_bytes(const artifact::Reader& reader, loading::Bindings
 std::uint64_t mtp_kv_bytes_per_token(const Config& config, KvCacheStorage kv_storage) {
     if (!config.mtp || !config.text.attention) { return 0; }
     const auto& attention = *config.text.attention;
-    const PagedKVStorageLayout storage =
-        paged_kv_storage_layout(kv_storage, static_cast<std::int32_t>(attention.head_dim));
+    const PagedKVStorageLayout storage = paged_kv_storage_layout(
+        unsealed_kv_storage(kv_storage), static_cast<std::int32_t>(attention.head_dim));
     return std::uint64_t(attention.num_key_value_heads) * storage.physical_bytes_per_token_head();
+}
+
+// The edge rows of `kv_heads` heads of one attention layer in every state slot (a sealed cache).
+std::uint64_t sealed_edge_bytes(const TextConfig& text, const StageSizing& sizing,
+                                std::uint64_t kv_heads) {
+    if (!kv_storage_sealed(sizing.kv_storage) || !text.attention) { return 0; }
+    return 2ULL * sizing.state_slots *
+           static_cast<std::uint64_t>(
+               sealed_kv_edge_role_bytes(static_cast<std::int32_t>(text.attention->head_dim),
+                                         static_cast<std::int32_t>(kv_heads)));
 }
 
 } // namespace
@@ -358,6 +387,7 @@ std::vector<std::uint32_t> default_stage_layers(const artifact::Reader& reader,
             cost.kv_bytes_per_page_group = static_cast<std::uint64_t>(kPagedKVPageSize) *
                                            text.attention->num_key_value_heads *
                                            storage.physical_bytes_per_token_head();
+            cost.state_bytes = sealed_edge_bytes(text, sizing, text.attention->num_key_value_heads);
         } else if (text.gdn) {
             // The convolution window and the recurrent matrix of every state slot.
             const auto& gdn = *text.gdn;
@@ -449,8 +479,9 @@ std::uint64_t attention_kv_bytes(const TextConfig& text, const StageSizing& sizi
     if (!text.attention) { return 0; }
     const PagedKVStorageLayout storage = paged_kv_storage_layout(
         sizing.kv_storage, static_cast<std::int32_t>(text.attention->head_dim));
-    return sizing.kv_tokens * text.full_attention_layers * kv_heads *
-           storage.physical_bytes_per_token_head();
+    return text.full_attention_layers *
+           (sizing.kv_tokens * kv_heads * storage.physical_bytes_per_token_head() +
+            sealed_edge_bytes(text, sizing, kv_heads));
 }
 
 SplitSizes split_sizes(const artifact::Reader& reader, LoadOptions options,
@@ -539,8 +570,9 @@ struct RankBytes {
 
 RankBytes rank_bytes(const artifact::Reader& reader, const LoadOptions& options,
                      const StageSizing& sizing, const std::filesystem::path& artifact_path,
-                     const std::vector<ops::DeviceTier>& rank_tiers) {
-    const LoadPlan plan = plan_load(reader, options, artifact_path, rank_tiers);
+                     const std::vector<ops::DeviceTier>& rank_tiers,
+                     const std::vector<int>& rank_ccs) {
+    const LoadPlan plan = plan_load(reader, options, artifact_path, rank_tiers, rank_ccs);
     const auto& text    = plan.config().text;
     RankBytes out;
     out.shares = plan.weights().text.tensor_shares;
@@ -627,7 +659,8 @@ std::optional<std::vector<double>>
 refit_tensor_split(const artifact::Reader& reader, const LoadOptions& options,
                    const StageSizing& sizing, std::span<const std::int64_t> spare,
                    std::span<const double> speed, const std::filesystem::path& artifact_path,
-                   const std::vector<ops::DeviceTier>& rank_tiers) {
+                   const std::vector<ops::DeviceTier>& rank_tiers,
+                   const std::vector<int>& rank_ccs) {
     const std::size_t ranks = options.tensor_split.size();
     if (ranks < 2 || spare.size() != ranks || speed.size() != ranks) {
         throw std::invalid_argument(
@@ -655,7 +688,7 @@ refit_tensor_split(const artifact::Reader& reader, const LoadOptions& options,
     // asked for, and each candidate must then fit every rank.
     const bool fits = rooms >= 1.0;
     const auto place = [&](const LoadOptions& at) {
-        return rank_bytes(reader, at, sizing, artifact_path, rank_tiers);
+        return rank_bytes(reader, at, sizing, artifact_path, rank_tiers, rank_ccs);
     };
     const RankBytes loaded = place(options);
     RankBytes placed;
@@ -811,6 +844,7 @@ refit_tensor_split(const artifact::Reader& reader, const LoadOptions& options,
 
 std::unique_ptr<Model> materialize_model(LoadPlan&& plan, DeviceContext& device,
                                          const StartupObserver* observer,
+                                         const DiagnosticObserver* diagnostics,
                                          const artifact::MaterializeOptions& materialize) {
     if (!plan.impl_) { throw artifact::ArtifactError("load plan was already consumed"); }
     auto data = std::move(plan.impl_);
@@ -835,15 +869,35 @@ std::unique_ptr<Model> materialize_model(LoadPlan&& plan, DeviceContext& device,
                     });
     }
     const auto& reader = *data->materialization.source;
+    const artifact::WeightValues weight_values = reader.weights();
     artifact::MaterializeOptions settled = materialize;
     settled.device_shortage_hint         = loading::device_experts_hint(
         data->options.expert_residency, std::holds_alternative<MoeConfig>(data->config.text.ffn));
+    if (data->options.expert_residency == ExpertResidency::Host) {
+        const auto pieces = loading::host_expert_pieces(reader, data->pending, data->weights);
+        order_pinned_experts(data->materialization, device, reader, "qwen3.5-moe", pieces,
+                             data->options.expert_pinning);
+    }
     auto backing = artifact::materialize(reader,
                                          std::move(data->materialization), device, observer,
                                          std::move(pool), settled);
     auto experts = loading::expert_sources(reader, data->pending, data->weights, backing,
                                             data->options, data->artifact_path);
     auto bound   = loading::resolve_weights(std::move(data->pending), backing);
+#if defined(NINFER_SM8X_COMPAT)
+    if (diagnostics && data->activation_tally.any()) {
+        // One line per load: the activation policy the stored weights actually run with, after
+        // the build's unit check and the rank-level --ada-fp8 decision. "demoted to A16 0" on an
+        // 89 build is the FP8 A8 route live; without --ada-fp8 (or in a build without the unit)
+        // an Ada rank demotes each stored A8 permission to A16.
+        runtime::publish_diagnostic(
+            *diagnostics, DiagnosticLevel::Info,
+            "activation policy: FP8-E4M3 A8 kept %zu use(s), demoted to A16 %zu; "
+            "NVFP4 A4 kept %zu, demoted %zu",
+            data->activation_tally.fp8_a8_kept, data->activation_tally.fp8_a8_demoted,
+            data->activation_tally.nvfp4_a4_kept, data->activation_tally.nvfp4_a4_demoted);
+    }
+#endif
     std::optional<VisionOverlayLayout> vision_overlay;
     if (data->options.overlay_vision()) {
         vision_overlay =
@@ -861,16 +915,18 @@ std::unique_ptr<Model> materialize_model(LoadPlan&& plan, DeviceContext& device,
         // On the head's device, where the drafts' embedding, head and round state are.
         model->dspine_ = dspine::load_model(
             draft_path, device, observer,
-            artifact::MaterializeOptions{.suspendable = materialize.suspendable});
+            artifact::MaterializeOptions{.suspendable = materialize.suspendable}, weight_values);
     }
     return model;
 }
 
 std::unique_ptr<Model> load_model(const std::filesystem::path& path, LoadOptions options,
-                                  DeviceContext& device, const StartupObserver* observer) {
+                                  DeviceContext& device, const StartupObserver* observer,
+                                  const DiagnosticObserver* diagnostics) {
     artifact::Reader reader(path);
-    return materialize_model(plan_load(reader, options, path, rank_tiers(device)), device,
-                             observer);
+    return materialize_model(plan_load(reader, options, path, rank_tiers(device),
+                                       rank_compute_capabilities(device)),
+                             device, observer, diagnostics);
 }
 
 } // namespace ninfer::models::qwen3_5

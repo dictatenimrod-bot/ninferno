@@ -34,6 +34,7 @@ enum class SpeculativeBackend : std::uint8_t {
     DFlash2,
     DSpark, // the release's DSpark drafter (DeepSeek-V4.1, Inkling 2)
     DSpine, // a standalone DSpine drafter artifact (SpeculativeOptions::draft_model)
+    DMtp, // Qwen4-35B-A3B MTP followed by a standalone DMTP block
 };
 
 // How many of its drafts an MTP round verifies: always all of them, or a width the Engine adapts
@@ -48,16 +49,21 @@ enum class VisionResidency : std::uint8_t {
     Resident, // fixed Vision GPU allocations for the process lifetime
     Overlay,  // tower host-pinned; each image borrows device memory inside a bounded window
     Cpu,      // tower decoded to FP32 host memory and run on CPU threads; no device Vision memory
+    // Overlay where the routed experts are off the device (the tower's memory then holds experts),
+    // Resident otherwise. The Engine resolves it before it loads the model.
+    Auto,
 };
 
-// Qwen3.5 family: where the input token embedding lives. The table is only read as a gather of
-// one row per token, so it can stay in host RAM that the device reads in place.
+// Where the input token embedding lives (Qwen3.5, Flash-Next's family and Mistral 5 Nano). The
+// table is only read as a gather of one row per token, so it can stay in host RAM that the device
+// reads in place.
 enum class EmbeddingResidency : std::uint8_t {
     // In the primary device's weight arena.
     Device,
     // In page-locked host RAM mapped into the primary device's address space: the gather reads
     // each step's rows over the bus, and the table's device memory goes to the KV cache.
     Host,
+    // Mistral 5 Nano: Host beside host or disk experts. Qwen3.5 family:
     // Host where the freed device memory goes to a KV pool that takes all free memory (automatic
     // capacity with the hybrid prefix cache), no drafter reads the table and the table is the
     // gather's alone (untied, not transcoded), on a Linux driver with the host's pinning headroom

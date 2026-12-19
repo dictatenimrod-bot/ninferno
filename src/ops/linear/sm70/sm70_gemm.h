@@ -27,8 +27,8 @@
 
 namespace ninfer::ops::detail::sm70 {
 
-// Whether the calling thread's current device runs Volta's code (the route exists only there).
-[[nodiscard]] inline bool enabled() { return current_device_volta(); }
+// Whether the calling thread's current device runs pre-Turing's (Pascal or Volta) linear routes.
+[[nodiscard]] inline bool enabled() { return current_device_pre_turing(); }
 
 // The narrowest product the route takes: 65 columns, or NINFER_SM70_CUBLAS_MIN. Decode and verify
 // batches stay below it on the formats' own kernels, whose launches CUDA graphs capture.
@@ -85,5 +85,22 @@ struct Saturation {
 // out[c * ldc + r] = sum_i w[r * k + i] * x[c * k + i] in FP32 through cuBLAS on `stream`.
 void gemm(const __half* w, std::int32_t rows, std::int32_t k, const __half* x, std::int32_t tokens,
           float* out, std::int64_t ldc, cudaStream_t stream);
+
+// Whether a product of BF16 matrices takes bf16_product() on the current device. cuBLAS multiplies
+// BF16 operands on Ampere's tensor cores and later ones; Volta's and Turing's take FP16 only, and
+// there it runs BF16 operands through a scalar kernel (1.9 ms for a 2048-wide hyper-connection's
+// down product of 4096 tokens on a Tesla V100).
+[[nodiscard]] inline bool takes_bf16_product() {
+    return current_device_volta() || current_device_turing();
+}
+
+// out[c * ldc + r] = sum_i w[r * k + i] * x[c * k + i] in FP32 for BF16 `w` [rows][k] and `x`
+// [tokens][k], both converted to FP16 into `scratch` (bf16_product_bytes, 16-byte aligned), with
+// what the conversion's saturation took from x added back.
+[[nodiscard]] std::size_t bf16_product_bytes(std::int32_t rows, std::int32_t k,
+                                             std::int32_t tokens);
+void bf16_product(const __nv_bfloat16* w, std::int32_t rows, std::int32_t k, const __nv_bfloat16* x,
+                  std::int32_t tokens, float* out, std::int64_t ldc, void* scratch,
+                  cudaStream_t stream);
 
 } // namespace ninfer::ops::detail::sm70

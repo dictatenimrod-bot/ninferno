@@ -11,6 +11,7 @@
 #include "product/rope_yarn_options.h"
 #include "product/tensor_split_options.h"
 #include "product/speculative_options.h"
+#include "text/banned_scripts.h"
 
 #include <nlohmann/json.hpp>
 
@@ -33,9 +34,11 @@ namespace ninfer::serve {
 namespace {
 
 int parse_nonnegative_int(const char* text, const char* label) {
+    errno            = 0;
     char* end        = nullptr;
     const long value = std::strtol(text, &end, 10);
-    if (end == text || *end != '\0' || value < 0 ||
+    // Where long has 32 bits (Windows), an out-of-range value reads as INT_MAX with ERANGE.
+    if (end == text || *end != '\0' || errno == ERANGE || value < 0 ||
         value > static_cast<long>(std::numeric_limits<int>::max())) {
         throw std::invalid_argument(std::string("invalid ") + label + ": " + text);
     }
@@ -138,6 +141,10 @@ KvCacheStorage parse_kv_dtype(const char* text) {
     if (value == "k8v4") { return KvCacheStorage::Fp8KeyNvfp4Value; }
     // bf16p: BF16 rows packed losslessly into 392 bytes (bf16p_codec.cuh). Opt-in.
     if (value == "bf16p") { return KvCacheStorage::Bf16Packed; }
+    // sk4v4, sk4v2, sk2v2: pages sealed with a trellis code, N bits a key and M a value. Opt-in.
+    if (value == "sk4v4") { return KvCacheStorage::SealedK4V4; }
+    if (value == "sk4v2") { return KvCacheStorage::SealedK4V2; }
+    if (value == "sk2v2") { return KvCacheStorage::SealedK2V2; }
     // mxfp8: E4M3 values over a power-of-two scale per 32 (Inkling 2, its default).
     if (value == "mxfp8") { return KvCacheStorage::Mxfp8; }
     throw std::invalid_argument("invalid kv-dtype: " + value);
@@ -171,6 +178,7 @@ std::string read_ui_settings(const char* path) {
 // Spellings of one setting: a later layer's option replaces an earlier layer's other spelling.
 constexpr product::SettingAlias kSettingAliases[] = {
     {"device", "devices"},
+    {"copies", "devices"},
     {"vram-headroom-mib", "kv-headroom-mib"},
     {"full-draft-head", "lm-head-draft"},
     {"vision-offload", "vision-residency"},
@@ -218,21 +226,25 @@ std::string serve_usage_text(const char* argv0) {
            "MODEL & CONTEXT\n"
            "  --max-context N               logical context ceiling of each request (default\n"
            "                                8192)\n"
-           "  --max-concurrency N|auto      requests decoded together, 1..64 (default 1); at\n"
-           "                                most 8 with --spec and for the families with an\n"
-           "                                Engine core of their own; auto: the most whose\n"
+           "  --max-concurrency N|auto      requests decoded together, 1..64 (default 1)\n"
+           "                                up to 8 if --spec is neither none nor mtp\n"
+           "                                auto: the most requests whose\n"
            "                                states and --max-context KV windows fit\n"
            "  --prefill-chunk N             prefill chunk in tokens, a multiple of 128\n"
-           "                                (default 1024; 4096 for native MoE experts\n"
-           "                                in host memory or files; 2048 for\n"
-           "                                DeepSeek-V4.1); with an int8 or rk* KV cache\n"
-           "                                a Qwen3.5-core model runs the nearby multiple\n"
-           "                                of 128 that best fills the GPU's attention\n"
-           "                                waves (up to 256 more)\n" +
+           "                                (default 1024; up to 4096 for one sequence of\n"
+           "                                Qwen4 or Flash-Next with every expert on one\n"
+           "                                GPU; 4096 for native MoE experts in host\n"
+           "                                memory or files; 2048 for DeepSeek-V4.1);\n"
+           "                                with an int8 or rk* KV cache a Qwen3.5-core\n"
+           "                                model runs the nearby multiple of 128 that\n"
+           "                                best fills the GPU's attention waves (up to\n"
+           "                                256 more)\n" +
            std::string(ninfer::product::kPrefillTailHelp) +
            std::string(ninfer::product::kIq1mExpertsHelp) +
            "  --decode-rounds-per-prefill N decode rounds after each prefill chunk while\n"
            "                                others generate (0: chunk / 64; 1 alternates)\n"
+           "  --peer-prefill-span-chunks N  Qwen4Exp: cap a prefill span at N chunks\n"
+           "                                while a short peer prefills (0: off)\n"
            "  --prefill-stall-budget-ms N|round\n"
            "                                cut a prefill step to about N ms, or to about one\n"
            "                                decode round, while others generate (0: the\n"
@@ -248,6 +260,9 @@ std::string serve_usage_text(const char* argv0) {
            "  --device N                    CUDA device index (default 0)\n"
            "  --devices A,B,...             one pipeline stage per listed device, 2..8;\n"
            "                                excludes --device\n"
+           "  --copies \"A;B,C;...\"         one copy of the model per device list, 2..8, each\n"
+           "                                with its own lanes and caches, behind one name; a\n"
+           "                                conversation returns to the copy that read it\n"
            "  --stage-layers A,B,...        layers per stage in --devices order (default:\n"
            "                                split by free memory)\n"
            "  --tensor-parallel             the --devices share every layer: GDN heads, KV\n"
@@ -271,15 +286,19 @@ std::string serve_usage_text(const char* argv0) {
            "  --expert-cache-mib N|auto     persistent GPU cache (default auto); native Qwen,\n"
            "                                Gemma, Flint and DeepSeek-V4.1 allow 0 (layer\n"
            "                                banks only).\n"
-           "                                Flash-Next disk requires a nonzero cache\n" +
+           "                                Flash-Next GGUF caps slots including loans at N MiB.\n"
+           "                                Disk slots must hold one full layer call\n" +
            std::string(ninfer::product::kHybridExpertHelp) +
            std::string(ninfer::product::kNgramTableHelp) +
            "  --no-cuda-graph               decode without CUDA Graphs (on by default)\n"
-           "  --cuda-graph                  CUDA Graphs also for host or disk experts on\n"
-           "                                Windows and WSL2, which decode eagerly by default\n"
+           "  --cuda-graph                  enable graphs for host or disk experts on\n"
+           "                                Windows and WSL2 (already on for Flash-Next)\n"
+           "                                (the Qwen3.8-Flash-Next family keeps its graphs)\n"
            "  --cuda-graph-allowance-mib N  CUDA Graph driver-state allowance taken from the\n"
            "                                KV sizing budget (default 0: computed per\n"
            "                                profile)\n"
+           "  --memory-plan                 report the memory this start takes, on every device\n"
+           "                                and the host, without reading the weights, and exit\n"
            "  --gpu-clock-floor MHZ         hold the GPUs' graphics clock at MHZ or more while\n"
            "                                requests run, so pipeline stages do not wait at\n"
            "                                idle clocks (needs administrator or root rights)\n"
@@ -307,11 +326,21 @@ std::string serve_usage_text(const char* argv0) {
            "                                GDN input projections off that route\n"
            "  --no-prefill-a8               prefill every projection on the A16 routes\n"
            "                                instead of the integer-activation ones\n"
+           "  --fp8-fuse-rmsnorm            fuse attention and MLP norms with FP8 A8 quantization\n"
+           "  --fp8-fuse-gated-norm         fuse GDN output norm with FP8 A8 quantization\n"
+           "  --ada-fp8                     allow FP8 A8 on Ada for Qwen3.5 and Qwen4Exp\n"
+           "                                (requires a build with sm_89). Qwen3.5 requires\n"
+           "                                Ada or Blackwell on every rank. Qwen4Exp uses\n"
+           "                                A16 on older ranks. Off by default.\n"
            "  --nvfp4-w4a8-int              NVFP4 weights on int8 tensor cores (W4A8),\n"
            "                                prefill and decode alike\n"
            "  --nvfp4-w4a16                 native-FP4 cards: NVFP4 weights on the A16\n"
            "                                routes instead of W4A4 (GGUF NVFP4 experts:\n"
            "                                int8 activations)\n"
+           "  --fast-prefill                lossy prompt routes past the defaults (Qwen3.5\n"
+           "                                core: --prefill-cublas; Mistral 5: dense products\n"
+           "                                in int8 on the MMQ kernels); decode is unchanged.\n"
+           "                                Off by default\n"
            "  --mlp-a8-decode               integer-activation MLP gate_up at decode and\n"
            "                                verify widths\n"
            "  --lm-head-q4 | --lm-head-q6   store the output head as Q4 or Q6 while loading\n"
@@ -372,6 +401,12 @@ std::string serve_usage_text(const char* argv0) {
            "                                resuming the model (also per suspend request)\n"
            "\n"
            "KV CACHE\n"
+           "  --kv-page-budget N            Inkling 2: pool full-attention KV in N MiB\n"
+           "                                (quantized KV, default 0: separate caches)\n"
+           "  --qsa-indexer-dtype fp32|bf16|int8|fp8_e4m3\n"
+           "                                Qwen4/Flash-Next: the indexer's pooled keys'\n"
+           "                                format (bf16 halves their device memory, int8\n"
+           "                                and fp8_e4m3 take a quarter; default fp32)\n"
            "  --kv-capacity N|auto          shared KV capacity in tokens (default auto with\n"
            "                                the hybrid prefix cache, --max-context with the\n"
            "                                checkpoint catalog up to 8 requests, auto past\n"
@@ -386,7 +421,8 @@ std::string serve_usage_text(const char* argv0) {
            "                                off); auto: enough for every request to reach\n"
            "                                --max-context, within the host's free memory\n"
            "  --kv-dtype T                  KV storage: bf16 (default), int8, fp8, rk8v4,\n"
-           "                                rk4v4, rk4v4-e8, rk2v4-e8, nvfp4, k8v4 or bf16p;\n"
+           "                                rk4v4, rk4v4-e8, rk2v4-e8, nvfp4, k8v4, bf16p,\n"
+           "                                sk4v4, sk4v2 or sk2v2;\n"
            "                                fp16: Flash-Next, Gemma 4 and Flint; mxfp8:\n"
            "                                Inkling 2 (its default)\n" +
            std::string(product::kKvResidentHelp) + std::string(product::kLoopKvHelp) +
@@ -420,6 +456,12 @@ std::string serve_usage_text(const char* argv0) {
            "  --host-cache-max-mib N        with --host-cache-mib auto: the largest budget\n"
            "  --host-cache-percent N        with --host-cache-mib auto: the largest budget as\n"
            "                                a percentage of the machine's memory\n"
+           "  --stable-prefill              Flash-Next family: reuse only complete text prompt\n"
+           "                                chunks and run them independently (default off)\n"
+           "  --host-cache-sharing          every family but Qwen3.5's core: a conversation's\n"
+           "                                later host images take the pages an earlier one\n"
+           "                                saved and copy only the rest (default on;\n"
+           "                                --no-host-cache-sharing keeps whole copies)\n"
            "  --max-private-continuations N private continuation catalog (default 2x\n"
            "                                max-concurrency)\n"
            "  --max-shared-prefixes N       shared stable-prefix catalog (default\n"
@@ -480,8 +522,10 @@ std::string serve_usage_text(const char* argv0) {
            "                                instead of the whole max_tokens budget; an answer\n"
            "                                the pool cannot extend ends with length (default\n"
            "                                on past eight requests at once)\n"
-           "  --concurrent-prefill          admit waiting requests to free lanes while other\n"
-           "                                requests prefill\n"
+           "  --concurrent-prefill          admit requests to free lanes during prefill\n"
+           "                                on Qwen3.5-core models (default on)\n"
+           "  --no-concurrent-prefill       wait until active prompts finish prefill unless\n"
+           "                                their last chunks can share a pass\n"
            "  --disk-kv-path DIR            disk tier: evicted continuations write their KV\n"
            "                                and states there, per artifact and profile, and\n"
            "                                survive restarts\n"
@@ -523,7 +567,7 @@ std::string serve_usage_text(const char* argv0) {
            "                                beside the checkpoint catalog's options\n"
            "\n"
            "SPECULATIVE DECODING\n"
-           "  --spec none|mtp|dflash|dflash2|dspark|dspine\n"
+           "  --spec none|mtp|dmtp|dflash|dflash2|dspark|dspine\n"
            "                                speculative decoding backend (default: dflash2\n"
            "                                with 4 drafts for Flash-Next host experts on one\n"
            "                                device whose artifact has that drafter, mtp with\n"
@@ -539,8 +583,9 @@ std::string serve_usage_text(const char* argv0) {
            "                                incoai's DFlash2 drafter; dflash and dspark on\n"
            "                                the Gemma 4 31B: the artifact's DFlash or DSpark\n"
            "                                drafter;\n"
-           "                                dspine: the DSpine drafter --draft-model names)\n"
-           "  --draft-model PATH            dspine: the DSpine drafter artifact, trained for\n"
+           "                                dmtp: Qwen4-35B-A3B MTP and 1..6 more drafts\n"
+           "                                (7 total by default); dspine: DSpine)\n"
+           "  --draft-model PATH            DMTP or DSpine drafter artifact trained for\n"
            "                                this model\n"
            "  --draft-tokens N              drafts per round, 1..15 (Flash-Next dflash2: 1..7;\n"
            "                                Inkling 2 dflash2: 1..7, 7 the default;\n"
@@ -548,14 +593,17 @@ std::string serve_usage_text(const char* argv0) {
            "                                Inkling 2; Gemma 4 dflash and dspark: 1..7;\n"
            "                                dspine: up to its block less one, 7 for Gemma 4,\n"
            "                                Flint and DeepSeek-V4.1)\n"
-           "  --draft-min-p P               confidence floor 0..1 of Flash-Next MTP, DFlash2\n"
-           "                                or DSpine, of DSpine on Gemma 4, Flint or\n"
-           "                                DeepSeek-V4.1, of DSpark on Gemma 4 and of\n"
-           "                                DSpark or DFlash2 on Inkling 2: a round\n"
-           "                                ends after its first draft at or below P\n"
-           "                                (default 0 with --spec, 0.5 when\n"
-           "                                the engine chooses MTP or Inkling 2's DSpark,\n"
-           "                                0.7 when it chooses DFlash2)\n"
+           "  --draft-min-p P               draft probability floor 0..1 for Flash-Next MTP,\n"
+           "                                DFlash2 and DSpine; Gemma 4 MTP, DSpark and\n"
+           "                                DSpine; Flint and DeepSeek-V4.1 DSpine;\n"
+           "                                Inkling 2 DSpark, DFlash2 and DSpine; and\n"
+           "                                Mistral 5 Nano MTP. Verify through the first\n"
+           "                                draft at or below P. Default 0 with --spec, 0.5\n"
+           "                                for automatic Flash-Next MTP, Inkling 2 DSpark\n"
+           "                                and Nano MTP with RAM or disk experts\n"
+           "                                (0.8 on Turing), 0.7 for automatic DFlash2, 0.9\n"
+           "                                for automatic MTP of six drafts (Qwen4-35B-A3B,\n"
+           "                                Gemma 4 26B-A4B).\n"
            "  --draft-confidence C          dspark: verify drafts while their confidence is\n"
            "                                at least C, 0..1 (default 0.5; 0 keeps every draft)\n"
            "  --draft-experts N             dspark: each drafter block keeps its N most routed\n"
@@ -592,22 +640,38 @@ std::string serve_usage_text(const char* argv0) {
            "  --ngram-session-mib N         per-session share of that archive (default 128)\n"
            "  --ngram-native-sessions       also recognize the session identities Kilo,\n"
            "                                Codex and Claude send\n"
-           "  --lookup-ngram N              context-lookup drafting alongside --spec (Flint,\n"
-           "                                which has no drafter, and DeepSeek-V4.1 without\n"
-           "                                it): the last N tokens are matched against the\n"
-           "                                sequence so far and what followed is proposed\n"
-           "                                (default 0: off)\n"
+           "  --lookup-ngram N              context-lookup drafting: the last N tokens are\n"
+           "                                matched against the sequence so far and what\n"
+           "                                followed is proposed, alone (Flint, Hy4-Flash,\n"
+           "                                DeepSeek-V4.1, Inkling 2, Mistral 5 Nano) or\n"
+           "                                where the drafter's proposal would be (default\n"
+           "                                0: off; without --spec 8 on Flint and beside the\n"
+           "                                MTP of Qwen4-35B-A3B, Gemma 4 26B-A4B and\n"
+           "                                Mistral 5 Nano)\n"
+           "  --lookup-draft-tokens N       drafts a context lookup proposes a round, apart\n"
+           "                                from --draft-tokens: 1..63 on Flash-Next's family\n"
+           "                                (past 15 with device-resident GGUF experts on\n"
+           "                                one device), 1..7 where a family verifies at most 7\n"
+           "                                (default 31 on a wide route, 7 elsewhere, 3 on\n"
+           "                                Inkling 2, DeepSeek-V4.1 and Hy4-Flash)\n"
            "\n"
            "VISION (off by default)\n"
            "  --vision                      accept images and video and load the Vision GPU\n"
            "                                allocations\n"
-           "  --vision-residency resident|overlay|cpu\n"
+           "  --vision-residency auto|resident|overlay|cpu\n"
            "                                overlay keeps the Vision tower in host memory\n"
            "                                and borrows device memory per image (alias\n"
            "                                --vision-offload); cpu runs it on CPU threads\n"
            "                                with no device Vision memory, and caps\n"
-           "                                --vision-max-merged at 256 unless given\n"
+           "                                --vision-max-merged at 256 unless given; auto\n"
+           "                                (the default) is overlay with the routed\n"
+           "                                experts off the device, resident otherwise\n"
            "  --vision-cpu                  --vision with --vision-residency cpu\n"
+           "  --no-vision-embedding-cache   encode repeated images and videos again instead\n"
+           "                                of keeping the tower's output in the media\n"
+           "                                cache (default: kept)\n"
+           "  --vision-adaptive-video       opt-in Qwen4/Flash-Next video geometry\n"
+           "                                (default off; preserves frame sampling)\n"
            "  --vision-max-merged N         merged tokens of one media item, 64..16384\n"
            "                                (default 16384); larger media is downscaled\n"
            "  --media-cache-mib N           retained prepared media (default 1024; 0\n"
@@ -615,7 +679,8 @@ std::string serve_usage_text(const char* argv0) {
            "  --media-urls SIZE             fetch the HTTP(S) image and video URLs of\n"
            "                                requests, each up to SIZE (512K, 20M; at most\n"
            "                                256M); default 0 refuses every URL\n"
-           "  --media-live-mib N            all live prepared media payloads (default 2048)\n"
+           "  --media-live-mib N            all live prepared media payloads, and so one\n"
+           "                                request's (default 2048)\n"
            "  --media-preprocess-threads N  media preprocessing workers (default 0: auto, at\n"
            "                                most 16)\n"
            "\n"
@@ -648,6 +713,10 @@ std::string serve_usage_text(const char* argv0) {
            "                                prompts\n"
            "  --default-thinking-budget N   cap model-origin thinking of thinking requests;\n"
            "                                control tokens count toward the output limit\n"
+           "  --thinking-answer-reserve N   output tokens a thinking request keeps for its\n"
+           "                                answer, whatever its budget, at most a third of\n"
+           "                                its output limit: reasoning still open there closes\n"
+           "                                as at a budget (default 512; 0: off)\n"
            "  --thinking-budget-message TEXT\n"
            "                                notice a request gets at its thinking budget;\n"
            "                                the canonical </think> close is appended when\n"
@@ -678,6 +747,10 @@ std::string serve_usage_text(const char* argv0) {
            "                                regex, choice, GBNF) and strict tool arguments;\n"
            "                                reserves the grammar masks and adds a grammar\n"
            "                                stage to every DFlash round\n"
+           "  --banned-script NAME          a Unicode script (Han, Hiragana, Katakana,\n"
+           "                                Hangul, CJK, ...) whose letters the reply to a\n"
+           "                                request without banned_scripts never contains;\n"
+           "                                repeatable; needs --structured-output\n"
            "  --unconstrained-response-format\n"
            "                                without --structured-output, generate such a\n"
            "                                request unconstrained instead of refusing it\n"
@@ -721,7 +794,8 @@ std::string serve_usage_text(const char* argv0) {
            "  --max-request-mib N           request body limit, enforced before parsing\n"
            "                                (default 384)\n"
            "  --max-pending-requests N      requests waiting for admission (default\n"
-           "                                max(16, max-concurrency))\n"
+           "                                max(16, max-concurrency)); 0 refuses a request past\n"
+           "                                max-concurrency at once\n"
            "  --pending-timeout-ms N        preparation-plus-admission wait (default 600000)\n"
            "  --recover-invariant-failures  on a broken internal invariant, fail the active\n"
            "                                requests and keep serving the queue instead of\n"
@@ -779,6 +853,31 @@ std::vector<int> parse_device_list(std::string_view value) {
     return devices;
 }
 
+// "0;1,2": one copy of the model on device 0 and one on devices 1 and 2.
+std::vector<std::string> parse_copies(std::string_view value) {
+    std::vector<std::string> copies;
+    std::vector<int> seen;
+    for (;;) {
+        const std::size_t end = value.find(';');
+        copies.emplace_back(value.substr(0, end));
+        for (const int device : parse_device_list(copies.back())) {
+            if (std::find(seen.begin(), seen.end(), device) != seen.end()) {
+                throw std::invalid_argument("--copies names device " + std::to_string(device) +
+                                            " twice");
+            }
+            seen.push_back(device);
+        }
+        if (end == std::string_view::npos) { break; }
+        value.remove_prefix(end + 1);
+    }
+    if (copies.size() < 2 || copies.size() > kMaximumDevices) {
+        throw std::invalid_argument("--copies takes between two and " +
+                                    std::to_string(kMaximumDevices) +
+                                    " device lists separated by ';'");
+    }
+    return copies;
+}
+
 // "30,34": the layers each pipeline stage owns, one count per device in --devices. Whether they add
 // up to the model's layers is checked when the model loads; this only parses the shape.
 std::vector<std::uint32_t> parse_stage_layers(std::string_view text) {
@@ -816,6 +915,7 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
     bool host_cache_reserve_explicit  = false;
     bool long_anchor_spacing_explicit = false;
     bool ngram_width_explicit         = false;
+    bool draft_width_explicit = false;
     bool spec_explicit                = false;
     bool kv_dtype_explicit            = false;
     bool vision_max_merged_explicit   = false;
@@ -870,6 +970,20 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
         if (arg == "--max-context") {
             options.max_context = static_cast<std::uint32_t>(
                 parse_nonnegative_int(require_value("--max-context"), "max-context"));
+            continue;
+        }
+        if (arg == "--kv-page-budget") {
+            options.kv_page_budget_mib = static_cast<std::uint32_t>(
+                parse_nonnegative_int(require_value("--kv-page-budget"), "kv-page-budget"));
+            continue;
+        }
+        if (arg == "--qsa-indexer-dtype") {
+            const auto dtype = parse_qsa_indexer_dtype(require_value("--qsa-indexer-dtype"));
+            if (!dtype) {
+                throw std::invalid_argument(
+                    "--qsa-indexer-dtype must be fp32, bf16, int8 or fp8_e4m3");
+            }
+            options.qsa_indexer_dtype = *dtype;
             continue;
         }
         if (arg == "--kv-capacity") {
@@ -930,6 +1044,14 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
                 require_value("--decode-rounds-per-prefill"), "decode-rounds-per-prefill"));
             if (options.decode_rounds_per_prefill > 4096) {
                 throw std::invalid_argument("--decode-rounds-per-prefill must be in [0,4096]");
+            }
+            continue;
+        }
+        if (arg == "--peer-prefill-span-chunks") {
+            options.peer_prefill_span_chunks = static_cast<std::uint32_t>(parse_nonnegative_int(
+                require_value("--peer-prefill-span-chunks"), "peer-prefill-span-chunks"));
+            if (options.peer_prefill_span_chunks > 8) {
+                throw std::invalid_argument("--peer-prefill-span-chunks must be in [0,8]");
             }
             continue;
         }
@@ -1155,6 +1277,16 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
             options.context_cache.host_cache_percent = static_cast<std::uint32_t>(percent);
             continue;
         }
+        if (product::switch_option(arg, "stable-prefill", [&](bool on) {
+                options.context_cache.stable_prefill = on;
+            })) {
+            continue;
+        }
+        if (product::switch_option(arg, "host-cache-sharing", [&](bool on) {
+                options.context_cache.host_cache_sharing = on;
+            })) {
+            continue;
+        }
         if (arg == "--disk-kv-path") {
             legacy_cache_flag                  = "--disk-kv-path";
             options.context_cache.disk_kv_path = require_value("--disk-kv-path");
@@ -1346,6 +1478,10 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
             device_explicit = true;
             continue;
         }
+        if (arg == "--copies") {
+            options.copies = parse_copies(require_value("--copies"));
+            continue;
+        }
         if (arg == "--devices") {
             options.devices = parse_device_list(require_value("--devices"));
             continue;
@@ -1439,6 +1575,7 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
             continue;
         }
         if (arg == "--draft-tokens") {
+            draft_width_explicit = true;
             options.speculative.draft_tokens = static_cast<std::uint32_t>(
                 parse_nonnegative_int(require_value("--draft-tokens"), "draft-tokens"));
             continue;
@@ -1500,6 +1637,15 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
             options.default_thinking_budget = static_cast<std::uint32_t>(budget);
             continue;
         }
+        if (arg == "--thinking-answer-reserve") {
+            const std::uint64_t reserve =
+                parse_u64(require_value("--thinking-answer-reserve"), "thinking-answer-reserve");
+            if (reserve > std::numeric_limits<std::uint32_t>::max()) {
+                throw std::invalid_argument("--thinking-answer-reserve is out of range");
+            }
+            options.thinking_answer_reserve = static_cast<std::uint32_t>(reserve);
+            continue;
+        }
         if (arg == "--default-reasoning-effort") {
             const std::string value = require_value("--default-reasoning-effort");
             const auto effort       = parse_requested_reasoning_effort(value);
@@ -1527,21 +1673,24 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
         }
         if (arg == "--vision-residency") {
             const std::string_view mode = require_value("--vision-residency");
-            if (mode == "resident") {
+            if (mode == "auto") {
+                options.vision_residency = VisionResidency::Auto;
+            } else if (mode == "resident") {
                 options.vision_residency = VisionResidency::Resident;
             } else if (mode == "overlay") {
                 options.vision_residency = VisionResidency::Overlay;
             } else if (mode == "cpu") {
                 options.vision_residency = VisionResidency::Cpu;
             } else {
-                throw std::invalid_argument("--vision-residency must be resident, overlay or cpu");
+                throw std::invalid_argument(
+                    "--vision-residency must be auto, resident, overlay or cpu");
             }
             continue;
         }
         if (product::switch_option(arg, "vision-cpu", [&](bool on) {
                 // The gzenz fork's switch for Vision on CPU threads.
                 if (on) { options.enable_vision = true; }
-                options.vision_residency = on ? VisionResidency::Cpu : VisionResidency::Resident;
+                options.vision_residency = on ? VisionResidency::Cpu : VisionResidency::Auto;
             })) {
             continue;
         }
@@ -1555,6 +1704,14 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
             } else {
                 throw std::invalid_argument("--vision-offload must be on or off");
             }
+            continue;
+        }
+        if (product::switch_option(arg, "vision-embedding-cache",
+                                   [&](bool on) { options.vision_embedding_cache = on; })) {
+            continue;
+        }
+        if (product::switch_option(arg, "vision-adaptive-video",
+                                   [&](bool on) { options.vision_adaptive_video = on; })) {
             continue;
         }
         if (arg == "--vision-max-merged") {
@@ -1579,6 +1736,10 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
                 throw std::invalid_argument("--gpu-clock-floor must be in [1, 5000] MHz");
             }
             options.gpu_clock_floor_mhz = static_cast<std::uint32_t>(mhz);
+            continue;
+        }
+        if (arg == "--memory-plan") {
+            options.memory_plan = true;
             continue;
         }
         if (arg == "--cuda-graph-allowance-mib") {
@@ -1770,15 +1931,33 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
         if (product::switch_option(arg, "prefill-a8", [&](bool on) { options.prefill_a8 = on; })) {
             continue;
         }
+        if (product::switch_option(arg, "fp8-fuse-rmsnorm", [&](bool on) { options.fp8_fuse_rmsnorm = on; })) {
+            continue;
+        }
+        if (product::switch_option(arg, "fp8-fuse-gated-norm", [&](bool on) { options.fp8_fuse_gated_norm = on; })) {
+            continue;
+        }
+        if (product::switch_option(arg, "ada-fp8", [&](bool on) { options.ada_fp8 = on; })) {
+            continue;
+        }
         if (product::switch_option(arg, "nvfp4-w4a8-int", [&](bool on) { options.nvfp4_w4a8_int = on; })) {
             continue;
         }
         if (product::switch_option(arg, "nvfp4-w4a16", [&](bool on) { options.nvfp4_w4a16 = on; })) {
             continue;
         }
+        if (product::switch_option(arg, "fast-prefill",
+                                   [&](bool on) { options.fast_prefill = on; })) {
+            continue;
+        }
         if (arg == "--lookup-ngram") {
             options.speculative.lookup_ngram = static_cast<std::uint32_t>(
                 parse_nonnegative_int(require_value("--lookup-ngram"), "lookup-ngram"));
+            continue;
+        }
+        if (arg == "--lookup-draft-tokens") {
+            options.speculative.lookup_draft_tokens = static_cast<std::uint32_t>(parse_nonnegative_int(
+                require_value("--lookup-draft-tokens"), "lookup-draft-tokens"));
             continue;
         }
         if (product::switch_option(arg, "prefill-cublas", [&](bool on) { options.prefill_cublas = on; })) {
@@ -1833,6 +2012,10 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
             continue;
         }
         if (product::switch_option(arg, "webui-mcp-proxy", [&](bool on) { options.webui_mcp_proxy = on; })) {
+            continue;
+        }
+        if (arg == "--banned-script") {
+            options.banned_scripts.push_back(require_value("--banned-script"));
             continue;
         }
         if (arg == "--ui-config-file") {
@@ -2045,6 +2228,11 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
                 std::move(settings),
                 "--no-prefix-reuse cannot be combined with context-cache capacity options");
         }
+        if (options.context_cache.host_cache_sharing.value_or(false)) {
+            throw product::OptionConflict(
+                {"prefix-reuse", "host-cache-sharing"},
+                "--no-prefix-reuse cannot be combined with --host-cache-sharing");
+        }
         if (options.auto_prefix_grid) {
             throw product::OptionConflict(
                 {"prefix-reuse", "auto-prefix-grid"},
@@ -2078,6 +2266,23 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
     }
     if (!options.devices.empty() && device_explicit) {
         throw std::invalid_argument("--device and --devices are mutually exclusive");
+    }
+    if (!options.copies.empty()) {
+        if (device_explicit || !options.devices.empty()) {
+            throw product::OptionConflict({"copies", "devices"},
+                                          "--copies names every copy's devices: it excludes "
+                                          "--device and --devices");
+        }
+        if (options.router()) {
+            throw product::OptionConflict({"copies", "models-dir", "models-preset"},
+                                          "--copies serves one model: give an artifact path");
+        }
+        // The server's own options are checked against the copy with the most devices; each
+        // copy's are parsed again with its devices (copy_options).
+        for (const std::string& devices : options.copies) {
+            std::vector<int> list = parse_device_list(devices);
+            if (list.size() > options.devices.size()) { options.devices = std::move(list); }
+        }
     }
     if (!options.stage_layers.empty() && options.devices.size() < 2) {
         throw product::OptionConflict(
@@ -2158,9 +2363,6 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
     if (!options.max_pending_requests_given) {
         options.max_pending_requests = std::max(16U, options.max_concurrency);
     }
-    if (options.max_pending_requests == 0) {
-        throw std::invalid_argument("--max-pending-requests must be positive");
-    }
     if (options.pending_timeout_ms == 0) {
         throw std::invalid_argument("--pending-timeout-ms must be positive");
     }
@@ -2170,16 +2372,33 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
     if (options.prefill_chunk % 128 != 0) {
         throw std::invalid_argument("--prefill-chunk must be a multiple of 128");
     }
+    if (!options.banned_scripts.empty()) {
+        try {
+            options.banned_scripts = text::normalize_banned_scripts(options.banned_scripts);
+        } catch (const std::invalid_argument& e) {
+            throw std::invalid_argument(std::string("--banned-script: ") + e.what());
+        }
+        if (!options.structured_output) {
+            throw std::invalid_argument("--banned-script requires --structured-output");
+        }
+    }
     if (options.unconstrained_response_format && options.structured_output) {
         throw product::OptionConflict(
             {"unconstrained-response-format", "structured-output"},
             "--unconstrained-response-format conflicts with --structured-output");
     }
-    product::apply_default_ngram_draft_tokens(options.speculative, ngram_width_explicit);
+    product::apply_default_draft_widths(options.speculative, draft_width_explicit,
+                                        ngram_width_explicit);
     product::apply_automatic_speculation(options.speculative, spec_explicit);
     options.kv_cache_automatic = !kv_dtype_explicit;
     product::validate_speculative_cli_options(options.speculative);
-    if (options.vision_residency != VisionResidency::Resident && !options.enable_vision) {
+    if (options.vision_adaptive_video && !options.enable_vision) {
+        throw product::OptionConflict({"vision-adaptive-video", "vision"},
+                                      "--vision-adaptive-video requires --vision");
+    }
+    if ((options.vision_residency == VisionResidency::Overlay ||
+         options.vision_residency == VisionResidency::Cpu) &&
+        !options.enable_vision) {
         throw product::OptionConflict({"vision-residency", "vision"},
                                       "--vision-residency overlay or cpu requires --vision");
     }
@@ -2219,6 +2438,11 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
         throw std::invalid_argument(
             "router mode takes its models from --models-dir / --models-preset, not an artifact "
             "path");
+    }
+    if (options.memory_plan && (options.router() || !options.copies.empty())) {
+        throw product::OptionConflict({"memory-plan", "models-dir", "models-preset", "copies"},
+                                      "--memory-plan measures one model on its devices: give an "
+                                      "artifact path without --copies");
     }
     if (options.sleep_idle_seconds != 0 && !options.suspend.enabled && !options.router()) {
         throw product::OptionConflict({"sleep-idle-seconds", "model-suspend"},
@@ -2279,6 +2503,23 @@ ServeOptions parse_serve_options(int argc, char** argv) {
     options.startup_argv =
         product::redact_arguments(std::move(startup), {"--api-key", "--admin-token"});
     return options;
+}
+
+ServeOptions copy_options(const ServeOptions& options, std::size_t index) {
+    product::CommandLine command_line{.program  = options.startup_argv.front(),
+                                      .artifact = options.artifact_path,
+                                      .layers   = options.model_layers};
+    command_line.layers.push_back(
+        {.source = "--copies", .arguments = {"--devices", options.copies.at(index)}});
+    ServeOptions copy = parse_serve_options(command_line);
+    if (index != 0) {
+        const std::string suffix = ".copy" + std::to_string(index + 1);
+        for (std::filesystem::path* path :
+             {&copy.context_cache.hybrid.persistent_file, &copy.context_cache.disk_kv_path}) {
+            if (!path->empty()) { *path += suffix; }
+        }
+    }
+    return copy;
 }
 
 std::string resolve_public_model_id(const ServeOptions& options,

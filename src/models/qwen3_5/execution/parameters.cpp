@@ -349,13 +349,16 @@ public:
     FfnParameters ffn(const std::variant<DenseWeights, MoeWeights>& w) const {
         if (const auto* d = std::get_if<DenseWeights>(&w)) { return dense(*d); }
         const auto& moe = std::get<MoeWeights>(w);
-        if (std::get<MoeConfig>(model_.config().text.ffn).num_experts_per_tok != 8) {
-            throw std::invalid_argument("SparseMoe implements top-8 routing");
+        const int top = int(std::get<MoeConfig>(model_.config().text.ffn).num_experts_per_tok);
+        if (top != 8 && !model_.options().experts_per_token) {
+            throw std::invalid_argument("SparseMoe expects eight trained routes");
         }
         if (moe.delivery_layer) {
             const auto& source = model_.expert_sources().layers.at(*moe.delivery_layer);
             const std::array router{model_.input(moe.router), model_.input(moe.shared_score)};
             ops::SparseMoeWeights out;
+            out.top = top;
+            out.token_alpha = model_.options().expert_token_alpha;
             out.router_shared_gate = ops::prepare_linear_weight(router).weight;
             out.shared_gate_up = ops::prepare_linear_swiglu_weight(
                 model_.input(moe.shared.gate), model_.input(moe.shared.up)).weight;
@@ -437,6 +440,8 @@ public:
                 out.weights = ops::prepare_sparse_moe_share_weights(
                     model_.input(moe.router), model_.input(moe.shared_score), gate_up, down,
                     held(0), held(1), held(2));
+                out.weights.top = top;
+                out.weights.token_alpha = model_.options().expert_token_alpha;
                 out.share = {.expert_begin  = static_cast<std::int32_t>(moe.share->expert_begin),
                              .expert_count  = static_cast<std::int32_t>(moe.experts.size()),
                              .shared_expert = moe.share->shared_expert,
@@ -447,10 +452,13 @@ public:
             });
         }
         return with_context(model_.weight(moe.router).name, [&] {
-            return ops::prepare_sparse_moe_weights(
+            auto weights = ops::prepare_sparse_moe_weights(
                 model_.input(moe.router), model_.input(moe.shared_score), gate_up, down,
                 model_.input(moe.shared.gate), model_.input(moe.shared.up),
                 model_.input(moe.shared.down));
+            weights.top = top;
+            weights.token_alpha = model_.options().expert_token_alpha;
+            return weights;
         });
     }
 
@@ -815,6 +823,67 @@ LoopParameters loop_parameters(const Prepare& prepare, const LoopConfig& config,
     return out;
 }
 
+void read_ahead_projection(WeightSpans& spans, const ops::ProjectionWeights& projection) {
+    std::visit(
+        [&](const auto& p) {
+            using Kind = std::decay_t<decltype(p)>;
+            if constexpr (std::is_same_v<Kind, ops::SingleProjectionWeight>) {
+                spans.add_payload(p.weight);
+            } else if constexpr (std::is_same_v<Kind, ops::PairedProjectionWeights>) {
+                spans.add_payload(p.first);
+                spans.add_payload(p.second);
+            } else {
+                for (const auto& part : p.parts) { spans.add_payload(part.weight); }
+            }
+        },
+        projection);
+}
+
+// BlockParameters::read_ahead of `layer`, which `next` follows on the same device. Nothing for a
+// dense layer whose MLP is not ggml blocks: its kernels stream their rows the whole layer long, and
+// the lanes take that bandwidth from them. One request without drafts on an RTX 5090:
+// Qwen3.8-27B in NVFP4 90.8 tok/s without the lanes and 89.7 with them, where only the mixer's
+// output fits their budget; the same model in IQ3_S blocks 111.6 and 119.4.
+WeightSpans layer_read_ahead(const BlockParameters& layer, const BlockParameters* next) {
+    WeightSpans spans;
+    if (const auto* dense = std::get_if<DenseParameters>(&layer.ffn);
+        dense != nullptr && !is_gguf(dense->gate_up.weight.qtype)) {
+        return spans;
+    }
+    std::visit([&](const auto& mixer) { spans.add_payload(mixer.output.weight); }, layer.mixer);
+    std::visit(
+        [&](const auto& ffn) {
+            using Kind = std::decay_t<decltype(ffn)>;
+            if constexpr (std::is_same_v<Kind, DenseParameters>) {
+                spans.add_payload(ffn.gate_up.weight);
+                if (ffn.up) { spans.add_payload(ffn.up->weight); }
+                spans.add_payload(ffn.down.weight);
+            } else {
+                const ops::SparseMoeWeights* moe = nullptr;
+                if constexpr (std::is_same_v<Kind, ops::SparseMoeWeights>) {
+                    moe = &ffn;
+                } else {
+                    moe = &ffn.weights;
+                }
+                spans.add_payload(moe->router_shared_gate);
+                spans.add_payload(moe->shared_gate_up);
+                spans.add_payload(moe->shared_down);
+            }
+        },
+        layer.ffn);
+    if (next != nullptr) {
+        std::visit(
+            [&](const auto& mixer) {
+                read_ahead_projection(spans, mixer.projection);
+                if constexpr (requires { mixer.control; }) {
+                    read_ahead_projection(spans, mixer.control);
+                }
+            },
+            next->mixer);
+    }
+    return spans;
+}
+
 } // namespace
 
 Parameters::Parameters(const Model& source) : model(source) {
@@ -885,6 +954,12 @@ Parameters::Parameters(const Model& source) : model(source) {
                     text.rank_layers[r].push_back(stored.at(visit.layer));
                 }
             }
+        }
+    }
+    if (!text.split_execution()) {
+        for (std::size_t i = 0; i < text.layers.size(); ++i) {
+            text.layers[i].read_ahead = layer_read_ahead(
+                text.layers[i], i + 1 < text.layers.size() ? &text.layers[i + 1] : nullptr);
         }
     }
     if (w.mtp) {

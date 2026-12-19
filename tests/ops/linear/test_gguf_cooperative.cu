@@ -254,6 +254,7 @@ void moe_product_case(int k) {
     args.active_count = active_count_device;
     args.column_group = 1;
     args.per_token = 1;
+    args.pairs = pairs;
     args.qs = qs_device;
     args.ds = ds_device;
     std::vector<float> scalar(pairs * rows), cooperative(pairs * rows);
@@ -486,6 +487,7 @@ void moe_decode_up_route_case(int chunk, bool prepared) {
         checked(cudaMemcpy(ids_device, ids, sizeof(ids), cudaMemcpyHostToDevice));
         ninfer::ops::gguf::MoeDecodePrepArgs prep{};
         prep.m = input_device;
+        prep.k = k;
         prep.tokens = slots;
         prep.ids = ids_device;
         prep.slots = slots;

@@ -65,10 +65,25 @@ ninfer_add_test(ninfer_engine_stop_string_real_test
   LIBRARIES ninfer_engine)
 set_tests_properties(ninfer_engine_stop_string_real_test PROPERTIES SKIP_RETURN_CODE 77)
 
+ninfer_add_test(ninfer_engine_session_digest_real_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_engine_session_digest_real.cpp"
+  LIBRARIES ninfer_engine)
+set_tests_properties(ninfer_engine_session_digest_real_test PROPERTIES SKIP_RETURN_CODE 77)
+
 ninfer_add_test(ninfer_engine_departure_real_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_engine_departure_real.cpp"
   LIBRARIES ninfer_engine)
 set_tests_properties(ninfer_engine_departure_real_test PROPERTIES SKIP_RETURN_CODE 77)
+
+ninfer_add_test(ninfer_engine_first_token_real_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_engine_first_token_real.cpp"
+  LIBRARIES ninfer_engine)
+set_tests_properties(ninfer_engine_first_token_real_test PROPERTIES SKIP_RETURN_CODE 77)
+
+ninfer_add_test(ninfer_engine_auto_spec_real_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_engine_auto_spec_real.cpp"
+  LIBRARIES ninfer_engine)
+set_tests_properties(ninfer_engine_auto_spec_real_test PROPERTIES SKIP_RETURN_CODE 77)
 
 ninfer_add_test(ninfer_engine_bad_words_real_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_engine_bad_words_real.cpp"

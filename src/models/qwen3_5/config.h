@@ -18,6 +18,12 @@ struct Directory;
 
 namespace ninfer::models::qwen3_5 {
 
+// The official Qwen3.5/3.8 vocabulary's rows. A condensed one (a GGUF pruned to fewer tokens and
+// numbered anew) has fewer: its drafts come from MTP or context lookup, because the DFlash, DFlash2
+// and DSpine drafters predict the official ids (DFlash2's candidate codebooks and DSpine's sender
+// table have these rows, and their sparse acceptance takes the official 248077 tokens).
+inline constexpr std::uint32_t kOfficialVocabularyRows = 248320;
+
 enum class MixerKind { FullAttention, LinearAttention };
 enum class DraftAttentionKind { FullAttention, SlidingAttention };
 
@@ -186,6 +192,14 @@ struct DFlash2Config {
     std::uint32_t conv_group_size  = 0;
     std::uint32_t selector_rank    = 0;
     std::uint32_t selector_top_k   = 0;
+    // A block row sees the block rows at or before it (the config's "causal"); otherwise all.
+    bool causal = false;
+    // What a tapped block gives the drafter (the config's "target_feature"): the residual after
+    // the block, of a hyper-connection target the mean of its streams ("stream_mean", the
+    // default), or the next block's attention read of the block's streams ("attention_read", a
+    // hyper-connection target only).
+    enum class Feature { StreamMean, AttentionRead };
+    Feature feature = Feature::StreamMean;
 };
 
 struct DraftConfig {

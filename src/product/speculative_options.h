@@ -13,6 +13,7 @@ namespace ninfer::product {
 
 [[nodiscard]] inline SpeculativeBackend parse_speculative_backend(std::string_view value) {
     if (value == "none") { return SpeculativeBackend::None; }
+    if (value == "dmtp") { return SpeculativeBackend::DMtp; }
     if (value == "mtp") { return SpeculativeBackend::Mtp; }
     if (value == "dflash") { return SpeculativeBackend::DFlash; }
     if (value == "dflash2") { return SpeculativeBackend::DFlash2; }
@@ -25,6 +26,8 @@ namespace ninfer::product {
     switch (backend) {
     case SpeculativeBackend::None:
         return "none";
+    case SpeculativeBackend::DMtp:
+        return "dmtp";
     case SpeculativeBackend::Mtp:
         return "mtp";
     case SpeculativeBackend::DFlash:
@@ -39,17 +42,20 @@ namespace ninfer::product {
     return "unknown";
 }
 
-// Copy drafting rides along with every drafter but DSpark and DSpine unless the command line sets
+// Copy drafting rides along with every drafter but DMTP, DSpark and DSpine unless the command line sets
 // its width (a DSpine drafter serves models whose Engines have no copy proposals). Fifteen drafts
-// is the widest a multi-request batch verifies, so the default holds at any concurrency.
-inline constexpr std::uint32_t kDefaultNgramDraftTokens = 15;
-
-inline void apply_default_ngram_draft_tokens(SpeculativeOptions& options,
-                                             bool width_explicit) noexcept {
-    if (!width_explicit && options.backend != SpeculativeBackend::None &&
+// (SpeculativeOptions::kDefaultNgramDraftTokens) is the widest a multi-request batch verifies, so
+// the default holds at any concurrency.
+inline void apply_default_draft_widths(SpeculativeOptions& options, bool draft_width_explicit,
+                                       bool ngram_width_explicit) noexcept {
+    if (!draft_width_explicit && options.backend == SpeculativeBackend::DMtp) {
+        options.draft_tokens = 7;
+    }
+    if (!ngram_width_explicit && options.backend != SpeculativeBackend::None &&
+        options.backend != SpeculativeBackend::DMtp &&
         options.backend != SpeculativeBackend::DSpark &&
         options.backend != SpeculativeBackend::DSpine) {
-        options.ngram_draft_tokens = kDefaultNgramDraftTokens;
+        options.ngram_draft_tokens = SpeculativeOptions::kDefaultNgramDraftTokens;
     }
 }
 
@@ -82,8 +88,12 @@ inline void validate_speculative_cli_options(const SpeculativeOptions& options) 
                              "--spec dspine requires --draft-model PATH, the DSpine drafter "
                              "artifact");
     }
-    if (!options.draft_model.empty() && options.backend != SpeculativeBackend::DSpine) {
-        throw OptionConflict({"draft-model", "spec"}, "--draft-model requires --spec dspine");
+    if (options.backend == SpeculativeBackend::DMtp && options.draft_model.empty()) {
+        throw OptionConflict({"spec", "draft-model"}, "--spec dmtp requires --draft-model PATH");
+    }
+    if (!options.draft_model.empty() && options.backend != SpeculativeBackend::DSpine &&
+        options.backend != SpeculativeBackend::DMtp) {
+        throw OptionConflict({"draft-model", "spec"}, "--draft-model requires --spec dspine or dmtp");
     }
     if (options.draft_confidence &&
         (!std::isfinite(*options.draft_confidence) || *options.draft_confidence < 0 ||
@@ -114,6 +124,13 @@ inline void validate_speculative_cli_options(const SpeculativeOptions& options) 
         throw OptionConflict({"ngram-draft-tokens", "spec"},
                              "ngram drafting requires --spec mtp|dflash|dflash2|dspine");
     }
+    if (options.lookup_draft_tokens > 63) {
+        throw std::invalid_argument("--lookup-draft-tokens takes 1..63");
+    }
+    if (options.lookup_draft_tokens != 0 && options.lookup_ngram == 0) {
+        throw OptionConflict({"lookup-draft-tokens", "lookup-ngram"},
+                             "--lookup-draft-tokens requires --lookup-ngram");
+    }
     if (options.mtp_attention_window.value_or(0) != 0 &&
         (options.backend != SpeculativeBackend::Mtp ||
          *options.mtp_attention_window < options.draft_tokens + 1)) {
@@ -133,13 +150,12 @@ inline void validate_speculative_cli_options(const SpeculativeOptions& options) 
     }
     switch (options.backend) {
     case SpeculativeBackend::None:
-        // Without --spec, --draft-tokens sizes a context lookup's proposals (Flint, DeepSeek-V4.1);
-        // the model's Engine checks that it drafts by lookup alone and the range it verifies.
-        if ((options.draft_tokens != 0 && options.lookup_ngram == 0) ||
-            options.proposal_head != ProposalHead::Auto) {
-            throw OptionConflict({"lm-head-draft", "draft-tokens", "lookup-ngram", "spec"},
-                                 "--lm-head-draft, --full-draft-head and --draft-tokens without "
-                                 "--lookup-ngram require --spec mtp|dflash|dflash2|dspark|dspine");
+        // --draft-tokens sizes a drafter's rounds; a context lookup's take --lookup-draft-tokens.
+        if (options.draft_tokens != 0 || options.proposal_head != ProposalHead::Auto) {
+            throw OptionConflict({"lm-head-draft", "draft-tokens", "spec"},
+                                 "--lm-head-draft, --full-draft-head and --draft-tokens require "
+                                 "--spec mtp|dflash|dflash2|dspark|dspine (a context lookup's "
+                                 "rounds take --lookup-draft-tokens)");
         }
         return;
     case SpeculativeBackend::Mtp:
@@ -163,6 +179,14 @@ inline void validate_speculative_cli_options(const SpeculativeOptions& options) 
         if (options.draft_tokens > 15 || options.proposal_head != ProposalHead::Auto) {
             throw OptionConflict({"spec", "draft-tokens", "lm-head-draft"},
                                  "--spec dspark takes --draft-tokens up to 15 and no proposal head");
+        }
+        return;
+    case SpeculativeBackend::DMtp:
+        if (options.draft_tokens < 2 || options.draft_tokens > 7) {
+            throw OptionConflict({"spec", "draft-tokens"}, "--spec dmtp requires 2 to 7 drafts");
+        }
+        if (options.proposal_head == ProposalHead::Optimized) {
+            throw OptionConflict({"spec", "lm-head-draft"}, "DMTP requires the full target head");
         }
         return;
     case SpeculativeBackend::DSpine:

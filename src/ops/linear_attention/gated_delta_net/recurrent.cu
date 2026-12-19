@@ -2,11 +2,13 @@
 
 #include "core/device_launch.h"
 #include "core/pdl.cuh"
+#include "ops/common/device_multiprocessors.h"
 #include "ops/linear_attention/gated_delta_net/recurrent.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <stdexcept>
 #include <type_traits>
@@ -28,7 +30,8 @@ void launch_recurrent_direct_typed(const Tensor& q, const Tensor& k, const Tenso
     const auto heads = head_map::of(q.ne[1], v.ne[1]);
     const dim3 grid(static_cast<unsigned>(v.ne[1]), 1, static_cast<unsigned>(kStateDim / kBlockDv));
     const dim3 block(kWarpSize, kNumWarps, 1);
-    recurrent_bf16_direct_kernel<NormalizeQK, StateT><<<grid, block, 0, stream>>>(
+    ninfer::pdl::launch_arch(
+        grid, block, 0, stream, recurrent_bf16_direct_kernel<NormalizeQK, StateT>,
         static_cast<const __nv_bfloat16*>(q.data), static_cast<const __nv_bfloat16*>(k.data),
         static_cast<const __nv_bfloat16*>(v.data), static_cast<const float*>(g.data),
         static_cast<const float*>(beta.data), static_cast<const StateT*>(state_read.data),
@@ -133,8 +136,12 @@ void launch_recurrent_record_typed(const Tensor& q, const Tensor& k, const Tenso
         state_slot_stride,
         scale,
     };
+#if defined(NINFER_PDL_ACTIVE)
     CUDA_CHECK(pdl::launch_consumer({grid, block, 0, stream},
                                     recurrent_record_kernel<Masked, StateT>, access));
+#else
+    pdl::launch_arch(grid, block, 0, stream, recurrent_record_kernel<Masked, StateT>, access);
+#endif
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -162,7 +169,7 @@ template <class Geometry, class StateT>
 void launch_replay_fold_typed(const GdnReplayRecords& records,
                               LinearAttentionStateAllLayersView states,
                               const GdnReplayFoldKernelRows& rows, std::int32_t active_rows,
-                              std::int32_t active_width, cudaStream_t stream) {
+                              cudaStream_t stream) {
     const FoldAccess<Geometry, StateT> access{
         static_cast<const __nv_bfloat16*>(records.key.data),
         static_cast<const __nv_bfloat16*>(records.value.data),
@@ -173,17 +180,16 @@ void launch_replay_fold_typed(const GdnReplayRecords& records,
         states.recurrent_layer_stride_bytes / static_cast<std::int64_t>(sizeof(StateT)),
         states.conv_layer_stride_bytes / static_cast<std::int64_t>(sizeof(__nv_bfloat16)),
         records.spec.record_capacity * records.spec.width,
-        active_width,
         rows,
         records.spec.qk_heads,
         records.spec.value_heads,
         records.spec.conv_channels,
     };
-    const dim3 grid(static_cast<unsigned>(records.spec.value_heads),
-                    static_cast<unsigned>(active_rows),
-                    static_cast<unsigned>(records.spec.layers * (kStateDim / kBlockDv)));
-    const dim3 block(kWarpSize, kNumWarps, 1);
-    recurrent_fold_kernel<Geometry, StateT><<<grid, block, 0, stream>>>(access);
+    const std::int32_t items =
+        records.spec.value_heads * active_rows * records.spec.layers * (kStateDim / kBlockDv);
+    const int blocks = std::min(items, kFoldBlocks * current_device_multiprocessors(80));
+    recurrent_fold_kernel<Geometry, StateT>
+        <<<blocks, dim3(kWarpSize, kNumWarps, 1), 0, stream>>>(access, active_rows, items);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -191,13 +197,11 @@ template <class Geometry>
 void launch_replay_fold_fixed(const GdnReplayRecords& records,
                               LinearAttentionStateAllLayersView states,
                               const GdnReplayFoldKernelRows& rows, std::int32_t active_rows,
-                              std::int32_t active_width, cudaStream_t stream) {
+                              cudaStream_t stream) {
     if (states.recurrent_layer0.dtype == DType::FP16) {
-        launch_replay_fold_typed<Geometry, __half>(records, states, rows, active_rows, active_width,
-                                                   stream);
+        launch_replay_fold_typed<Geometry, __half>(records, states, rows, active_rows, stream);
     } else {
-        launch_replay_fold_typed<Geometry, float>(records, states, rows, active_rows, active_width,
-                                                  stream);
+        launch_replay_fold_typed<Geometry, float>(records, states, rows, active_rows, stream);
     }
 }
 
@@ -263,7 +267,7 @@ void launch_recurrent_record(const Tensor& q, const Tensor& k, const Tensor& v, 
 
 void launch_replay_fold(const GdnReplayRecords& records, LinearAttentionStateAllLayersView states,
                         const GdnReplayFoldKernelRows& rows, std::int32_t active_rows,
-                        std::int32_t active_width, cudaStream_t stream) {
+                        cudaStream_t stream) {
     bool launched      = false;
     const auto attempt = [&]<class Geometry>(Geometry) {
         if (launched || records.spec.qk_heads != Geometry::kQkHeads ||
@@ -271,15 +275,13 @@ void launch_replay_fold(const GdnReplayRecords& records, LinearAttentionStateAll
             records.spec.conv_channels != Geometry::kConvChannels) {
             return;
         }
-        launch_replay_fold_fixed<Geometry>(records, states, rows, active_rows, active_width,
-                                           stream);
+        launch_replay_fold_fixed<Geometry>(records, states, rows, active_rows, stream);
         launched = true;
     };
     attempt(FoldGeometry16x48{});
     attempt(FoldGeometry16x32{});
     if (!launched) {
-        launch_replay_fold_fixed<FoldGeometryDynamic>(records, states, rows, active_rows,
-                                                      active_width, stream);
+        launch_replay_fold_fixed<FoldGeometryDynamic>(records, states, rows, active_rows, stream);
     }
 }
 

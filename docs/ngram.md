@@ -6,10 +6,10 @@ a model quantization mode, or a change to thinking settings.
 
 ## Defaults
 
-Copy drafting is on whenever a drafter is: with `--spec mtp|dflash|dflash2` the CLI, the server
+With `--spec mtp|dflash|dflash2` the CLI, the server
 and `ninfer_bench` default to `--ngram-draft-tokens 15 --ngram-min-match 12`. Fifteen is the
 widest copy a multi-request batch verifies, so the default holds at every `--max-concurrency`.
-`--ngram-draft-tokens 0` turns it off; without `--spec` it stays off.
+`--ngram-draft-tokens 0` turns it off. DMTP requires copy drafting to stay off.
 
 ```sh
 build/apps/ninfer-serve /path/to/model.ninfer \
@@ -40,7 +40,8 @@ once the batch holds more than one request, so a verify width above 15 is admitt
 `--max-concurrency 1`. This caps the ngram width the same way for every backend.
 
 `--lookup-ngram N` is a different, older source: it replaces an MTP round's neural drafts with
-what followed the last `N` tokens earlier in the sequence, inside the neural window. Copy
+what followed the last `N` tokens earlier in the sequence, inside the neural window (on the other
+families a lookup round takes its own width, `--lookup-draft-tokens`). Copy
 proposals match at least `--ngram-min-match` tokens, reach past the neural window and draw on
 tool results and retained sessions as well; the two can be combined.
 
@@ -203,7 +204,7 @@ Request statistics include `ngram_rounds`, `ngram_drafted_tokens` and
 test must demonstrate accepted ngram proposals, not just successfully enabling an option.
 The product `ninfer_bench` accepts the same ngram flags and preserves these
 counters in table, CSV and JSON reports. Its ordinary one-token decode seed is
-not a copy workload; see [benchmark guidance](../bench/README.md).
+not a copy workload; see [benchmark guidance](https://iamwavecut.github.io/ninfer-all/bench/).
 
 ## Real-Artifact Checks
 

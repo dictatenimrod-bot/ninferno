@@ -310,9 +310,8 @@ void test_round_layout() {
             expect(rejected, "invalid narrowed frame width rejected");
         }
     }
-    // MTP past eight requests: speculative frames of eight rows beside an ordinary frame of every
-    // row with the MTP layer's aligning column; a block drafter stops at eight.
-    for (const std::uint32_t rows : {8U, 9U, 64U}) {
+    // The gate can switch to an ordinary round at any batch size. Above eight it must.
+    for (const std::uint32_t rows : {1U, 4U, 8U, 9U, 64U}) {
         ninfer::LayoutBuilder wide_builder;
         auto wide_layout = q36::begin_round_state_layout(
             wide_builder, {.hidden         = 32,
@@ -326,20 +325,16 @@ void test_round_layout() {
         auto address = reinterpret_cast<std::uintptr_t>(storage.data());
         address      = (address + 255) & ~std::uintptr_t(255);
         q36::RoundState wide({reinterpret_cast<void*>(address), bytes}, wide_layout);
-        const bool ordinary = rows > ninfer::kMaximumSpeculativeRows;
-        expect(wide.ordinary.has_value() == ordinary,
-               "MTP keeps an ordinary frame exactly past eight rows");
+        expect(wide.ordinary.has_value(), "MTP can probe ordinary decode at every batch size");
         expect(wide.mtp_decode && wide.mtp_decode->next_drafts.ne[0] == std::min(int(rows), 8) &&
                    wide.mtp_decode->target_hidden.ne[2] == std::min(int(rows), 8),
                "MTP speculative frames hold at most eight rows");
-        if (ordinary) {
-            expect(wide.ordinary->hidden.ne[1] == int(rows) &&
-                       wide.ordinary->mtp_hidden.ne[0] == 32 &&
-                       wide.ordinary->mtp_hidden.ne[1] == int(rows) &&
-                       wide.ordinary->mtp_kv_table_rows.ne[0] == int(rows) &&
-                       wide.ordinary->mtp_valid_columns.ne[0] == int(rows),
-                   "the ordinary frame under MTP aligns every row's MTP column");
-        }
+        expect(wide.ordinary->hidden.ne[1] == int(rows) &&
+                   wide.ordinary->mtp_hidden.ne[0] == 32 &&
+                   wide.ordinary->mtp_hidden.ne[1] == int(rows) &&
+                   wide.ordinary->mtp_kv_table_rows.ne[0] == int(rows) &&
+                   wide.ordinary->mtp_valid_columns.ne[0] == int(rows),
+               "the ordinary frame under MTP aligns every row's MTP column");
     }
     {
         bool rejected = false;
@@ -463,6 +458,45 @@ void test_vision_control() {
                suffix.items[0].scatter_indices == control.items[1].scatter_indices &&
                suffix.items[0].position_ids == control.items[1].position_ids,
            "Vision suffix control contents");
+
+    const auto first = q36::select_vision_round(plan, 0, 2, 7);
+    expect(first.begin == 0 && first.end == 1 && first.ready == 2,
+           "Vision round stops before the next media item");
+    const auto second  = q36::select_vision_round(plan, first.ready, 2, 7);
+    const auto partial = q36::select_vision_round(plan, 4, 2, 7);
+    expect(second.begin == 1 && second.end == 2 && second.ready == 7 &&
+               partial.begin == second.begin && partial.end == second.end,
+           "Vision round handles cached prefixes within a temporal item");
+    const auto empty = q36::select_vision_round(plan, 6, 2, 7);
+    expect(empty.begin == 2 && empty.end == 2 && empty.ready == 7,
+           "Vision round skips all already encoded items");
+    const auto all = q36::select_vision_round(plan, 0, 3, 7);
+    expect(all.begin == 0 && all.end == 2 && all.ready == 7,
+           "Vision round packs items to the original limit");
+    bool rejected = false;
+    try {
+        (void)q36::select_vision_round(plan, 2, 1, 7);
+    } catch (const std::invalid_argument&) { rejected = true; }
+    expect(rejected, "Vision round rejects a single oversized item");
+    for (auto selection : {first, second, empty, all}) {
+        const auto range = q36::build_vision_control(prompt, plan, selection.begin, selection.end);
+        expect(range.prepared_item_begin == selection.begin &&
+                   range.items.size() == selection.end - selection.begin,
+               "Vision range size");
+        for (std::size_t i = 0; i < range.items.size(); ++i) {
+            const auto& left  = range.items[i];
+            const auto& right = control.items[i + selection.begin];
+            expect(left.patch_begin == right.patch_begin && left.patch_count == right.patch_count &&
+                       left.merged_count == right.merged_count &&
+                       left.segment_length == right.segment_length &&
+                       left.segment_count == right.segment_count &&
+                       left.scatter_indices == right.scatter_indices &&
+                       left.position_ids == right.position_ids &&
+                       left.position_table_indices == right.position_table_indices &&
+                       left.position_table_weights == right.position_table_weights,
+                   "Vision range preserves all control operands exactly");
+        }
+    }
 }
 
 q36::PreparedPromptData identity_prompt(std::uint8_t digest_byte = 1) {

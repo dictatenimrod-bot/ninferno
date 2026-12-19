@@ -23,9 +23,9 @@ The remaining authorities are:
 
 - `include/ninfer/ops/<family>.h` — the formula, represented inputs, supported domain, outputs,
   state effects, alias rules, and workspace contract of a concrete Op;
-- [`tests/README.md`](../../tests/README.md) — test organization, commands, and common reporting
+- [`tests/README.md`](https://iamwavecut.github.io/ninfer-all/tests/) — test organization, commands, and common reporting
   mechanisms;
-- [`bench/README.md`](../../bench/README.md) — benchmark executables, command lines, fixtures, and
+- [`bench/README.md`](https://iamwavecut.github.io/ninfer-all/bench/) — benchmark executables, command lines, fixtures, and
   measurement behavior;
 - family-specific maintainer references — current family design that cannot be expressed in its
   contract header.
@@ -311,13 +311,15 @@ that reads no memory: a routed launch's work list, token map and expert rows are
 so such a kernel waits before it reads them. Attention over the KV cache
 stays an ordinary launch; it has no weights to stage and measured no faster as a dependent.
 
-The Gemma 4, Flint and Inkling 2 kernels and the GGUF vector products are compiled for every
-architecture of a build, so they use the form in `src/core/pdl_arch.cuh`: the grid dependency
+The Gemma 4, Flint, Inkling 2 and Flash-Next kernels and the GGUF vector products are compiled for
+every architecture of a build, so they use the form in `src/core/pdl_arch.cuh`: the grid dependency
 instructions exist only in the sm_90+ images, and `pdl::launch_arch()` adds the programmatic
 attribute only on an sm_90+ device, while the stream captures a CUDA Graph, inside a
-`pdl::ArchScope` (`src/core/pdl_scope.h`). Those three executors open the scope around their
-decode-graph capture; Qwen3.5-core, Flash-Next, Edge0 and DeepSeek-V4.1 open none, and their
-launches stay ordinary. Short kernels call `pdl::arch_enter_glue()`, the release rule of `enter()`;
+`pdl::ArchScope` (`src/core/pdl_scope.h`). Those four executors open the scope around their
+decode-graph captures (Flash-Next's also runs Qwen4-35B-A3B, Edge0 and dense Qwen4); Qwen3.5-core
+and DeepSeek-V4.1 open none, and their launches stay ordinary: with a scope around its decode
+capture, Qwen3.8-27B in IQ3_S decoded at 107.4 instead of 112.5 tok/s on an RTX 5090. Short kernels
+call `pdl::arch_enter_glue()`, the release rule of `enter()`;
 kernels that stream weights or the KV cache call `pdl::arch_enter()`, which only waits: the release
 instruction compiled into a GGUF expert product slowed it by about 15 % on an RTX 5090, also where
 its branch was not taken. A vector product launched as a dependent reads the first weight lines of
@@ -326,6 +328,30 @@ each warp's rows into L2 before it waits. On an RTX 5090 the scoped launches too
 and from 334.9 to 358.0 on Flint, with the same tokens. Behind kernels that release it only at their
 exit, the vector product's early start measured slower: Qwen3.8-27B decoded at 104.9 instead of
 105.7 tok/s.
+
+A chain of kernels that each stream weights uses three more forms of that file. Such a kernel loads
+its first weights with `pdl::arch_load_weights()` (immutable data, so ahead of the wait; the sm_90+
+images load through the coherent path, `ld.global.cg`, which measured 2.4% faster under the chain
+than the read-only path) and then calls `pdl::arch_wait_release()`: from there the preceding grid's
+writes are visible, and the next captured kernel may become resident and load its own weights while
+this one computes. A short kernel between two streaming ones calls `pdl::arch_release_wait()`, so
+the kernel after it loads its weights while the kernel before it still runs; the RMSNorm kernels do
+so outside the native routes, and without their release Qwen4-35B-A3B's NVFP4 conversion decoded at
+317.4-317.7 instead of 320.0 tok/s on an RTX 5090. What an earlier kernel of the step wrote is read
+after the wait, through `pdl::arch_coherent(pointer)` where the pointer is a kernel parameter.
+Flash-Next's decode kernels form such a chain: the hyper-connection products, the router, the Q8
+projections of up to eight tokens, the convolution, the recurrence and the expert kernels.
+
+`pdl::launch_arch_if()` makes the dependency a condition of the call, for a kernel whose early
+start pays only before some consumers. In a call of several tokens Flash-Next's router and its
+hyper-connection normalisation always start under the kernel before them; in a call of one token
+the router does so before the fused GGUF expert kernels, which wait for the routes before they read
+anything, and the normalisation before Q8_0 down rows. On an RTX 5090, Qwen4-35B-A3B decoded one
+token a step at 314.6 tok/s with the router as a dependent and 311.0 without on UD-IQ4_XS, and at
+334.3 and 338.3 on its NVFP4 conversion, whose tensor-core expert kernels load weights ahead of
+their wait; the normalisation as a dependent gave 315.9 against 319.7 before BF16 down rows and
+338.4 against 338.3 before Q8_0 ones. With MTP drafts, every launch as a dependent was 1.1-1.6%
+faster than the one-token choice.
 
 #### TMA pipeline stages
 
@@ -423,13 +449,13 @@ even when they live in the horizontal `wrapper/` directory. Ordinary sources con
 and Volta projection units contribute to `ninfer_ops` too; `src/ops/CMakeLists.txt` compiles them
 for their tier's architecture alone (`ninfer_ops_route_family`), so their entry points must refuse
 other cards before a launch. Shape files retain their `.cpp` or `.cu`
-language and separate translation units. See [Build system](build-system.md) for the target policy.
+language and separate translation units. See [Build system](https://iamwavecut.github.io/ninfer-all/docs/maintainer/build-system.html) for the target policy.
 
 ## 6. Qualification
 
 Semantic Op tests live under `tests/ops/` and invoke the public contract independently of model call
 order. They link the Op layer and required core libraries rather than a model implementation. Commands and
-common reporting behavior belong in [`tests/README.md`](../../tests/README.md).
+common reporting behavior belong in [`tests/README.md`](https://iamwavecut.github.io/ninfer-all/tests/).
 
 ### 6.1 Oracle
 
@@ -508,7 +534,7 @@ of its complete affected domain; one failing implementation is not sufficient ju
 An Op microbenchmark measures the public semantic operation at an exact shape, format, layout,
 extent, device/toolchain, and stated cache and timing condition. It is implementation evidence, not
 a correctness oracle or proof of end-to-end improvement. Commands and executable-specific behavior
-belong in [`bench/README.md`](../../bench/README.md).
+belong in [`bench/README.md`](https://iamwavecut.github.io/ninfer-all/bench/).
 
 A long-lived Op benchmark calls the public contract and, when applicable, its public workspace
 capacity query. It does not include private implementation headers, call private launchers, expose
@@ -585,7 +611,7 @@ For Linear and related token projections the latency-sensitive interval is `1 <=
 verification columns for each of eight requests), with `T = 512` and `T = 1024` as the bulk anchors;
 other extents take the broad routes and get supporting measurements where a transition warrants
 them. Each card's choice between interchangeable schedules comes from its
-[device profile](../device-profiles.md).
+[device profile](https://iamwavecut.github.io/ninfer-all/docs/device-profiles.html).
 
 Choose the development surface from the requested complete Op. A related simple Op can help
 isolate shared computation when that answers a live design question, but completing a separate

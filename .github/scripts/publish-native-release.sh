@@ -11,27 +11,31 @@ shopt -s nullglob
 checksums=(SHA256SUMS-ninfer-*.txt)
 [[ ${#checksums[@]} == 6 ]] || { echo 'Expected all six single-CUDA and universal checksum manifests' >&2; exit 1; }
 # Validate the exact expected variants and this source revision, not merely four arbitrary files.
-for variant in {windows,linux}-x64-cuda12.9-sm70-75-80-86-89 {windows,linux}-x64-cuda13.4-sm75-80-86-89-120a {windows,linux}-x64-cuda12.9-13.4; do
+for variant in {windows,linux}-x64-cuda12.9-sm60-61-70-75-80-86-89 {windows,linux}-x64-cuda13.4-sm75-80-86-89-120a {windows,linux}-x64-cuda12.9-13.4; do
   manifests=(SHA256SUMS-ninfer-"$variant-${GITHUB_SHA:0:12}.txt")
   [[ ${#manifests[@]} == 1 && -f "${manifests[0]}" ]] || { echo "Missing package: $variant" >&2; exit 1; }
 done
-assets=(ninfer-windows-*.7z.* ninfer-linux-*.tar.gz.*)
+assets=(ninfer-windows-*.7z.* ninfer-linux-*.tar.zst.*)
 [[ ${#assets[@]} -ge 4 ]] || { echo 'Missing archive volumes' >&2; exit 1; }
 # Refuse extra, unverified volumes and manifests with paths outside this directory.
 python3.11 - "${checksums[@]}" <<'PY'
 import hashlib
+import json
 import pathlib
 import re
 import sys
 listed = set()
+expected = {}
 for filename in sys.argv[1:]:
-    lines = pathlib.Path(filename).read_text().splitlines()
+    data = pathlib.Path(filename).read_bytes()
+    expected[filename] = [len(data), 'sha256:' + hashlib.sha256(data).hexdigest()]
+    lines = data.decode().splitlines()
     if not lines:
         raise SystemExit(f'Empty manifest: {filename}')
     stem = filename.removeprefix('SHA256SUMS-').removesuffix('.txt')
-    extension = '7z' if stem.startswith('ninfer-windows-') else 'tar.gz'
+    extension = '7z' if stem.startswith('ninfer-windows-') else 'tar.zst'
     for index, line in enumerate(lines, 1):
-        match = re.fullmatch(r'([0-9a-f]{64})  (ninfer-[A-Za-z0-9._-]+\.(?:7z|tar\.gz)\.[0-9]{3,})', line)
+        match = re.fullmatch(r'([0-9a-f]{64})  (ninfer-[A-Za-z0-9._-]+\.(?:7z|tar\.zst)\.[0-9]{3,})', line)
         if not match or match[2] != f'{stem}.{extension}.{index:03d}':
             raise SystemExit(f'Invalid volume entry: {line}')
         path = pathlib.Path(match[2])
@@ -40,13 +44,15 @@ for filename in sys.argv[1:]:
         with path.open('rb') as stream:
             if hashlib.file_digest(stream, 'sha256').hexdigest() != match[1]:
                 raise SystemExit(f'Checksum mismatch: {path}')
+        expected[path.name] = [path.stat().st_size, 'sha256:' + match[1]]
         listed.add(path.name)
-if listed != {p.name for pattern in ('*.7z.*', '*.tar.gz.*') for p in pathlib.Path('.').glob(pattern)}:
+if listed != {p.name for pattern in ('*.7z.*', '*.tar.zst.*') for p in pathlib.Path('.').glob(pattern)}:
     raise SystemExit('Archive volumes differ from the checksum manifests')
+pathlib.Path('expected-assets.json').write_text(json.dumps(expected))
 PY
-head="$(gh api "repos/$repo/commits/master" --jq .sha)"
-if [[ "$head" != "$GITHUB_SHA" ]]; then
-  echo 'Source was superseded on master; packages remain in Actions artifacts.'
+current="$(python3.11 "$script_dir/master_push.py" current "$GITHUB_SHA")"
+if [[ "$current" != true ]]; then
+  echo 'A newer revision replaced this build on master. Skipping publication.'
   exit 0
 fi
 # The binaries report the tag allocated before the build. A retry resolves this revision's release;
@@ -85,22 +91,19 @@ fi
 # A draft's tag may not exist until publication, so the tag endpoint can return 404.
 gh api "repos/$repo/releases/$release_id" > assets.json
 python3.11 - <<'PY'
-import hashlib
 import json
-import pathlib
-assets = {a['name']: a for a in json.loads(pathlib.Path('assets.json').read_text())['assets']}
-paths = [*pathlib.Path('.').glob('*.7z.*'), *pathlib.Path('.').glob('*.tar.gz.*'), *pathlib.Path('.').glob('SHA256SUMS-*.txt')]
-if set(assets) != {p.name for p in paths}:
+from pathlib import Path
+expected = json.loads(Path('expected-assets.json').read_text())
+assets = json.loads(Path('assets.json').read_text())['assets']
+if len(assets) != len(expected) or {a['name'] for a in assets} != set(expected):
     raise SystemExit('Remote assets differ from the prepared release')
-for path in paths:
-    with path.open('rb') as stream:
-        digest = 'sha256:' + hashlib.file_digest(stream, 'sha256').hexdigest()
-    asset = assets[path.name]
-    if asset.get('digest') != digest or asset['size'] != path.stat().st_size:
-        raise SystemExit(f'Remote asset verification failed: {path}')
+for asset in assets:
+    name = asset['name']
+    if [asset['size'], asset.get('digest')] != expected[name]:
+        raise SystemExit(f'Remote asset verification failed: {name}')
 PY
-head="$(gh api "repos/$repo/commits/master" --jq .sha)"
-if [[ "$head" != "$GITHUB_SHA" ]]; then
+current="$(python3.11 "$script_dir/master_push.py" current "$GITHUB_SHA")"
+if [[ "$current" != true ]]; then
   echo "Source was superseded during upload; $tag remains a draft."
   exit 0
 fi
@@ -110,8 +113,20 @@ elif [[ "$(gh api "repos/$repo/releases/latest" --jq .tag_name)" != "$tag" ]]; t
   echo "Published release $tag is no longer latest; leaving it unchanged."
   exit 0
 fi
-[[ "$(gh api "repos/$repo/releases/latest" --jq .tag_name)" == "$tag" ]] || {
-  echo 'Latest release verification failed' >&2; exit 1;
-}
+# Verify that the published release still has the exact assets checked on the draft.
+gh api "repos/$repo/releases/latest" > latest.json
+python3.11 - "$tag" "$GITHUB_SHA" "$release_id" <<'PYVERIFY'
+import json
+from pathlib import Path
+import sys
+
+tag, revision, release_id = sys.argv[1:]
+latest = json.loads(Path('latest.json').read_text())
+verified = json.loads(Path('assets.json').read_text())
+def inventory(release):
+    return sorted((a['name'], a['size'], a['digest']) for a in release['assets'])
+if (latest['id'] != int(release_id) or latest['tag_name'] != tag or latest['target_commitish'] != revision
+        or latest['draft'] or latest['prerelease'] or inventory(verified) != inventory(latest)):
+    raise SystemExit('Latest release or its verified assets changed')
+PYVERIFY
 echo "Published https://github.com/$repo/releases/tag/$tag"
-python3.11 "$script_dir/prune-native-releases.py" --repository "$repo" --tag "$tag" --revision "$GITHUB_SHA" --verified-assets assets.json

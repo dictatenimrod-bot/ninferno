@@ -8,6 +8,7 @@
 #include "models/qwen3_5/frontend/output_session.h"
 #include "models/registry.h"
 #include "runtime/contract/request.h"
+#include "runtime/contract/vision_embedding_cache.h"
 
 #include <array>
 #include <cstddef>
@@ -36,6 +37,7 @@ struct FrontendOptions {
     // Largest merged-token count one media item may occupy; larger media is downscaled at
     // preprocessing instead of being rejected. Zero leaves the artifact's pixel ceilings.
     std::uint32_t vision_max_merged_tokens = 16384;
+    bool vision_adaptive_video             = false;
     // End-of-thinking message injected when a request hits its thinking budget. Empty
     // preserves the built-in canonical control suffix; a message lacking the canonical
     // </think> close serialization gets it appended at startup.
@@ -149,12 +151,16 @@ public:
     // and its typed readout.
     [[nodiscard]] TokenLogprob token_logprob(const runtime::RawTokenLogprob& raw) const;
     [[nodiscard]] MediaCacheSummary media_cache_summary() const;
+    void clear_media_cache() const noexcept;
+    // Borrowed from the model frontend; the executor does not own it.
+    [[nodiscard]] runtime::VisionEmbeddingCache* vision_embedding_cache() const noexcept;
     [[nodiscard]] OutputSession
     make_output_session(const PreparedPrompt& prompt, const StopPolicy& caller_stop,
                         const OutputOptions& output               = {},
                         const ThinkingControlOptions& thinking    = {},
                         const StructuredOutputOptions& structured = {},
-                        std::span<const std::string> bad_words    = {}) const;
+                        std::span<const std::string> bad_words    = {},
+                        std::span<const std::string> banned_scripts = {}) const;
     [[nodiscard]] const StopPolicy& default_stop_policy() const noexcept;
     [[nodiscard]] const ModelSamplingDefaults& sampling_defaults() const noexcept;
     // Publishes the resolved long-anchor count. Startup builds the frontend before the sequence
@@ -174,5 +180,14 @@ private:
 };
 
 [[nodiscard]] Frontend make_frontend(const FrontendResources& resources, FrontendOptions options);
+
+// Muse Glimmer 1.5's media bounds from its processor_config.json, within a bound of prompt
+// positions an item takes (0: none): the cells of the largest image and of a video's largest pair
+// of frames, as the frontend prepares them.
+struct MuseMediaCells {
+    std::uint32_t image = 0, frame = 0;
+};
+[[nodiscard]] MuseMediaCells muse_media_cells(const FrontendResources& resources,
+                                              std::uint32_t bound);
 
 } // namespace ninfer::models::qwen3_5

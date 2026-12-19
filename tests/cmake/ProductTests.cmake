@@ -80,6 +80,10 @@ ninfer_add_test(ninfer_rerank_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_rerank.cpp"
   LIBRARIES ninfer_serve)
 
+ninfer_add_test(ninfer_systemone_transport_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_systemone_transport.cpp"
+  LIBRARIES ninfer_serve ${NINFER_SYSTEMONE_ZSTD_TARGET} Threads::Threads)
+
 ninfer_add_test(ninfer_systemone_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_systemone.cpp"
   LIBRARIES ninfer_serve)
@@ -115,6 +119,10 @@ ninfer_add_test(ninfer_answer_now_test
 ninfer_add_test(ninfer_stop_control_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_stop_control.cpp"
   LIBRARIES ninfer_serve)
+
+ninfer_add_test(ninfer_dexter_protocol_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_dexter_protocol.cpp"
+  LIBRARIES ninfer_serve ninfer::json)
 
 ninfer_add_test(ninfer_http_error_handler_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_http_error_handler.cpp"

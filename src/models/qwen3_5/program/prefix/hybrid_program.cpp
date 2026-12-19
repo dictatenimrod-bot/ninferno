@@ -265,7 +265,12 @@ HybridAdmissionQuote ProgramImpl::hybrid_quote(const PreparedPromptData& prompt,
             index.snapshot(candidate->snapshot).pins == 0) {
             ++evictable_on_path;
         }
-        const std::uint64_t evictable = index.device_evictable_blocks() - evictable_on_path;
+        // Count after any prefetch has landed, against the same residency the path just saw.
+        const std::uint32_t reclaimable = index.admission_reclaimable_blocks();
+        if (evictable_on_path > reclaimable) {
+            throw std::logic_error("hybrid admission counted more path pages than cache pages");
+        }
+        const std::uint64_t evictable = reclaimable - evictable_on_path;
         const std::uint64_t text_need = static_cast<std::uint64_t>(plan.text_kv_page_entitlement) -
                                         frontier / kBlock + restored;
         if (text_need > text_kv_pages->physical_pool().available_pages() + evictable) {
@@ -670,13 +675,15 @@ ProgramImpl::progress_hybrid_materialization(runtime::CancellationFlagView cance
     return out;
 }
 
-bool ProgramImpl::hybrid_make_room(std::uint32_t text_pages, std::uint32_t backend_pages) {
+bool ProgramImpl::hybrid_make_room(std::uint32_t text_pages, std::uint32_t backend_pages,
+                                   bool admission) {
     const DeviceKVPagePool& text_pool = text_kv_pages->physical_pool();
     const DeviceKVPagePool* backend_pool =
         backend_kv_pages ? &backend_kv_pages->physical_pool() : nullptr;
     while (text_pool.available_pages() < text_pages ||
            (backend_pool != nullptr && backend_pool->available_pages() < backend_pages)) {
         if (hybrid_->index().evict_device_blocks(1) != 0) { continue; }
+        if (admission && hybrid_->index().evict_slot_tail()) { continue; }
         if (!hybrid_->transfers_pending()) { return false; }
         hybrid_->drain();
     }
@@ -748,7 +755,7 @@ bool ProgramImpl::hybrid_stage(HybridMaterializationTransaction& transaction,
             : 0U;
     // The quote counted these pages; failing here means it went stale, and the Engine plans the
     // request again instead of failing it.
-    if (!hybrid_make_room(text_need, backend_need)) { return false; }
+    if (!hybrid_make_room(text_need, backend_need, true)) { return false; }
     transaction.text_pages = text_kv_pages->physical_pool().reserve(text_need);
     if (!transaction.text_pages) { return false; }
     if (backend_pool) {
@@ -1100,6 +1107,7 @@ StartResult ProgramImpl::hybrid_activate(HybridMaterializationTransaction& trans
                     DeviceSpan{static_cast<std::byte*>(workspace_storage.base()) +
                                    workspace_plan.vision_bridge_offset,
                                workspace_plan.vision_bridge_bytes});
+                request.prefill->vision->reuse_embeddings(vision_embeddings);
                 // The first item starts encoding on CPU threads while other lanes decode.
                 request.prefill->vision->submit_next_item();
             } else if (vision_broker) {
@@ -1110,6 +1118,7 @@ StartResult ProgramImpl::hybrid_activate(HybridMaterializationTransaction& trans
                     DeviceSpan{static_cast<std::byte*>(workspace_storage.base()) +
                                    workspace_plan.vision_bridge_offset,
                                workspace_plan.vision_bridge_bytes});
+                request.prefill->vision->reuse_embeddings(vision_embeddings);
                 request.prefill->vision->submit_next_item();
             } else {
                 request.prefill->vision = std::make_unique<execution::VisionPrefillSession>(
@@ -1117,6 +1126,7 @@ StartResult ProgramImpl::hybrid_activate(HybridMaterializationTransaction& trans
                     DeviceSpan{workspace_storage.base(), workspace_storage.capacity()},
                     *workspace_plan.vision, request.prefill->prompt, *request.prefill->vision_plan,
                     vision_handoff_peak_bytes);
+                request.prefill->vision->reuse_embeddings(vision_embeddings);
             }
         }
 
@@ -1207,7 +1217,7 @@ void ProgramImpl::hybrid_publish_blocks(SequenceState& sequence) {
 std::optional<std::uint32_t> ProgramImpl::hybrid_copy_tail(const HybridBlockPages& source,
                                                            std::uint32_t columns) {
     const bool backend_pool = backend_kv_pages != nullptr;
-    if (!hybrid_make_room(1U, backend_pool ? 1U : 0U)) { return std::nullopt; }
+    if (!hybrid_make_room(1U, backend_pool ? 1U : 0U, false)) { return std::nullopt; }
     std::optional<DeviceKVPageReservation> text_reservation =
         text_kv_pages->physical_pool().reserve(1U);
     std::optional<DeviceKVPageReservation> backend_reservation;
@@ -1505,6 +1515,7 @@ void ProgramImpl::stop_hold_rewind(std::uint32_t lane) {
                             state_store->physical_slot(sequence.state.write), compute_streams);
     // The token that began the match stays the ledger's last one, sampled and not read, as after
     // any round.
+    requests[sequence.lane].lookup_index.reset();
     sequence.ledger.resize(frontier + 1U);
     sequence.prefix_identity.truncate(frontier + 1U);
     sequence.prefix_digests.truncate(frontier + 1U);

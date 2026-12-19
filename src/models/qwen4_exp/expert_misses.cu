@@ -1,14 +1,17 @@
+#include "ninfer/expert_limits.h"
 #include "models/qwen4_exp/expert_misses.h"
 
 #include "core/cpu_spin_pool.h"
 #include "core/device_buffer.h"
+#include "core/device_poll.cuh"
 #include "core/device_wait.h"
 #include "core/expert_direct.h"
 #include "core/expert_mirror.h"
 #include "core/expert_split.h"
-#include "core/file_read_error.h"
 #include "core/mapped_host_copy.h"
 #include "core/pinned_memory.h"
+#include "core/read_pool.h"
+#include "models/qwen4_exp/expert_files.h"
 #include "ops/moe_experts/gguf_expert_cpu.h"
 
 #include <cuda/atomic>
@@ -29,23 +32,10 @@
 #include <thread>
 #include <utility>
 
-#ifdef _WIN32
-#    ifndef NOMINMAX
-#        define NOMINMAX
-#    endif
-#    include <windows.h>
-#else
-#    include <cerrno>
-#    include <fcntl.h>
-#    include <unistd.h>
-#endif
-
 namespace ninfer::models::qwen4_exp {
 namespace {
 
-// Buffers hold the widest geometry, Qwen3.8-Flash-Next's ten routes a token and 2560 values;
-// each layer runs its own (MissLayer::top, the projections' shapes).
-constexpr int kMaxTop         = 10;
+// Buffers hold the largest MissLayer::top across layers and the widest hidden state.
 constexpr int kMaxHidden      = 2560;
 constexpr int kMaxExperts     = 512;
 constexpr int kSplitThreads   = kMaxExperts / 2; // two expert flags a thread
@@ -53,6 +43,8 @@ constexpr std::uint64_t kTail = 256;
 constexpr std::uint64_t kAlign = 256;
 // Disk experts with direct reads: each rank's window, at least its largest projection's covers.
 constexpr std::uint64_t kMissWindowBytes = 64ULL << 20;
+// Reads in flight at once on the read pool.
+constexpr std::size_t kReadThreads = 8;
 constexpr int kRanges          = int(std::tuple_size_v<ExpertCache::Ranges>);
 
 constexpr std::int64_t kKeepAliveNs = std::chrono::nanoseconds(kMissKeepAlive).count();
@@ -82,8 +74,8 @@ __device__ __forceinline__ bool in_ranges(std::uintptr_t at, const std::uintptr_
 
 // Splits a call's pairs: a pair whose expert's gate entry lies in the layer's cached storage stays
 // in `cached` (else -1); every other expert is listed once in `missing`. With `keep_ranks` above
-// zero, an uncached expert that every token of the call ranks at or past that position of its top
-// ten is left out instead: its pairs add nothing and the others keep their router weights. The
+// zero, an uncached expert that every token of the call ranks at or past that position
+// is left out instead: its pairs add nothing and the others keep their router weights. The
 // pairs (and, for the CPU, the input: `m_vectors` 16-byte words) reach the host and need[1] counts
 // the missing experts; with `post` and missing experts the request is posted too (need[0], else 0).
 __global__ void __launch_bounds__(kSplitThreads)
@@ -173,7 +165,9 @@ __global__ void __launch_bounds__(kSplitThreads)
 __global__ void wait_kernel(Mailbox* box, const std::uint32_t* need) {
     const std::uint32_t sequence = *need;
     if (sequence == 0) { return; }
-    while (Atomic(box->prepared).load(cuda::memory_order_acquire) != sequence) { __nanosleep(128); }
+    while (Atomic(box->prepared).load(cuda::memory_order_acquire) != sequence) {
+        core::device_poll_pause(128);
+    }
 }
 
 // A device table entry change of an admission: `expert` now reads `at`.
@@ -192,77 +186,16 @@ __global__ void patch_kernel(const void** gate, const void** up, const void** do
     }
 }
 
-// A request's copy kernel segments (core/mapped_host_copy.h): three projections and a down's zeros
-// an expert, its pairs, and a direct read's runs; a request that queues more waits for a launch
-// before it goes on.
-constexpr std::size_t kCopySegments = 4 * std::size_t(kMaxExperts) + 64;
+// A request's copy kernel segments (core/mapped_host_copy.h) an expert: an admission's three
+// projections and the table entries of its two patches, or a staged expert's projections (each
+// one, or a direct read's runs) and its down's zeros. One list holds a whole request.
+constexpr std::size_t kAdmissionSegments = 3 + 2 * 3;
 
 bool capturing(cudaStream_t stream) {
     cudaStreamCaptureStatus status;
     CUDA_CHECK(cudaStreamIsCapturing(stream, &status));
     return status != cudaStreamCaptureStatusNone;
 }
-
-class File {
-public:
-    explicit File(const std::filesystem::path& path) {
-#ifdef _WIN32
-        handle_ = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-                              FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS, nullptr);
-        if (handle_ == INVALID_HANDLE_VALUE) {
-            throw std::runtime_error("expert misses: cannot open " + path.string());
-        }
-#else
-        descriptor_ = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
-        if (descriptor_ < 0) {
-            throw std::runtime_error("expert misses: cannot open " + path.string() + ": " +
-                                     std::strerror(errno));
-        }
-#endif
-    }
-    ~File() {
-#ifdef _WIN32
-        if (handle_ != INVALID_HANDLE_VALUE) { CloseHandle(handle_); }
-#else
-        if (descriptor_ >= 0) { ::close(descriptor_); }
-#endif
-    }
-    File(const File&)            = delete;
-    File& operator=(const File&) = delete;
-
-    void read(std::uint64_t offset, std::byte* out, std::size_t bytes) const {
-        while (bytes > 0) {
-#ifdef _WIN32
-            OVERLAPPED at{};
-            at.Offset     = static_cast<DWORD>(offset & 0xffffffffULL);
-            at.OffsetHigh = static_cast<DWORD>(offset >> 32U);
-            DWORD done    = 0;
-            const DWORD request =
-                static_cast<DWORD>(std::min<std::size_t>(bytes, std::size_t(1) << 30));
-            if (!ReadFile(handle_, out, request, &done, &at) || done == 0) {
-                throw FileReadError("expert misses: read failed");
-            }
-#else
-            const ssize_t done = ::pread(descriptor_, out, bytes, static_cast<off_t>(offset));
-            if (done < 0 && errno == EINTR) { continue; }
-            if (done <= 0) {
-                throw FileReadError(std::string("expert misses: read failed: ") +
-                                    (done < 0 ? std::strerror(errno) : "end of file"));
-            }
-#endif
-            out += done;
-            offset += static_cast<std::uint64_t>(done);
-            bytes -= static_cast<std::size_t>(done);
-        }
-    }
-
-private:
-#ifdef _WIN32
-    HANDLE handle_ = INVALID_HANDLE_VALUE;
-#else
-    int descriptor_ = -1;
-#endif
-};
 
 } // namespace
 
@@ -295,8 +228,18 @@ struct ExpertMisses::Impl {
         std::vector<DirectRead> window_reads;
         std::unique_ptr<PinnedHostBuffer> patches;      // one request's table changes
         cudaStream_t copies    = nullptr;
-        // With the copy kernel: the copies of the request being served.
+        // With the copy kernel: the copies of the request being served, published to the launch a
+        // narrow call enqueues on its stream before its second stage (await), and the request last
+        // published.
         std::unique_ptr<SegmentCopies> segments;
+        std::uint32_t published = 0;
+        // Whether the last narrow call waits for CPU products (begin): its stream also waits for
+        // `prepared` after the copies.
+        bool cpu_input = false;
+        // Whether the last narrow call copies with the copy kernel (begin; kernel_tokens).
+        bool kernel_call = false;
+        // The copy kernel's megabytes of the last request the balance times, read at the next.
+        double timed_megabytes = 0;
         cudaEvent_t copying    = nullptr; // balance only: before a request's copies
         cudaEvent_t copied     = nullptr; // after them (timed for the balance)
         std::uint32_t served   = 0;
@@ -314,7 +257,7 @@ struct ExpertMisses::Impl {
     // Per layer: its cached blocks as four device words, read by the kernels (captured graphs
     // see a change).
     std::vector<DeviceBuffer> ranges;
-    std::vector<std::unique_ptr<File>> files, mirror_files; // the artifact's, a drive mirror's
+    std::size_t originals = 0; // the artifact's files; a drive mirror's copies follow
     MissOptions options;
     std::vector<Rank> ranks;
     std::uint32_t pair_capacity = 0;   // pairs of the widest call
@@ -326,9 +269,32 @@ struct ExpertMisses::Impl {
     ops::GgufCpuBackend backend = ops::GgufCpuBackend::Automatic;
     std::uint32_t cpu_threads   = 0; // the pool's workers and the service thread
     bool disk = false;
-    // A narrow request's copies run as copy kernel launches on the rank's copy stream instead of
-    // copy-engine copies (MissOptions::copy_kernel).
+    // A narrow request's copies run as a kernel on its call's stream once the service published
+    // them, instead of copy-engine copies on the rank's copy stream (MissOptions::copy_kernel).
     bool copy_kernel = false;
+    // The widest narrow call the copy kernel serves: every narrow call, or where only the
+    // executor's read-ahead asks for the kernel, those up to kReadAheadMissTokens. The service
+    // copies a wider one with the copy engine.
+    std::uint32_t kernel_tokens  = 0;
+    std::size_t segment_capacity = 0; // a request's copy kernel segments
+
+    // The files of experts that no pinned block holds, and the request's reads of them and the
+    // copies that wait for those reads (read_files()).
+    struct FileCopy {
+        void* target       = nullptr;
+        const void* source = nullptr;
+        std::uint64_t bytes = 0;
+    };
+
+    std::unique_ptr<ExpertReader> own_reader;
+    const ExpertReader* reader = nullptr;
+    std::unique_ptr<ReadPool> read_pool; // wide calls' reads, and all without CPU workers
+    std::vector<ExpertReader::Read> file_reads;
+    std::vector<FileCopy> file_copies;
+    // The layer's experts the request put into cache slots whose bytes are still to be read.
+    std::vector<std::int32_t> file_admissions;
+    // Whether some disk expert lies in host memory, in the pinned or the locked block.
+    bool partly_pinned = false;
 
     // CPU work of one request.
     struct CpuExpert {
@@ -377,30 +343,38 @@ struct ExpertMisses::Impl {
         if (options.token_capacity == 0 || options.token_capacity > (1U << 16) || layers.empty() ||
             !std::isfinite(options.cpu_share) || options.cpu_share < 0 ||
             options.cpu_share > 1 || (options.cpu_balance && options.cpu_share != 0) ||
-            options.tail_skip_rank >= std::uint32_t(kMaxTop)) {
+            options.tail_skip_rank >= std::uint32_t(kMaxExpertsPerToken)) {
             throw std::invalid_argument("expert misses: invalid capacity, CPU share or tail skip");
         }
-        pair_capacity = options.token_capacity * kMaxTop;
-        copy_kernel   = options.copy_kernel.value_or(copy_kernel_default(true));
+        std::uint32_t max_top = 0;
+        copy_kernel   = options.copy_kernel.value_or(copy_kernel_default(true, options.read_ahead));
         narrow_tokens = std::min(options.token_capacity, kNarrowMissTokens);
+        kernel_tokens = !copy_kernel ? 0
+                        : options.copy_kernel.value_or(copy_kernel_default(true, false))
+                              ? narrow_tokens
+                              : std::min(narrow_tokens, kReadAheadMissTokens);
         cpu_tokens    = std::min(options.token_capacity, kCpuMissTokens);
         // The largest expert's staged bytes, its file bytes, its largest projection's direct
         // covers, and the most experts a layer has.
         std::uint64_t largest = 0, largest_file = 0, largest_cover = 0, widest = 0;
+        std::size_t most_runs = 1;
         for (const auto& layer : layers) {
             for (const auto& p : layer.projections) {
                 if (!p.device.empty() && p.device.size() != p.host.size()) {
                     throw std::invalid_argument("expert misses: host and device alias counts differ");
                 }
                 for (const auto& location : p.located) {
+                    partly_pinned       = partly_pinned || location.pinned != nullptr ||
+                                    location.locked != nullptr;
                     std::uint64_t cover = 0;
                     for (const auto& run : location.runs) {
                         cover += direct_cover(run.offset, run.bytes);
                     }
                     largest_cover = std::max(largest_cover, cover);
+                    most_runs     = std::max(most_runs, location.runs.size());
                 }
             }
-            if (layer.rank >= ranks.size() || layer.top == 0 || layer.top > std::uint32_t(kMaxTop) ||
+            if (layer.rank >= ranks.size() || layer.top == 0 || layer.top > std::uint32_t(kMaxExpertsPerToken) ||
                 options.tail_skip_rank >= layer.top || layer.experts < layer.top ||
                 layer.experts > kMaxExperts || !layer.gate_table ||
                 layer.projections[2].rows > kMaxHidden) {
@@ -411,21 +385,32 @@ struct ExpertMisses::Impl {
             largest                = std::max(largest, bytes + kTail);
             largest_file           = std::max(largest_file, bytes);
             widest                 = std::max<std::uint64_t>(widest, layer.experts);
+            max_top = std::max(max_top, layer.top);
             disk    = disk || !layer.projections[0].located.empty();
             ranks[layer.rank].used = true;
-            if (layer.admit && (cache == nullptr || !layer.projections[0].located.empty())) {
-                throw std::invalid_argument("expert misses: admission needs a cache of host experts");
+            if (layer.admit && cache == nullptr) {
+                throw std::invalid_argument("expert misses: admission needs a cache");
             }
         }
+        // A request's experts each take an admission's segments or a staged expert's, and its
+        // missing pairs one more.
+        segment_capacity =
+            std::size_t(kMaxExperts) * std::max(kAdmissionSegments, 3 * most_runs + 1) + 64;
         for (const auto& layer : layers) {
             RankBinding bind(device, layer.rank);
             ranges.emplace_back(2 * kRanges * sizeof(std::uintptr_t));
             write_ranges(ranges.back(), layer.resident);
         }
-        for (const auto& path : paths) { files.push_back(std::make_unique<File>(path)); }
+        if (disk) {
+            reader = cache ? cache->reader() : nullptr;
+            if (!reader) {
+                own_reader = std::make_unique<ExpertReader>(paths, options.disk.mirror);
+                reader     = own_reader.get();
+            }
+        }
+        originals = paths.size();
         std::vector<std::filesystem::path> window_files = paths;
         for (const auto& path : expert_mirror_files(paths, options.disk.mirror)) {
-            mirror_files.push_back(std::make_unique<File>(path));
             window_files.push_back(path);
         }
         // Every serving rank reads directly, or none does.
@@ -438,7 +423,7 @@ struct ExpertMisses::Impl {
         // and a wide round's, which fills at most a device staging half.
         if (disk) {
             const std::uint64_t narrow_experts =
-                std::min<std::uint64_t>(std::uint64_t(narrow_tokens) * kMaxTop, widest);
+                std::min<std::uint64_t>(std::uint64_t(narrow_tokens) * max_top, widest);
             file_half_bytes = std::max(half_bytes, narrow_experts * largest_file);
             file_half_bytes = (file_half_bytes + kAlign - 1) / kAlign * kAlign;
         }
@@ -448,8 +433,9 @@ struct ExpertMisses::Impl {
         max_rounds = options.token_capacity > kNarrowMissTokens
                          ? std::uint32_t((kMaxExperts + per_round - 1) / per_round)
                          : 0;
-        const std::size_t narrow_pairs = std::size_t(narrow_tokens) * kMaxTop;
-        const std::size_t cpu_pairs    = std::size_t(cpu_tokens) * kMaxTop;
+        pair_capacity = options.token_capacity * max_top;
+        const std::size_t narrow_pairs = std::size_t(narrow_tokens) * max_top;
+        const std::size_t cpu_pairs    = std::size_t(cpu_tokens) * max_top;
         // The CPU's input and products of the widest call it shares: hidden columns, or a latent
         // layer's pair inputs and its products `latent_width` long.
         std::size_t input_bytes = std::size_t(cpu_tokens) * kMaxHidden * 2;
@@ -514,14 +500,18 @@ struct ExpertMisses::Impl {
                 }
             }
             rank.patches = std::make_unique<PinnedHostBuffer>(2 * kMaxExperts * sizeof(TablePatch));
-            rank.copies = create_copy_stream(copy_kernel);
+            // With the copy kernel this stream carries only wide calls' copy-engine copies.
+            rank.copies = create_copy_stream(false);
             if (copy_kernel) {
-                rank.segments = std::make_unique<SegmentCopies>(rank.copies, kCopySegments);
+                rank.segments = std::make_unique<SegmentCopies>(rank.copies, segment_capacity);
             }
-            // Timed only for the balance, which reads the copies' durations.
-            const unsigned timing = options.cpu_balance ? cudaEventDefault : cudaEventDisableTiming;
-            if (options.cpu_balance) { CUDA_CHECK(cudaEventCreate(&rank.copying)); }
-            CUDA_CHECK(cudaEventCreateWithFlags(&rank.copied, timing));
+            if (kernel_tokens < narrow_tokens) {
+                // Timed only for the balance, which reads the copies' durations.
+                const unsigned timing =
+                    options.cpu_balance ? cudaEventDefault : cudaEventDisableTiming;
+                if (options.cpu_balance) { CUDA_CHECK(cudaEventCreate(&rank.copying)); }
+                CUDA_CHECK(cudaEventCreateWithFlags(&rank.copied, timing));
+            }
             if (options.cpu_balance && cpu && max_rounds > 0) {
                 CUDA_CHECK(cudaEventCreate(&rank.wide_copying));
                 CUDA_CHECK(cudaEventCreate(&rank.wide_copied));
@@ -544,7 +534,10 @@ struct ExpertMisses::Impl {
                 options.cpu_threads != 0 ? options.cpu_threads : pool_cpu_count();
             pool        = std::make_unique<CpuSpinPool>(threads, true);
             backend     = ops::gguf_cpu_backend_selected(ops::GgufCpuBackend::Automatic);
-            cpu_threads = threads;
+            cpu_threads = pool->threads();
+        }
+        if (disk && (!cpu || max_rounds > 0)) {
+            read_pool = std::make_unique<ReadPool>(kReadThreads, "expert misses");
         }
         service = std::thread([this] { serve(); });
     }
@@ -611,18 +604,81 @@ struct ExpertMisses::Impl {
                                                      : projection.host.at(e);
     }
 
-    // Reads one projection of a disk expert into `host_out`; with a drive mirror, a run in an
-    // odd stripe from the mirror's copy.
-    void fetch(const MissLayer::Projection& projection, std::int32_t expert, std::byte* host_out) {
-        const ExpertLocation& location = projection.located[std::size_t(expert)];
-        std::uint64_t at = 0;
-        for (const auto& run : location.runs) {
-            if (run.bytes == 0) { continue; }
-            const auto& copies =
-                mirror_files.empty() || expert_mirror_copy(run.offset) == 0 ? files : mirror_files;
-            copies.at(run.file)->read(run.offset, host_out + at, std::size_t(run.bytes));
-            at += run.bytes;
+    // Plans the reads of one projection of a disk expert into the request's file staging, where
+    // read_files() brings its bytes; their place.
+    std::byte* fetch(const MissLayer::Projection& projection, std::int32_t expert,
+                     std::byte* file_staging, std::uint64_t& file_used) {
+        if (file_used + std::uint64_t(projection.expert_bytes) > file_half_bytes) {
+            throw std::runtime_error("expert misses: file staging exhausted");
         }
+        std::byte* const at = file_staging + file_used;
+        reader->plan(projection.located[std::size_t(expert)], at, file_reads);
+        file_used += aligned(std::uint64_t(projection.expert_bytes));
+        return at;
+    }
+
+    // Runs the planned reads, several at once: a narrow call's on the CPU workers, which spin while
+    // requests come; a wide call's, which overlap the workers' products, on the read pool. A failed
+    // read leaves the request's admissions out of the cache.
+    void read_files(std::uint32_t layer, Rank& rank, bool wide = false) {
+        if (file_reads.empty()) { return; }
+        const auto started = now_ns();
+        auto read = [this](std::size_t i) { reader->run(file_reads[i]); };
+        try {
+            if (pool && !wide) {
+                cpu_until.store(now_ns() + kCpuSpinNs, std::memory_order_relaxed);
+                pool->run(file_reads.size(), read);
+            } else {
+                read_pool->run(file_reads.size(), read);
+            }
+        } catch (...) {
+            if (!file_admissions.empty()) {
+                CUDA_CHECK(ninfer::wait_for_stream(rank.copies)); // a wide call's patches
+                cache->revoke(layer, file_admissions);
+            }
+            forget_files();
+            throw;
+        }
+        const auto elapsed  = now_ns() - started;
+        std::uint64_t bytes = 0;
+        for (const auto& piece : file_reads) { bytes += piece.bytes; }
+        {
+            std::lock_guard lock(stats_mutex);
+            counters.buffered_bytes += bytes;
+            counters.buffered_read_ns += std::uint64_t(elapsed);
+        }
+        file_reads.clear();
+        file_admissions.clear();
+    }
+
+    void forget_files() {
+        file_reads.clear();
+        file_copies.clear();
+        file_admissions.clear();
+    }
+
+    // Queues the copies that waited for read_files().
+    void copy_files(Rank& rank, bool kernel) {
+        for (const FileCopy& copy : file_copies) {
+            queue_copy(rank, kernel, copy.target, copy.source, copy.bytes, cudaMemcpyHostToDevice);
+        }
+        file_copies.clear();
+    }
+
+    // The bytes of one projection of `expert` that the GPU (with `kernel`) or the copy engine and
+    // the CPU read where they lie; null for an expert in the files.
+    static const void* pinned_source(const MissLayer::Projection& projection, std::int32_t expert,
+                                     bool kernel) {
+        if (projection.located.empty()) { return host_expert_source(projection, expert, kernel); }
+        return kernel ? held_device(projection, expert) : held(projection, expert);
+    }
+
+    // The bytes of one projection of `expert` that the CPU reads in place: pinned, or in the locked
+    // block (ExpertLocation::locked); null for an expert only the files hold.
+    static const void* cpu_source(const MissLayer::Projection& projection, std::int32_t expert) {
+        if (const void* pinned = pinned_source(projection, expert, false)) { return pinned; }
+        return projection.located.empty() ? nullptr
+                                          : projection.located[std::size_t(expert)].locked;
     }
 
     // Queues `bytes` from `source` (or zeros without one) to `target` on the rank's copy stream: a
@@ -641,27 +697,26 @@ struct ExpertMisses::Impl {
     }
 
     // Reads one projection of a disk expert into the rank's window and queues its copies to
-    // `target` on the rank's copy stream. The window fills from its start again once the copies
-    // out of it have landed.
-    void fetch_direct(Rank& rank, bool kernel, const MissLayer::Projection& projection,
+    // `target`. With the copy engine the window fills from its start again once the copies out of
+    // it have landed. With the copy kernel the window is a request's and its copies run after the
+    // request is published: false when the request has filled it, and nothing is read.
+    bool fetch_direct(Rank& rank, bool kernel, const MissLayer::Projection& projection,
                       std::int32_t expert, std::byte* target) {
         const ExpertLocation& location = projection.located[std::size_t(expert)];
         std::uint64_t cover            = 0;
         for (const auto& run : location.runs) { cover += direct_cover(run.offset, run.bytes); }
         if (rank.window_used + cover > rank.window->bytes()) {
-            if (kernel) {
-                rank.segments->drain();
-            } else {
-                CUDA_CHECK(cudaEventRecord(rank.window_free, rank.copies));
-                CUDA_CHECK(ninfer::wait_for_event(rank.window_free));
-            }
+            if (kernel) { return false; }
+            CUDA_CHECK(cudaEventRecord(rank.window_free, rank.copies));
+            CUDA_CHECK(ninfer::wait_for_event(rank.window_free));
             rank.window_used = 0;
         }
         rank.window_reads.clear();
         for (const auto& run : location.runs) {
             if (run.bytes == 0) { continue; }
-            const bool mirrored = !mirror_files.empty() && expert_mirror_copy(run.offset) == 1;
-            rank.window_reads.push_back({run.file + (mirrored ? files.size() : 0), run.offset,
+            const bool mirrored =
+                !options.disk.mirror.empty() && expert_mirror_copy(run.offset) == 1;
+            rank.window_reads.push_back({run.file + (mirrored ? originals : 0), run.offset,
                                          run.bytes, rank.window_used});
             rank.window_used += direct_cover(run.offset, run.bytes);
         }
@@ -673,7 +728,11 @@ struct ExpertMisses::Impl {
                        read.bytes, cudaMemcpyDefault);
             at += read.bytes;
         }
+        return true;
     }
+
+    // Whether the CPU shares wide calls: their experts in the files all go to the device.
+    [[nodiscard]] bool wide_cpu() const noexcept { return !disk || partly_pinned; }
 
     bool cpu_capable(const MissLayer& layer) const {
         for (const auto& p : layer.projections) {
@@ -1011,11 +1070,17 @@ struct ExpertMisses::Impl {
     // Host expert `e` straight into a cache slot when the cache's tier admits it: copied on the
     // rank's copy stream (by the copy kernel with `kernel`), read by the second stage there, and
     // patched into the cache's tables (with the victim's entries back to host memory) by
-    // patch_kernel. False when not admitted.
+    // patch_kernel. One in the files passes through `file_staging`, which keeps `reserve` bytes for
+    // the request's staged experts. False when not admitted.
     bool admit_expert(const MissLayer& layer, std::uint32_t layer_index, Rank& rank, bool kernel,
                       std::int32_t e, int uses,
                       const std::array<unsigned char, kMaxExperts>& in_use, const void** tables,
-                      TablePatch* patches, int& patch_count, std::uint64_t& bytes) {
+                      TablePatch* patches, int& patch_count, std::byte* file_staging,
+                      std::uint64_t& file_used, std::uint64_t reserve, std::uint64_t& bytes) {
+        const bool pinned = std::all_of(
+            layer.projections.begin(), layer.projections.end(),
+            [&](const auto& p) { return pinned_source(p, e, kernel) != nullptr; });
+        if (!pinned && file_used + staged_size(layer) + reserve > file_half_bytes) { return false; }
         ExpertCache::Admitted admitted;
         if (!layer.admit ||
             !cache->admit(layer_index, e, uses, {in_use.data(), in_use.size()}, admitted)) {
@@ -1023,11 +1088,18 @@ struct ExpertMisses::Impl {
         }
         for (int k = 0; k < 3; ++k) {
             const auto& p = layer.projections[std::size_t(k)];
-            queue_copy(rank, kernel, admitted.slot[std::size_t(k)], host_expert_source(p, e, kernel),
-                       std::uint64_t(p.expert_bytes), cudaMemcpyHostToDevice);
+            if (pinned) {
+                queue_copy(rank, kernel, admitted.slot[std::size_t(k)], pinned_source(p, e, kernel),
+                           std::uint64_t(p.expert_bytes), cudaMemcpyHostToDevice);
+            } else {
+                file_copies.push_back({admitted.slot[std::size_t(k)],
+                                       fetch(p, e, file_staging, file_used),
+                                       std::uint64_t(p.expert_bytes)});
+            }
             tables[std::size_t(k) * kMaxExperts + std::size_t(e)] = admitted.slot[std::size_t(k)];
             bytes += std::uint64_t(p.expert_bytes);
         }
+        if (!pinned) { file_admissions.push_back(e); }
         patches[patch_count++] = TablePatch{e, {admitted.slot[0], admitted.slot[1], admitted.slot[2]}};
         if (admitted.victim >= 0) {
             patches[patch_count++] =
@@ -1038,8 +1110,8 @@ struct ExpertMisses::Impl {
     }
 
     // Expert `e` copied into the staging at `target` (staged_size bytes) on the rank's copy stream
-    // (by the copy kernel with `kernel`), zeros after its down; a disk expert is read into the file
-    // staging first.
+    // (by the copy kernel with `kernel`), zeros after its down; a disk expert's copy follows its
+    // read into the file staging (read_files, copy_files).
     void stage_expert(const MissLayer& layer, Rank& rank, bool kernel, std::int32_t e,
                       std::byte* target, std::byte* file_staging, std::uint64_t& file_used,
                       const void** tables, std::uint64_t& bytes) {
@@ -1047,25 +1119,15 @@ struct ExpertMisses::Impl {
         for (int k = 0; k < 3; ++k) {
             const auto& p  = layer.projections[std::size_t(k)];
             std::byte* at  = target + offset;
-            const std::byte* pinned = held(p, e);
-            if (disk && rank.window && pinned == nullptr) {
-                fetch_direct(rank, kernel, p, e, at);
-            } else {
-                const void* source;
-                if (pinned != nullptr) {
-                    source = kernel ? held_device(p, e) : pinned;
-                } else if (disk) {
-                    if (file_used + std::uint64_t(p.expert_bytes) > file_half_bytes) {
-                        throw std::runtime_error("expert misses: file staging exhausted");
-                    }
-                    fetch(p, e, file_staging + file_used);
-                    source = file_staging + file_used;
-                    file_used += aligned(std::uint64_t(p.expert_bytes));
-                } else {
-                    source = host_expert_source(p, e, kernel);
-                }
-                queue_copy(rank, kernel, at, source, std::uint64_t(p.expert_bytes),
+            if (const void* pinned = pinned_source(p, e, kernel)) {
+                queue_copy(rank, kernel, at, pinned, std::uint64_t(p.expert_bytes),
                            cudaMemcpyHostToDevice);
+            } else if (!rank.window || cpu_source(p, e) != nullptr ||
+                       !fetch_direct(rank, kernel, p, e, at)) {
+                // A request that filled the window reads the rest of its experts into the file
+                // staging, and one the locked block holds is copied there.
+                file_copies.push_back({at, fetch(p, e, file_staging, file_used),
+                                       std::uint64_t(p.expert_bytes)});
             }
             if (k == 2) {
                 queue_copy(rank, kernel, at + p.expert_bytes, nullptr, kTail,
@@ -1095,6 +1157,20 @@ struct ExpertMisses::Impl {
         // two of the one before has run on the same stream, so both staging halves are free.
         const std::uint32_t half = sequence & 1U;
         auto* staging = static_cast<std::byte*>(rank.staging.p) + half * half_bytes;
+        // This request's copies: the copy kernel of its call, or the copy engine.
+        const bool kernel = copy_kernel && tokens <= kernel_tokens;
+        if (rank.timed_megabytes > 0) {
+            // The device copied the last copy-kernel request (its call's stream ran past the copy
+            // kernel): its times are in.
+            const double microseconds = rank.segments->published_microseconds();
+            if (microseconds > 0) { rank.split.copied(rank.timed_megabytes, microseconds); }
+            rank.timed_megabytes = 0;
+        }
+        if (kernel) {
+            // The list and the direct window fill from their starts.
+            rank.segments->restart();
+            rank.window_used = 0;
+        }
         auto* file_staging =
             disk ? static_cast<std::byte*>(rank.file_staging->data()) + half * file_half_bytes
                  : nullptr;
@@ -1118,6 +1194,7 @@ struct ExpertMisses::Impl {
         const std::size_t gpu_count = order.size() - cpu_count;
         std::array<bool, kMaxExperts> on_gpu{};
         std::uint64_t used = 0, file_used = 0, staged_bytes = 0;
+        forget_files();
         std::uint64_t staged = 0, mapped = 0, admitted_count = 0;
         bool copies = false;
         auto* patches       = static_cast<TablePatch*>(rank.patches->data());
@@ -1126,16 +1203,20 @@ struct ExpertMisses::Impl {
         for (std::uint32_t p = 0; p < pairs; ++p) {
             if (ids[p] >= 0 && ids[p] < kMaxExperts) { in_use[std::size_t(ids[p])] = 1; }
         }
-        // The GPU's share: admissions, staged copies and the second stage's missing pairs.
-        const auto issue = [&] {
-            if (rank.copying && gpu_count > 0) {
+        // The GPU's share: admissions, staged copies and the second stage's missing pairs. With
+        // the copy kernel the list holds them all: each expert at most once, and its segments
+        // within segment_capacity's share. `choose` lists the reads of the experts in the files,
+        // which run before `publish`.
+        const auto choose = [&] {
+            if (!kernel && rank.copying && gpu_count > 0) {
                 CUDA_CHECK(cudaEventRecord(rank.copying, rank.copies));
             }
             for (std::size_t i = 0; i < gpu_count; ++i) {
                 const std::int32_t e   = order[i].second;
                 on_gpu[std::size_t(e)] = true;
-                if (admit_expert(layer, layer_index, rank, copy_kernel, e, order[i].first, in_use,
-                                 tables, patches, patch_count, staged_bytes)) {
+                if (admit_expert(layer, layer_index, rank, kernel, e, order[i].first, in_use,
+                                 tables, patches, patch_count, file_staging, file_used, 0,
+                                 staged_bytes)) {
                     copies = true;
                     ++staged;
                     ++admitted_count;
@@ -1143,7 +1224,7 @@ struct ExpertMisses::Impl {
                 }
                 const std::uint64_t need = staged_size(layer);
                 if (used + need <= half_bytes) {
-                    stage_expert(layer, rank, copy_kernel, e, staging + used, file_staging,
+                    stage_expert(layer, rank, kernel, e, staging + used, file_staging,
                                  file_used, tables, staged_bytes);
                     used += need;
                     copies = true;
@@ -1152,31 +1233,35 @@ struct ExpertMisses::Impl {
                     // The staging half is full: the GPU reads this expert where it is.
                     for (int k = 0; k < 3; ++k) {
                         const auto& p = layer.projections[std::size_t(k)];
-                        const void* where;
-                        if (held(p, e)) {
-                            where = held_device(p, e);
-                        } else if (disk) {
-                            if (file_used + std::uint64_t(p.expert_bytes) > file_half_bytes) {
-                                throw std::runtime_error("expert misses: file staging exhausted");
-                            }
-                            fetch(p, e, file_staging + file_used);
-                            where = file_staging + file_used;
-                            file_used += aligned(std::uint64_t(p.expert_bytes));
-                        } else {
-                            where = host_expert_source(p, e, true);
-                        }
+                        const void* where = pinned_source(p, e, true);
+                        if (where == nullptr) { where = fetch(p, e, file_staging, file_used); }
                         tables[std::size_t(k) * kMaxExperts + std::size_t(e)] = where;
                     }
                     ++mapped;
                 }
             }
+        };
+        const auto publish = [&] {
+            copy_files(rank, kernel);
             if (patch_count > 0) {
                 const auto tables_of = cache->tables(layer_index);
-                patch_kernel<<<1, 128, 0, rank.copies>>>(static_cast<const void**>(tables_of[0]),
-                                                         static_cast<const void**>(tables_of[1]),
-                                                         static_cast<const void**>(tables_of[2]),
-                                                         patches, patch_count);
-                CUDA_CHECK(cudaGetLastError());
+                if (kernel) {
+                    // Each changed table entry is a segment from the patch's pinned copy: no
+                    // request changes an entry twice.
+                    for (int i = 0; i < patch_count; ++i) {
+                        for (std::size_t k = 0; k < 3; ++k) {
+                            auto* table = static_cast<const void**>(tables_of[k]);
+                            queue_copy(rank, true, table + patches[i].expert, &patches[i].at[k],
+                                       sizeof(void*), cudaMemcpyHostToDevice);
+                        }
+                    }
+                } else {
+                    patch_kernel<<<1, 128, 0, rank.copies>>>(
+                        static_cast<const void**>(tables_of[0]),
+                        static_cast<const void**>(tables_of[1]),
+                        static_cast<const void**>(tables_of[2]), patches, patch_count);
+                    CUDA_CHECK(cudaGetLastError());
+                }
             }
             for (std::uint32_t p = 0; p < pairs; ++p) {
                 const std::int32_t e = ids[p];
@@ -1185,20 +1270,27 @@ struct ExpertMisses::Impl {
             // The second stage reads the missing pairs from device memory, which the split kernel
             // filled with -1.
             if (gpu_count > 0) {
-                queue_copy(rank, copy_kernel, rank.missing_device.p, missing_ids,
+                queue_copy(rank, kernel, rank.missing_device.p, missing_ids,
                            std::uint64_t(pairs) * 4, cudaMemcpyHostToDevice);
                 copies = true;
             }
-            if (copy_kernel) { rank.segments->launch(); }
-            if (copies) { CUDA_CHECK(cudaEventRecord(rank.copied, rank.copies)); }
+            if (kernel) {
+                // The call's copy kernel copies them now (await); the tables and missing pairs
+                // written above, and the product count without a CPU share, are the device's from
+                // here.
+                rank.segments->publish(sequence);
+                rank.published = sequence;
+            } else if (copies) {
+                CUDA_CHECK(cudaEventRecord(rank.copied, rank.copies));
+            }
         };
-        // The CPU's share, while this thread issues the copies (disk experts read the GPU's share
-        // first: both share the file staging).
+        // The CPU's share, while this thread issues the copies. Experts in the files are read first,
+        // the GPU's and the CPU's at once.
         std::uint64_t cpu_pairs = 0;
         double cpu_work_done    = 0;
         if (cpu_count > 0) {
             cpu_until.store(now_ns() + kCpuSpinNs, std::memory_order_relaxed);
-            if (disk) { issue(); }
+            if (disk) { choose(); }
             cpu_experts.resize(cpu_count);
             for (std::size_t i = 0; i < cpu_count; ++i) {
                 CpuExpert& job = cpu_experts[i];
@@ -1215,35 +1307,34 @@ struct ExpertMisses::Impl {
                 cpu_work_done += ExpertSplit::cpu_work(expert_megabytes(layer), int(job.pairs.size()));
                 for (int k = 0; k < 3; ++k) {
                     const auto& proj = layer.projections[std::size_t(k)];
-                    if (const std::byte* pinned = held(proj, job.expert)) {
-                        job.bytes[std::size_t(k)] = reinterpret_cast<const std::uint8_t*>(pinned);
-                    } else if (disk) {
-                        if (file_used + std::uint64_t(proj.expert_bytes) > file_half_bytes) {
-                            throw std::runtime_error("expert misses: file staging exhausted");
-                        }
-                        fetch(proj, job.expert, file_staging + file_used);
-                        job.bytes[std::size_t(k)] =
-                            reinterpret_cast<const std::uint8_t*>(file_staging + file_used);
-                        file_used += aligned(std::uint64_t(proj.expert_bytes));
-                    } else {
-                        job.bytes[std::size_t(k)] =
-                            static_cast<const std::uint8_t*>(proj.host[std::size_t(job.expert)]);
+                    const void* bytes = cpu_source(proj, job.expert);
+                    if (bytes == nullptr) {
+                        bytes = fetch(proj, job.expert, file_staging, file_used);
                     }
+                    job.bytes[std::size_t(k)] = static_cast<const std::uint8_t*>(bytes);
                 }
             }
-            const double microseconds =
-                disk ? compute(layer, rank, tokens, [] {}) : compute(layer, rank, tokens, issue);
+            read_files(layer_index, rank);
+            const double microseconds = compute(layer, rank, tokens, [&] {
+                if (!disk) { choose(); }
+                publish();
+            });
             if (options.cpu_balance) { split.computed(cpu_work_done, microseconds); }
         } else {
-            issue();
             if (rank.product_count) { *static_cast<std::int32_t*>(rank.product_count->data()) = 0; }
+            choose();
+            read_files(layer_index, rank);
+            publish();
         }
-        if (copies) { CUDA_CHECK(ninfer::wait_for_event(rank.copied)); }
-        if (rank.segments) { rank.segments->restart(); }
+        if (!kernel && copies) { CUDA_CHECK(ninfer::wait_for_event(rank.copied)); }
         if (options.cpu_balance && gpu_count > 0 && staged_bytes > 0 && mapped == 0) {
-            float milliseconds = 0;
-            CUDA_CHECK(cudaEventElapsedTime(&milliseconds, rank.copying, rank.copied));
-            split.copied(double(staged_bytes) / 1e6, 1e3 * double(milliseconds));
+            if (kernel) {
+                rank.timed_megabytes = double(staged_bytes) / 1e6; // read at the next request
+            } else {
+                float milliseconds = 0;
+                CUDA_CHECK(cudaEventElapsedTime(&milliseconds, rank.copying, rank.copied));
+                split.copied(double(staged_bytes) / 1e6, 1e3 * double(milliseconds));
+            }
         }
         Atomic(box.prepared).store(sequence, cuda::memory_order_release);
         const double seconds =
@@ -1305,16 +1396,19 @@ struct ExpertMisses::Impl {
                     serve_request(rank, sequence);
                 } catch (...) {
                     remember_failure();
-                    if (copy_kernel) {
-                        // The request's launches may still read the segment list.
-                        (void)cudaStreamSynchronize(rank.copies);
-                        rank.segments->restart();
-                    }
                     // Release the GPU with an empty stage two; the failure surfaces at the
                     // executor's next check.
                     std::memset(rank.missing_ids->data(), 0xff, rank.missing_ids->size());
                     if (rank.product_count) {
                         *static_cast<std::int32_t*>(rank.product_count->data()) = 0;
+                    }
+                    if (copy_kernel && rank.box->tokens <= kernel_tokens &&
+                        rank.published != sequence) {
+                        // The call's copy kernel waits for the list: an empty one, which leaves
+                        // the missing pairs the split cleared.
+                        rank.segments->restart();
+                        rank.segments->publish(sequence);
+                        rank.published = sequence;
                     }
                     Atomic(rank.box->prepared).store(sequence, cuda::memory_order_release);
                 }
@@ -1350,7 +1444,7 @@ struct ExpertMisses::Impl {
         const int pairs = tokens * top;
         // The CPU may take a share: its input reaches the host with the split.
         const bool cpu_input = rank.host_m && std::uint32_t(tokens) <= cpu_tokens &&
-                               cpu_capable(layer) && !(wide && disk);
+                               cpu_capable(layer) && (!wide || wide_cpu());
         // The CPU's input: the BF16 columns, or a latent layer's quantized pair inputs.
         if (ids.ne[0] != top) {
             throw std::invalid_argument("expert misses: the routes differ from the layer's top-k");
@@ -1383,6 +1477,9 @@ struct ExpertMisses::Impl {
         if (wide) {
             CUDA_CHECK(cudaEventRecord(rank.split_done, stream));
             rank.wide_tokens = std::uint32_t(tokens);
+        } else {
+            rank.cpu_input   = cpu_input;
+            rank.kernel_call = copy_kernel && std::uint32_t(tokens) <= kernel_tokens;
         }
         Call call;
         call.cached_ids  = Tensor(rank.cached_ids.p, DType::I32, {top, tokens});
@@ -1456,11 +1553,18 @@ struct ExpertMisses::Impl {
         // The CPU's share: of the experts with at most kGgufMoeVectorPairs pairs, which the GPU
         // would run on the vector products, the last of the order. The others reach the device.
         std::size_t cpu_count = 0;
-        const bool cpu = rank.host_m && tokens <= cpu_tokens && !disk && cpu_capable(layer);
+        // Experts in the files reach it too: they go before the pinned ones of few pairs.
+        const bool cpu = rank.host_m && tokens <= cpu_tokens && wide_cpu() && cpu_capable(layer);
         if (cpu) {
-            const std::size_t large = std::size_t(std::count_if(
-                order.begin(), order.end(),
-                [](const auto& entry) { return entry.first > ops::kGgufMoeVectorPairs; }));
+            const auto device_only = [&](const auto& entry) {
+                return entry.first > ops::kGgufMoeVectorPairs ||
+                       std::any_of(layer.projections.begin(), layer.projections.end(),
+                                   [&](const auto& p) {
+                                       return cpu_source(p, entry.second) == nullptr;
+                                   });
+            };
+            const std::size_t large = std::size_t(
+                std::stable_partition(order.begin(), order.end(), device_only) - order.begin());
             if (options.cpu_balance) {
                 std::vector<int> uses;
                 uses.reserve(order.size());
@@ -1483,10 +1587,15 @@ struct ExpertMisses::Impl {
         std::vector<std::vector<std::int32_t>> rounds(1);
         std::uint64_t used = 0, bytes = 0, staged = 0, admitted = 0;
         const std::uint64_t need = staged_size(layer);
+        // The admitted experts' reads take what the first round leaves of its file staging.
+        std::uint64_t admitted_files = 0;
+        forget_files();
         for (std::size_t i = 0; i < gpu_count; ++i) {
             const auto [uses, e] = order[i];
             if (admit_expert(layer, std::uint32_t(index), rank, false, e, uses, in_use, tables,
-                             patches, patch_count, bytes)) {
+                             patches, patch_count,
+                             disk ? static_cast<std::byte*>(rank.file_staging->data()) : nullptr,
+                             admitted_files, half_bytes, bytes)) {
                 round_of[std::size_t(e)] = 0;
                 ++staged;
                 ++admitted;
@@ -1529,13 +1638,15 @@ struct ExpertMisses::Impl {
                     CUDA_CHECK(cudaStreamWaitEvent(rank.copies, rank.round_free[h], 0));
                     if (disk) { CUDA_CHECK(ninfer::wait_for_event(rank.round_copied[h])); }
                 }
-                std::uint64_t at = 0, file_used = 0;
+                std::uint64_t at = 0, file_used = r == 0 ? admitted_files : 0;
                 for (const std::int32_t e : rounds[r]) {
                     stage_expert(layer, rank, false, e, staging + at, file_staging, file_used,
                                  tables, bytes);
                     at += need;
                     ++staged;
                 }
+                read_files(std::uint32_t(index), rank, true);
+                copy_files(rank, false);
                 std::int32_t* host_round = round_ids + r * pair_capacity;
                 for (std::uint32_t p = 0; p < pairs; ++p) {
                     const std::int32_t e = ids[p];
@@ -1576,7 +1687,7 @@ struct ExpertMisses::Impl {
                 work += ExpertSplit::cpu_work(expert_megabytes(layer), int(job.pairs.size()));
                 for (int k = 0; k < 3; ++k) {
                     job.bytes[std::size_t(k)] = static_cast<const std::uint8_t*>(
-                        layer.projections[std::size_t(k)].host[std::size_t(job.expert)]);
+                        cpu_source(layer.projections[std::size_t(k)], job.expert));
                 }
             }
             const double microseconds = compute(layer, rank, tokens, issue, false);
@@ -1600,8 +1711,18 @@ struct ExpertMisses::Impl {
 
     void await(std::size_t index, cudaStream_t stream) {
         Rank& rank = ranks.at(layers.at(index).rank);
+        const auto* need = static_cast<const std::uint32_t*>(rank.need->data());
+        if (rank.kernel_call) {
+            // The copy kernel runs on the call's stream after the cached stage, and copies the
+            // request's experts once the service publishes them: the service submits no device
+            // work and waits for none. Under WDDM a copy the service launched while a replayed
+            // layer waited on the device never ran (#357).
+            rank.segments->launch_published(stream, need);
+        }
         if (!capturing(stream)) {
-            // Eager: wait on the host, so a lazily loaded kernel never waits behind a GPU spin.
+            // Eager: wait on the host, so a lazily loaded kernel never waits behind a GPU spin. The
+            // copy kernel waits for the service, which may have slept since begin().
+            if (rank.kernel_call) { keep_alive(); }
             CUDA_CHECK(ninfer::wait_for_stream(stream));
             const std::uint32_t sequence = *static_cast<volatile std::uint32_t*>(rank.need->data());
             if (sequence != 0 &&
@@ -1617,7 +1738,10 @@ struct ExpertMisses::Impl {
             }
             return;
         }
-        wait_kernel<<<1, 1, 0, stream>>>(rank.box, static_cast<const std::uint32_t*>(rank.need->data()));
+        // Without CPU products the service publishes the copies once everything else is written:
+        // the copy kernel's wait is the call's.
+        if (rank.kernel_call && !rank.cpu_input) { return; }
+        wait_kernel<<<1, 1, 0, stream>>>(rank.box, need);
         CUDA_CHECK(cudaGetLastError());
     }
 
@@ -1672,6 +1796,9 @@ MissStats ExpertMisses::stats() const {
     return impl_->counters;
 }
 bool ExpertMisses::cpu_enabled() const noexcept { return impl_->pool != nullptr; }
+bool ExpertMisses::service_submits(std::int32_t tokens) const noexcept {
+    return !(impl_->copy_kernel && tokens > 0 && std::uint32_t(tokens) <= impl_->kernel_tokens);
+}
 std::string ExpertMisses::cpu_description() const {
     if (!impl_->pool) { return {}; }
     return std::to_string(impl_->cpu_threads) +

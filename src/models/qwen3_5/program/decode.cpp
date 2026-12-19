@@ -47,6 +47,7 @@ auto ordinary_batch_body(OrdinaryBatchContext& state, std::int32_t batch_size,
         card.set_stage_runtime(state.execution.stages);
         card.set_expert_runtime(state.execution.experts);
         card.set_read_ahead(state.execution.read_ahead);
+        card.set_weight_read_ahead(state.execution.weight_ahead);
         card.set_steering(state.execution.steering);
         card.set_rope_yarn(state.execution.rope_yarn);
         if (state.mtp_cache != nullptr) {
@@ -231,6 +232,7 @@ void ProgramImpl::install_sampling(SequenceState& sequence, RequestControl& requ
             mtp_controller.has_value() || masked_controller.has_value() ? draft_window : 0U, 0),
     };
     request.mtp_signal.reset();
+    request.serial = ++request_serials;
     if (masked_controller) { request.masked_signal = masked_controller->pooled(); }
     const bool penalties = request.sampling_host.presence_penalty != 0.0F ||
                            request.sampling_host.frequency_penalty != 0.0F;
@@ -721,7 +723,8 @@ ProgramImpl::decode_ordinary_batch(std::span<const std::uint32_t> lanes,
             {device, parameters, work, state_images->linear(0),
              replay_records ? &*replay_records : nullptr, io, prefill_hidden, prefill_chunk,
              proposal_head, stage_runtime.get(), rope_yarn, fast_prefill_kernel,
-             mtp_attention_window, experts.get(), steering.get(), read_ahead.get()},
+             mtp_attention_window, experts.get(), steering.get(), read_ahead.get(),
+             weight_ahead.get()},
             decoder->text_kv,
             *io.ordinary,
             *ordinary_host_ingress,
@@ -948,7 +951,7 @@ ProgramImpl::decode_mtp_batch(std::span<const std::uint32_t> lanes,
             {device, parameters, work, state_images->linear(0),
              replay_records ? &*replay_records : nullptr, io, prefill_hidden, prefill_chunk,
              proposal_head, stage_runtime.get(), rope_yarn, fast_prefill_kernel,
-             mtp_attention_window, experts.get(), steering.get()},
+             mtp_attention_window, experts.get(), steering.get(), nullptr, weight_ahead.get()},
             decoder->text_kv,
             *decoder->mtp_cache(),
             frame,
@@ -1244,7 +1247,7 @@ ProgramImpl::decode_dflash_batch(std::span<const std::uint32_t> lanes,
             {device, parameters, work, state_images->linear(0),
              replay_records ? &*replay_records : nullptr, io, prefill_hidden, prefill_chunk,
              proposal_head, stage_runtime.get(), rope_yarn, fast_prefill_kernel,
-             mtp_attention_window, experts.get(), steering.get()},
+             mtp_attention_window, experts.get(), steering.get(), nullptr, weight_ahead.get()},
             decoder->text_kv,
             *dflash,
             *io.dflash_decode,
@@ -1368,11 +1371,21 @@ ProgramImpl::decode_raw(std::span<const std::uint32_t> lanes,
     }
     if (speculative_backend == SpeculativeBackend::Mtp) {
         // A speculative round holds at most kMaximumSpeculativeRows rows; wider rounds are
-        // ordinary rounds that keep the MTP KV aligned.
+        // ordinary rounds that keep the MTP KV aligned, and so are the rounds of a row count whose
+        // ordinary rounds the batch gate has measured committing tokens faster.
         if (lanes.size() > kMaximumSpeculativeRows) {
             return decode_ordinary_batch(lanes, budgets, failed_timing);
         }
-        return decode_mtp_batch(lanes, budgets, failed_timing);
+        if (lanes.size() == 1) { batch_gate.lone(requests[lanes[0]].serial); }
+        runtime::BatchedGeneratedRound round =
+            batch_gate.speculates(lanes.size()) ? decode_mtp_batch(lanes, budgets, failed_timing)
+                                                : decode_ordinary_batch(lanes, budgets, failed_timing);
+        std::uint32_t tokens = 0;
+        for (const std::int32_t count : round.row_counts) {
+            tokens += static_cast<std::uint32_t>(std::max(count, 0));
+        }
+        batch_gate.observe(lanes.size(), tokens, static_cast<double>(round.timing.elapsed_ns()) * 1e-9);
+        return round;
     }
     return decode_dflash_batch(lanes, budgets, failed_timing);
 }

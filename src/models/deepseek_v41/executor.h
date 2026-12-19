@@ -9,9 +9,9 @@
 // replayed from a CUDA graph per batch size. The Engram rows a pass addresses are read before it
 // from the table's files (or RAM) and copied to the device.
 //
-// With draft_tokens, verify() runs a sequence's next token (its anchor) and up to draft_tokens
-// proposed tokens after it (a context lookup's or the drafter's) as decode rows, and commit() keeps
-// the first ones. Branches (forward_branches) run one after another from a copy of the sequence's
+// With draft_tokens or lookup_tokens, verify() runs a sequence's next token (its anchor) and up to
+// the wider of them proposed tokens after it (the drafter's or a context lookup's) as decode rows,
+// and commit() keeps the first ones. Branches (forward_branches) run one after another from a copy of the sequence's
 // state.
 //
 // With the model's DSpark drafter, every pass taps the streams entering the drafter's target
@@ -40,12 +40,14 @@
 // further back than the run's first position (the window floor).
 
 #include "core/device.h"
+#include "core/device_buffer.h"
 #include "core/expert_disk.h"
 #include "core/tensor.h"
 #include "models/deepseek_v41/engram.h"
 #include "models/deepseek_v41/model.h"
 #include "models/expert_profile.h"
 #include "models/qwen4_exp/ngram_table.h"
+#include "models/score_rows.h"
 #include "ninfer/model_enums.h"
 #include "ninfer/ops/sampling.h"
 
@@ -63,11 +65,14 @@ namespace ninfer::models::deepseek_v41 {
 
 // The device lacks the memory the options need (the caches, or the workspace and CUDA graphs
 // beside them); the message names the amounts.
-struct InsufficientMemory : std::runtime_error {
-    using std::runtime_error::runtime_error;
+struct InsufficientMemory : DeviceMemoryExhausted {
+    using DeviceMemoryExhausted::DeviceMemoryExhausted;
 };
 
 struct ExecutorOptions {
+    // Sequence images start with their whole blocks of positions (core/image_blocks.h), so later
+    // images of a state can share them (--host-cache-sharing).
+    bool image_blocks = false;
     // GGUF NVFP4 routed experts take NVFP4 activations in their matrix products on a device that
     // runs the 120a code (gguf::moe_matrix_fp4); false keeps q8_1 (--nvfp4-w4a16,
     // --nvfp4-w4a8-int).
@@ -86,10 +91,12 @@ struct ExecutorOptions {
     bool iq1m_matrix = true;
     std::uint32_t sequences     = 1;
     bool cuda_graphs            = true;
-    // Proposed tokens a verification may carry per sequence after its anchor (0: no
-    // verification); a verification's rows, the anchors and drafts of all its sequences, are at
-    // most 8.
+    // Drafts a drafter (DSpine or DSpark) proposes per sequence a round (0: no drafter); a
+    // verification's rows, the anchors and drafts of all its sequences, are at most 8.
     std::uint32_t draft_tokens = 0;
+    // Drafts of a context lookup a verification may carry per sequence (--lookup-draft-tokens, 0:
+    // no lookup). A verification takes the wider of the two.
+    std::uint32_t lookup_tokens = 0;
     // One checkpoint of every sequence's rings and tails (snapshot/restore) and one held state
     // (hold/restore_hold), allocated with the caches.
     bool checkpoints = true;
@@ -128,7 +135,9 @@ struct ExecutorOptions {
     // routed experts, which it serves from host memory or the files through a delivery and device
     // cache of its own; everything else stays on rank 0. Empty with several ranks: shares that give
     // every rank's misses the same bus time from the memory left for its cache (delivery_shares).
+    // A leading zero leaves rank 0 without routed experts. Every peer has a positive share.
     std::vector<double> expert_split;
+    bool record_expert_profile = false;
 };
 
 // An image's rows in a prompt call: the call's rows from `row` on, as many as `embeddings` holds
@@ -250,6 +259,12 @@ public:
     void forward(std::uint32_t sequence, std::span<const std::int32_t> tokens,
                  std::uint32_t logit_rows, std::span<const ImageRows> images = {},
                  std::uint32_t state_at = 0, NextPromptCall next = {});
+    // Runs `tokens`, of any count the sequence has room for, at its next positions and hands `take`
+    // the logits of the rows from `first_row` on, in order. Where prompt_step() is a span, the
+    // tokens run a span at a time, so that experts kept off the GPU cross the bus once for its
+    // rows; else in chunks of up to kMaxLogitRows. Every row runs, also under a prefill tail.
+    void score(std::uint32_t sequence, std::span<const std::int32_t> tokens, std::size_t first_row,
+               const LogitRows& take);
     // Text prompt tokens of several sequences (distinct, at most prefill_chunk tokens in all) in
     // one pass, each piece at its sequence's next positions as forward() runs it: the Engram,
     // mixes, products, routers and experts take every piece's rows in one call, the window
@@ -298,6 +313,8 @@ public:
     [[nodiscard]] Tensor logits(std::uint32_t rows) const;
 
     [[nodiscard]] std::uint32_t draft_tokens() const noexcept;
+    // The most drafts a verification takes per sequence: draft_tokens or lookup_tokens, the wider.
+    [[nodiscard]] std::uint32_t verify_tokens() const noexcept;
     // The DSpark drafter's block, the drafts a draft() proposes; 0 without the drafter.
     [[nodiscard]] std::uint32_t dspark_block() const noexcept;
     // The drafter's greedy drafts of the dspark_block() positions after the sequence's next token
@@ -345,8 +362,14 @@ public:
     // Snapshots, restores and image copies are enqueued on the executor's stream, ordered with
     // the work around them, and the host does not wait for them: device work enqueued later sees
     // them done, and pages are only to be rewritten by later image copies.
+    // The pages before `first_page` hold their bytes already.
     SequenceImage save_image(std::uint32_t sequence, const SequenceSnapshot* at,
-                             std::span<std::byte* const> pages, std::size_t page_bytes);
+                             std::span<std::byte* const> pages, std::size_t page_bytes,
+                             std::size_t first_page = 0);
+    // The bytes at an image's start that every later image of the same state repeats (none
+    // without ExecutorOptions::image_blocks), and ImageFloors::take.
+    [[nodiscard]] std::uint64_t image_stable_bytes(std::uint32_t position) const;
+    std::uint32_t take_image_floor(std::uint32_t sequence);
     // Makes the sequence hold the image's state.
     void load_image(std::uint32_t sequence, const SequenceImage& image,
                     std::span<std::byte* const> pages, std::size_t page_bytes);

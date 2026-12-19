@@ -15,6 +15,7 @@ measurements are Qwen3.8-27B (`groupwise-int`) on one RTX 3090, perplexity from
 | `--mtp-experts-q4` | Qwen3.6-35B-A3B: the MTP layer's routed experts in the text layers' formats | none scored (drafts are verified); acceptance 61.2% → 60.6% | about −350 MiB, two rungs of context |
 | `--gdn-state-fp16` | GDN recurrent state stored as FP16 between steps, computed in FP32 | no perplexity change; per-step state drift at most 0.34% | halves every StateImage (27B: 147 → 74.5 MiB); +2% aggregate decode at eight lanes |
 | `--prefill-cublas` | wide prefill GEMMs as int8 weights with one scale per row through cuBLAS | +0.156% (+0.072% with `--no-prefill-cublas-projections`) | prefill 43-83% faster; workspace 155.6 → 661.2 MiB at chunk 4096 |
+| `--fast-prefill` | Qwen3.5 core: `--prefill-cublas`. Mistral 5 Nano: a prompt's text-layer products with Q8_0 weights and Q8_1 inputs on the integer kernels | Nano, RTX 5090, RAM experts: 4.361188 → 4.359620 (−0.036%, noise) | 64,000-token prompt 9% faster on an RTX 3090, 6% on an RTX 5090, 22% on a Tesla P40, none at 4,096; workspace +0.19 GiB |
 | `--mlp-a8-decode` | MLP gate/up at 16-32 verify columns with int8 activations | oracle bound 0.008-0.037 relative L2; perplexity cannot see it | +1.3% aggregate decode at eight lanes |
 | `--no-prefill-a8` | returns full prefill tiles to their A16 routes | the integer routes cost +0.004% | the integer routes prefill 49-67% faster |
 
@@ -55,13 +56,19 @@ replay included.
 The 27B's GDN recurrent state is 48 layers x 48 heads x 128 x 128 FP32, 147 MiB per sequence slot,
 read and written every round. With `--gdn-state-fp16` the recurrence still computes in FP32 and only
 the stored state between steps is rounded: the four recurrent kernels (direct, batch update,
-record, replay fold) are templated on the storage type, and the chunked prefill kernels keep their
-FP32 interface with the wrapper staging FP16 through an FP32 workspace.
+record, replay fold) are templated on the storage type and round after every token, so a call of
+several tokens, a verification and the fold of its accepted tokens give what one call a token
+gives. The chunked prefill kernels keep their FP32 interface with the wrapper staging FP16 through
+an FP32 workspace, so a prompt step rounds once, at its end.
 
 Perplexity scores through prefill, which rounds the state only at chunk boundaries, so it cannot
 clear this option alone. `ninfer_gdn_state_fp16_test` runs 4,096 synthetic decode steps through the
 real Op with FP16 against FP32 state: the worst relative error is 0.339% at width 1 and 0.219% at
 width 4, flat over the run rather than growing. Greedy output on a real prompt was byte-identical.
+
+Qwen3.8-Flash-Next and Qwen4 take the same option: a Qwen4-35B-A3B sequence keeps 30 layers x 32
+heads x 128 x 128, 60 MiB in FP32. Its perplexity with the state rounded after every token and the
+decode speeds are in [Concurrent decoding](https://iamwavecut.github.io/ninfer-all/docs/qwen4-35b-a3b.html#concurrent-decoding).
 
 ## Integer activations
 
@@ -84,3 +91,112 @@ kernel, which is faster there. Perplexity scores the prefill phase and never rea
 verify-phase route, so its evidence is the oracle bound and output comparison at eight lanes. The
 kernel's measurements and rejected variants are in the header of
 `src/ops/linear/q4/q4_small_t_mma_i8.cuh`.
+
+## Fast prefill
+
+`--fast-prefill` turns on the lossy prompt routes a family offers beyond its defaults. A
+Qwen3.5-core model takes `--prefill-cublas` with its projections, at that option's cost (above):
+Qwen3.8-27B on an RTX 3090 with the default chunks prefilled 4,235 tokens at 2,290 tok/s instead of
+1,640 and 68,622 at 1,520 instead of 1,220, with 368.2 MiB of workspace instead of 150.8, and scored
+the same perplexity as `--prefill-cublas` (4.352095, `--quick`). The GGUF families (Gemma 4, Flint,
+DeepSeek-V4.1, Inkling 2 and the Flash-Next family's GGUF conversions) already round a prompt's
+inputs to Q8_1; they and Dexter keep their routes. So do the Flash-Next family's NVFP4 experts,
+whose int8 route (`--nvfp4-w4a8-int`) changes decode too.
+
+In Mistral 5 Nano, and in Flash, which runs the same code, a prompt call's products of the text
+layers' matrices with BF16 outputs round each matrix to ggml Q8_0 blocks (32 int8 values and an FP16
+scale) when the layer first needs it, and each input row to Q8_1, and run on the integer MMQ kernels
+that the GGUF families' prompts use. A long prompt that runs layer by layer rounds a layer's
+matrices once for the whole span. The router's FP32 products, the latent expand projection (768
+inputs, not whole groups of 512), the head, the MTP block, the vision tower and every decode or
+verification call keep their routes. So do Volta and Turing cards, which multiply a prompt's
+matrices on their FP16 tensor cores, and the A100 class (sm_80), whose BF16 tensor cores sum in FP32
+at their full rate; on each the integer kernels were not faster (table below). The rounded matrices
+of one layer, the Q8_1 inputs and an FP32 plane of 64 MiB take 0.19 GiB more workspace (4.57 → 4.76
+GiB), which an elastic expert cache gives up.
+
+One `ninfer` request with 16 new tokens, RAM experts, a 65,536-token context and the card's default
+power limit, the first token from the CLI's prompt rate:
+
+| Card | Input tokens | Default | `--fast-prefill` |
+|---|---:|---:|---:|
+| RTX 3090, 350 W | 4,096 | 1.48 s, 2,770 tok/s | 1.47 s, 2,780 tok/s |
+| | 64,000 | 19.3 s, 3,310 tok/s | 17.5 s, 3,650 tok/s |
+| RTX 5090, 575 W | 4,096 | 0.55 s, 7,400 tok/s | 0.55 s, 7,440 tok/s |
+| | 64,000 | 6.6 s, 9,700 tok/s | 6.2 s, 10,300 tok/s |
+
+Two runs of each with an earlier build of the change, whose workspace was 0.33 GiB larger, gave
+the same 64,000-token rates within 1.5% and 0.4% lower ones at 4,096 tokens.
+
+A Tesla P40 (250 W), which multiplies a prompt's matrices in FP32 by default, ran the same request
+twice each with disk experts (its host had 31 GB of RAM) and a lab build of the change: a
+64,000-token prompt read at 537 tok/s both times instead of 440 and 439, the first token after 119
+s instead of 146 s, and a 4,096-token prompt at 336 and 309 tok/s instead of 292 and 313, with 4.82
+GiB of workspace instead of 4.64.
+
+The cards that keep their routes, measured with the integer kernels forced on (the same request,
+every answer the same). The A100 and the V100 ran a lab build with CUDA 12.9 twice each, and the
+runs agreed within 1%:
+
+| Card | Input tokens | Default | Integer kernels |
+|---|---:|---:|---:|
+| A100 PCIe 40 GB, 250 W | 4,096 | 0.84 s, 4,900 tok/s | 0.96 s, 4,270 tok/s |
+| | 64,000 | 11.5 s, 5,560 tok/s | 14.6 s, 4,380 tok/s |
+| Tesla V100 SXM2 32 GB, 300 W | 4,096 | 2.6 s, 1,580 tok/s | 2.7 s, 1,520 tok/s |
+| | 64,000 | 37.4 s, 1,710 tok/s | 42.1 s, 1,520 tok/s |
+| Quadro RTX 6000, 250 W | 4,096 | 3.4 s, 1,190 tok/s | 3.4 s, 1,190 tok/s |
+| | 64,000 | 40.7 s, 1,570 tok/s | 41.3 s, 1,550 tok/s |
+
+The Quadro RTX 6000 rows are means: two runs of each at 4,096 tokens with the release build that
+still took the integer kernels on Turing (CUDA 13.4), four of each at 64,000 in the order default,
+integer, integer, default, twice, with the lab build. That card slowed itself as it heated to 82 °C: the 64,000-token runs went from 2,080 to
+1,390 tok/s whatever their route, and the rates of neighbouring runs differed by 1 to 3%.
+
+`ninfer-perplexity --quick` on the RTX 5090 with RAM experts gives 4.361188 without the option and
+4.359620 with it; each domain is 0.03-0.04% lower (`english_reference` 5.9019 → 5.8998, the long
+English text 7.1673 → 7.1648, `chinese_reference` 4.5416 → 4.5396, `ninfer_code` 1.75423 →
+1.75372). Its 4,096-token windows round each layer's weights again for every window: it scored 607
+tok/s against 623.
+
+The routed experts keep BF16 inputs. Int8 inputs through the GGUF MXFP4 kernels took a 64,000-token
+prompt 23.1 s against 19.6 on the RTX 3090, and an int8 form of the grouped expert kernel took
+21.1 ms against 23.5 for one layer's 8,192 tokens on the RTX 3090, but 7.8 against 7.3 on the RTX
+5090 and 24.5 against 23.4 on the RTX 5070.
+
+Qualification: `q8_rows` in `ninfer_mistral5_kernels_test` checks the Q8_0 rounding byte for byte
+against ggml's reference rounding; the integer products are the GGUF families' qualified MMQ
+kernels; the perplexity A/B above covers the composition.
+
+## Ada FP8 activations (sm_89)
+
+Every build with `89` includes the E4M3 tensor-core A8 route for `FP8_E4M3FN_ROW_BF16`
+weights. Ada uses A16 activations by default. At run time, `--ada-fp8` permits A8
+activations on Ada where the artifact allows them. Each of the five registered shapes gates
+by measured token width, and the TMA A8 route
+stays `120a`-only. The numerics are the 120a path with its `ue8m0` scaling: per-token activation
+scale (amax/448) times the stored row scale, applied in the epilogue in FP32.
+
+On a 48 GB RTX 4090 the [Linux comparison](https://iamwavecut.github.io/ninfer-all/docs/performance/rtx-4090-fp8-a8-2026-11.html#linux-scoring-comparison)
+with the same binary and the flag off and on scores 1,180 and 2,251 tokens/s on
+`ninfer-ppl-1m-v1` in quick mode. Perplexity rises from 4.273506 to 4.280909 (+0.173%).
+The largest increase is +0.287% on English long-form text. The flag defaults to off.
+
+The separate Windows reference measurements use a modified 48 GB RTX 4090 with
+`Qwen3.8-27B-FP8`, all 513 stored A8 permissions enabled and `int8` KV.
+
+| | A16 route | A8 route | change |
+|---|---:|---:|---:|
+| quick (261,167 tokens) | 4.27347 | 4.28013 | +0.156% |
+| full (1,044,557 tokens) | 4.56226 | 4.56786 | +0.123% |
+
+worst of the four full-corpus domains +0.246% (`chinese_reference`). The gain on that workload:
+1.28k → 2.99k scoring tokens/s (2.33×); at the Op level 1.3–3.4× on the K=5,120 GEMMs from
+T=32 up, and 1.86× at T=5–8 on 34816×5120, where the A16 route is pathologically slow and the
+width gate keeps A8 on (the DFlash2 verify width). The measurements, the per-width schedule
+selections and the width gates are on the
+[RTX 4090 FP8 A8 page](https://iamwavecut.github.io/ninfer-all/docs/performance/rtx-4090-fp8-a8-2026-11.html).
+
+Qualification: the e4m3 fragment and codec tests against an independent FP32 accumulator (bound
+2^-10 of magnitude), the five production shapes through their real dispatch against the same
+oracle, and the perplexity A/B above. The A16 build for the comparison is a full reconfigure with
+the option off, verified by the macro's absence from its compile commands.

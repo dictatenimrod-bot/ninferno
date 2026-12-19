@@ -1,3 +1,4 @@
+#include "ninfer/expert_limits.h"
 #include "models/inkling2/kernels.h"
 
 #include "core/device_launch.h"
@@ -786,17 +787,24 @@ __device__ __forceinline__ void kv_post_block(const KvArgs& a, int t, int kh) {
         const KvPlaneView& kp = a.k_plane;
         const KvPlaneView& vp = a.v_plane;
         const std::int64_t row = std::int64_t(slot);
-        kp.codes[sequence * kp.code_seq + kh * kp.code_head + row * kp.code_row + d] = kv::mxfp8_code(kx, ke);
-        vp.codes[sequence * vp.code_seq + kh * vp.code_head + row * vp.code_row + d] = kv::mxfp8_code(vx, ve);
+        const std::int64_t koff  = kv_plane_offset(kp, sequence, kh, row, kp.code_seq, kp.code_head,
+                                                   kp.code_row, kp.code_page);
+        const std::int64_t voff  = kv_plane_offset(vp, sequence, kh, row, vp.code_seq, vp.code_head,
+                                                   vp.code_row, vp.code_page);
+        const std::int64_t ksoff = kv_plane_offset(kp, sequence, kh, row, kp.scale_seq,
+                                                   kp.scale_head, kp.scale_row, kp.scale_page);
+        const std::int64_t vsoff = kv_plane_offset(vp, sequence, kh, row, vp.scale_seq,
+                                                   vp.scale_head, vp.scale_row, vp.scale_page);
+        kp.codes[koff + d]       = kv::mxfp8_code(kx, ke);
+        vp.codes[voff + d]       = kv::mxfp8_code(vx, ve);
         if ((d & 31) == 0) {
-            kp.scales[sequence * kp.scale_seq + kh * kp.scale_head + row * kp.scale_row + d / 32] =
-                std::uint8_t(ke);
-            vp.scales[sequence * vp.scale_seq + kh * vp.scale_head + row * vp.scale_row + d / 32] =
-                std::uint8_t(ve);
+            kp.scales[ksoff + d / 32] = std::uint8_t(ke);
+            vp.scales[vsoff + d / 32] = std::uint8_t(ve);
         }
     } else {
         const std::int64_t at = std::int64_t(sequence) * a.seq_stride +
-                                std::int64_t(kh) * a.head_stride + std::int64_t(slot) * kD + d;
+                                std::int64_t(kh) * a.head_stride +
+                                std::int64_t(slot) * a.slot_stride + d;
         a.k_cache[at] = __float2half(k * kf);
         a.v_cache[at] = __float2half(v * vn);
     }
@@ -1074,13 +1082,11 @@ __global__ void __launch_bounds__(kRows == 1 ? 128 * kMaxRowGroup : 256)
                 const int slot = a.ring != 0 ? p % a.ring : p;
                 if (plane.coding != KvCoding::F16) {
                     const std::int64_t codes_row =
-                        std::int64_t(sequence) * plane.code_seq +
-                        std::int64_t(kv_head) * plane.code_head +
-                        std::int64_t(slot) * plane.code_row;
+                        kv_plane_offset(plane, sequence, kv_head, slot, plane.code_seq,
+                                        plane.code_head, plane.code_row, plane.code_page);
                     const std::int64_t scales_row =
-                        std::int64_t(sequence) * plane.scale_seq +
-                        std::int64_t(kv_head) * plane.scale_head +
-                        std::int64_t(slot) * plane.scale_row;
+                        kv_plane_offset(plane, sequence, kv_head, slot, plane.scale_seq,
+                                        plane.scale_head, plane.scale_row, plane.scale_page);
                     word = chunk_word(plane, plane.codes + codes_row, plane.scales + scales_row, c);
                 } else {
                     const __half* cache = matrix == 0 ? a.k_cache : a.v_cache;
@@ -1320,12 +1326,12 @@ __global__ void __launch_bounds__(64 * Group * Groups, 2 / Groups)
             const int slot = a.ring != 0 ? p % a.ring : p;
             const KvPlaneView& plane = matrix == 0 ? a.k_plane : a.v_plane;
             if (plane.coding != KvCoding::F16) {
-                const std::int64_t codes_row = std::int64_t(sequence) * plane.code_seq +
-                                               std::int64_t(kv_head) * plane.code_head +
-                                               std::int64_t(slot) * plane.code_row;
-                const std::int64_t scales_row = std::int64_t(sequence) * plane.scale_seq +
-                                                std::int64_t(kv_head) * plane.scale_head +
-                                                std::int64_t(slot) * plane.scale_row;
+                const std::int64_t codes_row =
+                    kv_plane_offset(plane, sequence, kv_head, slot, plane.code_seq, plane.code_head,
+                                    plane.code_row, plane.code_page);
+                const std::int64_t scales_row =
+                    kv_plane_offset(plane, sequence, kv_head, slot, plane.scale_seq,
+                                    plane.scale_head, plane.scale_row, plane.scale_page);
                 words[i] = chunk_bits(plane, plane.codes + codes_row, plane.scales + scales_row, c);
             } else {
                 const __half* cache = matrix == 0 ? a.k_cache : a.v_cache;
@@ -1579,12 +1585,12 @@ __global__ void __launch_bounds__(64 * Group) near_attention_kernel(AttentionArg
             const int slot = a.ring != 0 ? p % a.ring : p;
             const KvPlaneView& plane = matrix == 0 ? a.k_plane : a.v_plane;
             if (plane.coding != KvCoding::F16) {
-                const std::int64_t codes_row = std::int64_t(sequence) * plane.code_seq +
-                                               std::int64_t(kv_head) * plane.code_head +
-                                               std::int64_t(slot) * plane.code_row;
-                const std::int64_t scales_row = std::int64_t(sequence) * plane.scale_seq +
-                                                std::int64_t(kv_head) * plane.scale_head +
-                                                std::int64_t(slot) * plane.scale_row;
+                const std::int64_t codes_row =
+                    kv_plane_offset(plane, sequence, kv_head, slot, plane.code_seq, plane.code_head,
+                                    plane.code_row, plane.code_page);
+                const std::int64_t scales_row =
+                    kv_plane_offset(plane, sequence, kv_head, slot, plane.scale_seq,
+                                    plane.scale_head, plane.scale_row, plane.scale_page);
                 words[i] = chunk_bits(plane, plane.codes + codes_row, plane.scales + scales_row, c);
             } else {
                 const __half* cache = matrix == 0 ? a.k_cache : a.v_cache;
@@ -2015,8 +2021,10 @@ __device__ __forceinline__ void key_row(const KvPlaneView& plane, const __half* 
         codes  = reinterpret_cast<const std::uint8_t*>(cache + base + std::int64_t(slot) * kD);
         scales = nullptr;
     } else {
-        codes  = plane.codes + codes0 + std::int64_t(slot) * plane.code_row;
-        scales = plane.scales + scales0 + std::int64_t(slot) * plane.scale_row;
+        // codes0/scales0 arrive as the kv_plane_offset for this slot (the caller resolves the
+        // block table for paged planes and the dense strides otherwise).
+        codes  = plane.codes + codes0;
+        scales = plane.scales + scales0;
     }
 }
 
@@ -2110,14 +2118,6 @@ __global__ void __launch_bounds__(32 * kOctetWarps * (kRows == 1 ? 1 : kMaxRowGr
     const int sequence = row_sequence(a.rows, t0);
     const std::int64_t base = std::int64_t(sequence) * a.seq_stride +
                               std::int64_t(kv_head) * a.head_stride;
-    const std::int64_t kc0 = std::int64_t(sequence) * a.k_plane.code_seq +
-                             std::int64_t(kv_head) * a.k_plane.code_head;
-    const std::int64_t ks0 = std::int64_t(sequence) * a.k_plane.scale_seq +
-                             std::int64_t(kv_head) * a.k_plane.scale_head;
-    const std::int64_t vc0 = std::int64_t(sequence) * a.v_plane.code_seq +
-                             std::int64_t(kv_head) * a.v_plane.code_head;
-    const std::int64_t vs0 = std::int64_t(sequence) * a.v_plane.scale_seq +
-                             std::int64_t(kv_head) * a.v_plane.scale_head;
 
     // Every product and sum below that rounds is an explicit operation (__fmaf_rn, __fmul_rn,
     // __fadd_rn, __fdiv_rn). Left to the compiler, a block's second row could be contracted in
@@ -2151,8 +2151,14 @@ __global__ void __launch_bounds__(32 * kOctetWarps * (kRows == 1 ? 1 : kMaxRowGr
             const int p = p0 + gid + 8 * i;
             if (p >= lo && p < hi) {
                 const std::uint8_t *codes = nullptr, *scales = nullptr;
-                key_row<KC>(a.k_plane, a.k_cache, base, kc0, ks0, a.ring != 0 ? p % a.ring : p,
-                            codes, scales);
+                key_row<KC>(a.k_plane, a.k_cache, base,
+                            kv_plane_offset(a.k_plane, sequence, kv_head, p, a.k_plane.code_seq,
+                                            a.k_plane.code_head, a.k_plane.code_row,
+                                            a.k_plane.code_page),
+                            kv_plane_offset(a.k_plane, sequence, kv_head, p, a.k_plane.scale_seq,
+                                            a.k_plane.scale_head, a.k_plane.scale_row,
+                                            a.k_plane.scale_page),
+                            a.ring != 0 ? p % a.ring : p, codes, scales);
                 KR::load(codes, 4 * tid4, c.k[i]);
                 c.ks[i] = KR::scale(scales, 4 * tid4);
             }
@@ -2162,8 +2168,14 @@ __global__ void __launch_bounds__(32 * kOctetWarps * (kRows == 1 ? 1 : kMaxRowGr
             const int p = p0 + 2 * tid4 + (i & 1) + 8 * (i >> 1);
             if (p >= lo && p < hi) {
                 const std::uint8_t *codes = nullptr, *scales = nullptr;
-                key_row<VC>(a.v_plane, a.v_cache, base, vc0, vs0, a.ring != 0 ? p % a.ring : p,
-                            codes, scales);
+                key_row<VC>(a.v_plane, a.v_cache, base,
+                            kv_plane_offset(a.v_plane, sequence, kv_head, p, a.v_plane.code_seq,
+                                            a.v_plane.code_head, a.v_plane.code_row,
+                                            a.v_plane.code_page),
+                            kv_plane_offset(a.v_plane, sequence, kv_head, p, a.v_plane.scale_seq,
+                                            a.v_plane.scale_head, a.v_plane.scale_row,
+                                            a.v_plane.scale_page),
+                            a.ring != 0 ? p % a.ring : p, codes, scales);
                 VR::load(codes, 2 * gid, c.v[i]);
                 c.vs[i] = VR::scale(scales, 2 * gid);
             }
@@ -2537,10 +2549,10 @@ __global__ void route_kernel(RouteArgs a) {
     ninfer::pdl::arch_enter_glue();
     zero_sums(a);
     const int t = blockIdx.x, e = threadIdx.x;
-    __shared__ float cand[kRouteThreads / 32 * 8];
-    __shared__ int cand_id[kRouteThreads / 32 * 8];
-    __shared__ int chosen[8];
-    __shared__ float chosen_p[8];
+    __shared__ float cand[kRouteThreads / 32 * kMaxExpertsPerToken];
+    __shared__ int cand_id[kRouteThreads / 32 * kMaxExpertsPerToken];
+    __shared__ int chosen[kMaxExpertsPerToken];
+    __shared__ float chosen_p[kMaxExpertsPerToken];
     const float logit = e < a.experts ? a.logits[std::int64_t(t) * a.experts + e] : 0.0f;
     const float p     = sigmoidf(logit);
     const float selection =
@@ -2585,11 +2597,11 @@ __global__ void __launch_bounds__(kSortedRouteRows * kSortedRouteExperts)
     zero_sums(a);
     constexpr int E = kSortedRouteExperts;
     const int t = int(threadIdx.x) / E, e = int(threadIdx.x) % E;
-    __shared__ float cand[kSortedRouteRows][E / 32 * 8];
-    __shared__ int cand_id[kSortedRouteRows][E / 32 * 8];
+    __shared__ float cand[kSortedRouteRows][E / 32 * kMaxExpertsPerToken];
+    __shared__ int cand_id[kSortedRouteRows][E / 32 * kMaxExpertsPerToken];
     __shared__ int pick[kSortedRouteRows][E]; // the choice's k, -1 when not chosen
-    __shared__ int chosen[kSortedRouteRows][8];
-    __shared__ float chosen_p[kSortedRouteRows][8];
+    __shared__ int chosen[kSortedRouteRows][kMaxExpertsPerToken];
+    __shared__ float chosen_p[kSortedRouteRows][kMaxExpertsPerToken];
     __shared__ int warp_total[E / 32];
     const bool expert = e < a.experts;
     const float logit = expert ? a.logits[std::int64_t(t) * a.experts + e] : 0.0f;
@@ -3458,8 +3470,8 @@ void attention(const AttentionArgs& args, cudaStream_t stream) {
             // block where two-group blocks would leave multiprocessors idle (a 256-row scoring
             // call).
             int groups = 2;
-#if defined(NINFER_TIER_VOLTA)
-            if (ops::current_device_volta() &&
+#if defined(NINFER_TIER_PASCAL) || defined(NINFER_TIER_VOLTA)
+            if (ops::current_device_pre_turing() &&
                 std::int64_t(blocks_for(t, 2 * kFarRows)) * args.kv_heads <
                     ops::detail::current_device_multiprocessors(80)) {
                 groups = 1;
@@ -3474,7 +3486,7 @@ void attention(const AttentionArgs& args, cudaStream_t stream) {
                                                              : far_attention_kernel<4, Groups>;
                 ninfer::pdl::launch_arch(grid, threads, 0, stream, kernel, args);
             };
-#if defined(NINFER_TIER_VOLTA)
+#if defined(NINFER_TIER_PASCAL) || defined(NINFER_TIER_VOLTA)
             if (groups == 1) {
                 launch.template operator()<1>();
             } else {
@@ -3485,11 +3497,11 @@ void attention(const AttentionArgs& args, cudaStream_t stream) {
 #endif
             check_launch("far_attention");
         }
-        // The near field on tensor cores for the release's three query heads per KV head; Volta,
-        // and other groups, on the SIMT kernel.
+        // The near field on tensor cores for the release's three query heads per KV head; Pascal,
+        // Volta, and other groups, on the SIMT kernel.
         bool tensor = group == 3;
-#if defined(NINFER_TIER_VOLTA)
-        tensor = tensor && !ops::current_device_volta();
+#if defined(NINFER_TIER_PASCAL) || defined(NINFER_TIER_VOLTA)
+        tensor = tensor && !ops::current_device_pre_turing();
 #endif
         if (tensor) {
             const dim3 grid(blocks_for(t, kFarRows), unsigned(args.kv_heads));
@@ -3518,8 +3530,8 @@ void attention(const AttentionArgs& args, cudaStream_t stream) {
         throw std::invalid_argument("inkling2 attention: row groups of 1..4 rows, a full visit's");
     }
     const int groups = args.row_group == 1 || args.row_groups == 0 ? t : std::min(t, args.row_groups);
-#if defined(NINFER_TIER_VOLTA)
-    if (ops::current_device_volta()) {
+#if defined(NINFER_TIER_PASCAL) || defined(NINFER_TIER_VOLTA)
+    if (ops::current_device_pre_turing()) {
         ninfer::pdl::launch_arch(dim3(groups, args.kv_heads, args.splits), 128 * args.row_group, 0,
                                  stream, attention_kernel<1>, args);
         check_launch("attention");
@@ -3633,8 +3645,8 @@ void keep_history(const float* x, std::int64_t stride, int channels, const std::
 }
 
 void route(const RouteArgs& args, cudaStream_t stream) {
-    if (args.top_k > 8 || args.top_k > args.experts || args.experts > kRouteThreads) {
-        throw std::invalid_argument("inkling2 route: at most 8 of 256 experts");
+    if (args.top_k > kMaxExpertsPerToken || args.top_k > args.experts || args.experts > kRouteThreads) {
+        throw std::invalid_argument("inkling2 route: at most 16 of 256 experts");
     }
     if (args.tokens <= 0) { return; }
     if (args.sorted.bounds != nullptr) {

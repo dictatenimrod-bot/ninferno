@@ -7,11 +7,12 @@ import subprocess
 import tempfile
 import unittest
 
+from publication_history import publication_history
+
 SCRIPT = Path(__file__).resolve().parents[2] / '.github/scripts/publish-native-release.sh'
 NOTES = SCRIPT.with_name('render-native-release-notes.py')
-SHA = 'a' * 40
 VARIANTS = tuple(f'{os}-x64-{cuda}' for os in ('windows', 'linux')
-                 for cuda in ('cuda12.9-sm70-75-80-86-89', 'cuda13.4-sm75-80-86-89-120a', 'cuda12.9-13.4'))
+                 for cuda in ('cuda12.9-sm60-61-70-75-80-86-89', 'cuda13.4-sm75-80-86-89-120a', 'cuda12.9-13.4'))
 
 GH = r'''#!/usr/bin/env python3.11
 import hashlib, json, os, pathlib, sys
@@ -30,7 +31,7 @@ if args[0] == 'api':
     if route.endswith('/commits/master'):
         calls = pathlib.Path(os.environ['GH_CALLS']).read_text()
         stale = mode == 'superseded' or (mode == 'superseded-upload' and '"upload"' in calls)
-        print('b' * 40 if stale else os.environ['GITHUB_SHA'])
+        print(os.environ['NEW_SOURCE'] if stale else os.environ['DOCS_HEAD'] if mode == 'docs' else os.environ['GITHUB_SHA'])
     elif route.endswith('/git/matching-refs/tags/'):
         print(json.dumps([[dict(ref='refs/tags/' + os.environ['NINFER_VERSION'])]] if mode == 'taken' else [[]]))
     elif route.endswith('/releases') and '--method' in args:
@@ -41,6 +42,8 @@ if args[0] == 'api':
     elif '/releases?per_page=100' in route:
         rows = ([dict(id=1, tag_name=tag, draft=mode != 'published', target_commitish=os.environ['GITHUB_SHA'])]
                 if mode in ('draft', 'published') or created_path.exists() else [])
+        rows.append(dict(id=9, tag_name='2026-10-22.1', target_commitish='f'*40, draft=False,
+                         prerelease=False, published_at='2026-10-22T01:00:00Z'))
         print(json.dumps([rows] if '--slurp' in args else rows))
     elif '/releases/tags/' in route:
         # A draft for a tag that does not exist yet is available only by release ID.
@@ -51,10 +54,12 @@ if args[0] == 'api':
             sys.exit(0)
         assets = []
         for p in pathlib.Path('.').iterdir():
-            if '.7z.' in p.name or '.tar.gz.' in p.name or p.name.startswith('SHA256SUMS-'):
+            if '.7z.' in p.name or '.tar.zst.' in p.name or p.name.startswith('SHA256SUMS-'):
                 digest = hashlib.sha256(p.read_bytes()).hexdigest()
                 assets.append(dict(name=p.name, size=p.stat().st_size,
                                    digest='sha256:' + ('0'*64 if mode == 'bad-remote' else digest)))
+        if mode == 'changed-latest' and route.endswith('/releases/latest'):
+            assets.pop()
         print(json.dumps(dict(id=1, tag_name=tag, target_commitish=os.environ['GITHUB_SHA'], draft=False, prerelease=False, published_at='2026-10-23T12:00:00Z', assets=assets)))
     else:
         raise SystemExit('Unexpected API call: ' + route)
@@ -68,6 +73,7 @@ class NativePublicationTest(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
+        self.sha, docs, newer = publication_history(self.root)
         self.dist = self.root / 'dist'
         self.dist.mkdir()
         bindir = self.root / 'bin'
@@ -77,12 +83,12 @@ class NativePublicationTest(unittest.TestCase):
         self.calls = self.root / 'calls.jsonl'
         self.notes = self.root / 'notes.md'
         self.env = dict(os.environ, PATH=f'{bindir}:{os.environ["PATH"]}',
-                        GITHUB_SHA=SHA, GITHUB_REPOSITORY='test/ninfer',
+                        GITHUB_SHA=self.sha, DOCS_HEAD=docs, NEW_SOURCE=newer, GITHUB_REPOSITORY='test/ninfer',
                         GITHUB_REF='refs/heads/master', GH_CALLS=str(self.calls), GH_NOTES=str(self.notes),
                         NINFER_VERSION='2026-10-23.1')
         for variant in VARIANTS:
-            stem = f'ninfer-{variant}-{SHA[:12]}'
-            extension = '7z' if variant.startswith('windows-') else 'tar.gz'
+            stem = f'ninfer-{variant}-{self.sha[:12]}'
+            extension = '7z' if variant.startswith('windows-') else 'tar.zst'
             volume = self.dist / f'{stem}.{extension}.001'
             volume.write_bytes(b'archive fixture ' + variant.encode())
             digest = hashlib.sha256(volume.read_bytes()).hexdigest()
@@ -101,6 +107,11 @@ class NativePublicationTest(unittest.TestCase):
         self.assertLess(verification, edit)
         self.assertIn('--latest', calls[edit])
         self.assertTrue(any('--method' in c and 'POST' in c and any(a.endswith('/releases') for a in c) for c in calls))
+        self.assertFalse(any('DELETE' in c or 'delete' in c for c in calls))
+
+    def test_published_inventory_must_match_the_verified_draft(self):
+        calls = self.run_publish('changed-latest', success=False)
+        self.assertTrue(any(c[:2] == ['release', 'edit'] for c in calls))
 
     def test_corrupt_archive_never_contacts_github(self):
         next(self.dist.glob('*.7z.001')).write_bytes(b'corrupt')
@@ -117,6 +128,10 @@ class NativePublicationTest(unittest.TestCase):
     def test_superseded_source_cannot_publish(self):
         calls = self.run_publish('superseded')
         self.assertFalse(any(c[0] == 'release' for c in calls))
+
+    def test_later_guide_allows_publication_of_built_revision(self):
+        calls = self.run_publish('docs')
+        self.assertTrue(any(c[:2] == ['release', 'edit'] and '--latest' in c for c in calls))
 
     def test_api_failure_does_not_create_release(self):
         calls = self.run_publish('api-failure', success=False)
@@ -152,8 +167,8 @@ class NativePublicationTest(unittest.TestCase):
         self.assertEqual(self.run_publish(success=False), [])
 
     def test_notes_list_every_package_and_its_actual_volumes(self):
-        stem = f'ninfer-linux-x64-cuda12.9-13.4-{SHA[:12]}'
-        part = self.dist / f'{stem}.tar.gz.002'
+        stem = f'ninfer-linux-x64-cuda12.9-13.4-{self.sha[:12]}'
+        part = self.dist / f'{stem}.tar.zst.002'
         part.write_bytes(b'second volume')
         manifest = self.dist / f'SHA256SUMS-{stem}.txt'
         with manifest.open('a') as stream:
@@ -161,21 +176,24 @@ class NativePublicationTest(unittest.TestCase):
         self.run_publish()
         notes = self.notes.read_text()
         self.assertIn('Windows x64', notes)
+        for platform in ('linux', 'windows'):
+            self.assertIn(f'https://iamwavecut.github.io/ninfer-all/docs/release-archive-{platform}.html', notes)
         self.assertIn('Debian 13 x64', notes)
         tag = Path(str(self.notes) + '.created').read_text()
         self.assertEqual(tag, '2026-10-23.1')
         for variant in VARIANTS:
-            name = f'ninfer-{variant}-{SHA[:12]}'
-            extension = '7z' if variant.startswith('windows-') else 'tar.gz'
+            name = f'ninfer-{variant}-{self.sha[:12]}'
+            extension = '7z' if variant.startswith('windows-') else 'tar.zst'
             self.assertIn(f'[{name}.{extension}.001](https://github.com/test/ninfer/releases/download/{tag}/{name}.{extension}.001)', notes)
             self.assertIn(f'[SHA256SUMS-{name}.txt]', notes)
         self.assertIn(f'[{part.name}]', notes)
         total = len(b'archive fixture linux-x64-cuda12.9-13.4') + len(b'second volume')
         self.assertIn(f'2 parts | 0.00 GiB ({total:,} bytes)', notes)
-        self.assertIn(f'cat {stem}.tar.gz.001 {stem}.tar.gz.002 | tar -xz', notes)
+        self.assertIn(f'cat {stem}.tar.zst.001 {stem}.tar.zst.002 | tar --zstd -x', notes)
         self.assertIn('7z x ninfer-windows-', notes)
         self.assertIn('glibc 2.41', notes)
         self.assertIn('--cuda-backend 12', notes)
+        self.assertIn('Pascal', notes)
         self.assertIn('Volta', notes)
         self.assertIn('Blackwell', notes)
 
@@ -194,7 +212,7 @@ class NativePublicationTest(unittest.TestCase):
         metadata = self.root / 'release.json'
         metadata.write_text(json.dumps({'assets': assets}))
         result = subprocess.run(['python3.11', str(NOTES), '--dist', str(self.dist),
-                                 '--repository', 'test/ninfer', '--revision', SHA, '--tag', '2026-10-23.1',
+                                 '--repository', 'test/ninfer', '--revision', self.sha, '--tag', '2026-10-23.1',
                                  '--assets-json', str(metadata), '--output', str(self.notes)],
                                 capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -205,7 +223,7 @@ class NativePublicationTest(unittest.TestCase):
         metadata = self.root / 'release.json'
         metadata.write_text(json.dumps({'assets': []}))
         result = subprocess.run(['python3.11', str(NOTES), '--dist', str(self.dist),
-                                 '--repository', 'test/ninfer', '--revision', SHA, '--tag', '2026-10-23.1',
+                                 '--repository', 'test/ninfer', '--revision', self.sha, '--tag', '2026-10-23.1',
                                  '--assets-json', str(metadata), '--output', str(self.notes)],
                                 capture_output=True, text=True)
         self.assertNotEqual(result.returncode, 0)
@@ -215,7 +233,7 @@ class NativePublicationTest(unittest.TestCase):
         metadata = self.root / 'release.json'
         metadata.write_text(json.dumps({'assets': [dict(name=p.name, size=0) for p in self.dist.iterdir()]}))
         result = subprocess.run(['python3.11', str(NOTES), '--dist', str(self.dist),
-                                 '--repository', 'test/ninfer', '--revision', SHA, '--tag', '2026-10-23.1',
+                                 '--repository', 'test/ninfer', '--revision', self.sha, '--tag', '2026-10-23.1',
                                  '--assets-json', str(metadata), '--output', str(self.notes)],
                                 capture_output=True, text=True)
         self.assertNotEqual(result.returncode, 0)

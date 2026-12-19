@@ -1,3 +1,4 @@
+#include "core/device_launch.h"
 #include "core/qtype.h"
 #include "core/weight.h"
 #include "ninfer/ops/linear.h"
@@ -22,6 +23,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -57,7 +59,7 @@ void validate_linear_policy(LinearPolicy policy) {
 }
 
 void validate_linear_semantics(const Tensor& x, const Weight& w, const Tensor& out,
-                               LinearPolicy policy) {
+                               LinearPolicy policy, std::optional<std::int32_t> row = std::nullopt) {
     if (x.dtype != DType::BF16 ||
         (out.dtype != DType::BF16 && !(out.dtype == DType::FP32 && linear_writes_fp32(w.qtype)))) {
         throw std::invalid_argument("linear: x must be BF16 and out BF16 (or FP32 for BF16, GGUF, "
@@ -74,7 +76,10 @@ void validate_linear_semantics(const Tensor& x, const Weight& w, const Tensor& o
     if (w.n <= 0 || w.k <= 0) {
         throw std::invalid_argument("linear: weight n/k must be positive");
     }
-    if (x.ne[0] != w.k || out.ne[0] != w.n || out.ne[1] != x.ne[1]) {
+    if (row && (*row < 0 || *row > out.ne[0] || w.n > out.ne[0] - *row)) {
+        throw std::invalid_argument("linear_together: rows outside out");
+    }
+    if (x.ne[0] != w.k || (!row && out.ne[0] != w.n) || out.ne[1] != x.ne[1]) {
         throw std::invalid_argument("linear: expected [K,T] x [N,K] -> [N,T]");
     }
     if (!x.is_contiguous() || !out.is_contiguous()) {
@@ -92,6 +97,11 @@ void validate_linear_semantics(const Tensor& x, const Weight& w, const Tensor& o
 // sm_70's FP16 route is not one of them.
 bool sm70_route(const Tensor& x, const Weight& w, LinearPolicy policy,
                 const WorkspaceArena* workspace) {
+    // A GGUF weight under detail::GgufColumnsAlone keeps the vector kernel's bits.
+    if (is_gguf(w.qtype) && w.qtype != QType::GGUF_PTQ1_0 && detail::gguf_columns_alone() &&
+        x.ne[1] <= gguf::kWideVectorColumns) {
+        return false;
+    }
     return policy != LinearPolicy::AllowNvfp4Int8 && detail::sm70::covers(w, x.ne[1]) &&
            (workspace != nullptr || detail::sm70::direct_tokens(x.ne[1]));
 }
@@ -248,18 +258,89 @@ void linear(const Tensor& x, const Weight& w, Tensor& out, cudaStream_t stream) 
 
 void linear_together(const Tensor& x, std::span<const LinearInto> list, WorkspaceArena& workspace,
                      cudaStream_t stream) {
-    std::vector<detail::Bf16VectorProduct> vector;
+    std::vector<detail::Bf16VectorProduct> vectors;
+    std::vector<detail::Q8RowsProduct> q8_rows;
+    // The GGUF problems without an input gather, grouped by block type and by whether their rows
+    // are whole 128-row tiles (the matrix kernels' condition): each group runs as one gguf_project,
+    // which quantizes x once for all of its products and needs no more workspace than the group's
+    // largest problem alone.
+    std::vector<std::vector<detail::GgufProduct>> gguf;
+    const bool sm70_gguf = current_device_volta() && detail::sm70::takes(x.ne[1]);
     for (const LinearInto& into : list) {
-        validate_linear_semantics(x, *into.weight, *into.out, into.policy);
-        if (into.weight->qtype == QType::BF16 &&
-            !sm70_route(x, *into.weight, into.policy, &workspace) &&
-            detail::bf16_dispatch_vector(x, *into.weight, *into.out, into.policy)) {
-            vector.push_back({.weight = into.weight, .out = into.out});
+        const Weight& w = *into.weight;
+        validate_linear_semantics(x, w, *into.out, into.policy, into.row);
+        const bool part = into.row != 0 || into.out->ne[0] != w.n;
+        if (w.qtype == QType::BF16 && !sm70_route(x, w, into.policy, &workspace) &&
+            detail::bf16_dispatch_vector(x, w, *into.out, into.policy)) {
+            vectors.push_back({.weight = into.weight, .out = into.out, .row = into.row});
             continue;
         }
-        dispatch_linear(x, *into.weight, *into.out, into.policy, &workspace, stream);
+        if (w.qtype == QType::Q8_G32_FP16 && !sm70_route(x, w, into.policy, &workspace) &&
+            detail::q8_rows_route(w, x.ne[1]) &&
+            (into.out->dtype == DType::BF16 || detail::q8_tile_route(w, x.ne[1])) &&
+            (q8_rows.empty() || (q8_rows.front().weight->padded_shape[1] == w.padded_shape[1] &&
+                                 q8_rows.front().out->dtype == into.out->dtype))) {
+            q8_rows.push_back({.weight = into.weight, .out = into.out, .row = into.row});
+            continue;
+        }
+        if (is_gguf(w.qtype) && w.input_columns == nullptr && !sm70_gguf &&
+            !sm70_route(x, w, into.policy, &workspace)) {
+            detail::GgufProduct product{.weight = &w, .out = into.out, .row = into.row};
+            if (into.out->dtype == DType::FP32) {
+                product.f32      = static_cast<float*>(into.out->data);
+                product.f32_rows = into.out->ne[0];
+            }
+            const auto group = std::find_if(gguf.begin(), gguf.end(), [&](const auto& g) {
+                const Weight& first = *g.front().weight;
+                return first.qtype == w.qtype && (first.n % 128 == 0) == (w.n % 128 == 0);
+            });
+            if (group == gguf.end()) {
+                gguf.push_back({product});
+            } else {
+                group->push_back(product);
+            }
+            continue;
+        }
+        if (part) {
+            auto scope         = workspace.scope();
+            const auto element = dtype_size(into.out->dtype);
+            Tensor rows        = workspace.alloc(into.out->dtype, {w.n, x.ne[1]});
+            dispatch_linear(x, w, rows, into.policy, &workspace, stream);
+            CUDA_CHECK(cudaMemcpy2DAsync(
+                static_cast<std::byte*>(into.out->data) + std::size_t(into.row) * element,
+                std::size_t(into.out->ne[0]) * element, rows.data, std::size_t(w.n) * element,
+                std::size_t(w.n) * element, x.ne[1], cudaMemcpyDeviceToDevice, stream));
+            continue;
+        }
+        dispatch_linear(x, w, *into.out, into.policy, &workspace, stream);
     }
-    if (!vector.empty()) { detail::bf16_general_vector_together(x, vector, stream); }
+    for (const auto& group : gguf) { detail::gguf_project(x, group, workspace, stream); }
+    if (q8_rows.size() == 1 && q8_rows.front().out->ne[0] == q8_rows.front().weight->n) {
+        dispatch_linear(x, *q8_rows.front().weight, *q8_rows.front().out, LinearPolicy::A16Only,
+                        &workspace, stream);
+    } else if (!q8_rows.empty()) {
+        const bool tiles = detail::q8_tile_route(*q8_rows.front().weight, x.ne[1]);
+        tiles ? detail::launch_q8_a16_tiles(x, q8_rows, stream)
+              : detail::launch_q8_a16_rows_together(x, q8_rows, stream);
+    }
+    if (!vectors.empty()) { detail::bf16_general_vector_together(x, vectors, stream); }
+}
+
+bool linear_columns_alone(const Weight& w, std::int32_t columns) {
+    return linear_columns_together(w, columns) &&
+           (w.qtype != QType::Q8_G32_FP16 || !detail::q8_tile_route(w, columns));
+}
+
+bool linear_columns_together(const Weight& w, std::int32_t columns) {
+    if (columns <= 0 || detail::sm70::covers(w, columns)) { return false; }
+    switch (w.qtype) {
+    case QType::Q8_G32_FP16:
+        return detail::q8_rows_route(w, columns);
+    case QType::BF16:
+        return detail::bf16_dispatch_vector_columns(w, columns);
+    default:
+        return false;
+    }
 }
 
 bool linear_writes_fp32(QType format) noexcept {
@@ -280,7 +361,7 @@ bool linear_writes_fp32(QType format) noexcept {
 
 GgufVectorInput gguf_vector_input(const Weight& w, std::int32_t tokens) {
     if (!is_gguf(w.qtype) || tokens <= 0 || w.input_columns != nullptr ||
-        detail::sm70::takes(tokens)) {
+        (current_device_volta() && detail::sm70::takes(tokens))) {
         return GgufVectorInput::None;
     }
     const gguf::GgmlType type = detail::gguf_type(w.qtype);

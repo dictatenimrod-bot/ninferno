@@ -1,9 +1,14 @@
 #include "ninfer/engine.h"
+
+#include "ninfer/action.h"
 #include "text/bad_words.h"
+#include "text/banned_scripts.h"
 #include "text/structured_output.h"
 
 #include "artifact/reader.h"
+#include "models/qwen3_5/config.h"
 #include "core/device.h"
+#include "core/device_buffer.h"
 #include "core/device_wait.h"
 #include "core/gpu_clock_floor.h"
 #include "core/host_memory.h"
@@ -20,23 +25,23 @@
 #include "runtime/engine/model_instance.h"
 #include "runtime/engine/deepseek_v41_core.h"
 #include "runtime/engine/flint_core.h"
+#include "runtime/engine/mistral5_core.h"
+#include "runtime/engine/muse_glimmer_core.h"
+#include "runtime/engine/hy4_flash_core.h"
 #include "runtime/engine/inkling2_core.h"
 #include "runtime/engine/gemma4_core.h"
 #include "runtime/engine/qwen4_exp_core.h"
 #include "runtime/engine/slot_spill_guard.h"
-#include "core/snapshot_checksum.h"
+#include "core/snapshot_file.h"
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
-#include <cstdio>
 #include <cstring>
 #include <deque>
 #include <filesystem>
-#include <fstream>
 #include <mutex>
-#include <sstream>
 #include <thread>
 #include <limits>
 #include <span>
@@ -49,12 +54,13 @@
 namespace ninfer {
 namespace {
 
-// Gemma 4, Flint, DeepSeek-V4.1, Inkling 2 and Flash-Next: families with a core of their own, not
-// the Qwen3.5 load and Program.
+// Gemma 4, Flint, Mistral 5, Muse Glimmer, DeepSeek-V4.1, Hy4-Flash, Inkling 2 and Flash-Next:
+// families with a core of their own, not the Qwen3.5 load and Program.
 bool own_family_artifact(const std::filesystem::path& path) {
     return runtime::is_gemma4_artifact(path) || runtime::is_flint_artifact(path) ||
-           runtime::is_deepseek_v41_artifact(path) || runtime::is_inkling2_artifact(path) ||
-           runtime::is_qwen4_exp_artifact(path);
+           runtime::is_mistral5_artifact(path) || runtime::is_muse_glimmer_artifact(path) ||
+           runtime::is_deepseek_v41_artifact(path) || runtime::is_hy4_flash_artifact(path) ||
+           runtime::is_inkling2_artifact(path) || runtime::is_qwen4_exp_artifact(path);
 }
 
 // Those families keep context caches of their own (context_image_store.h), which the checkpoint
@@ -62,7 +68,19 @@ bool own_family_artifact(const std::filesystem::path& path) {
 // (--prefix-cache-file) of their own; the hybrid prefix cache, the server's default, belongs to the
 // Qwen3.5 Program, and so do prompt grafts, saves of evicted sessions and model suspend.
 EngineOptions with_family_context_cache(EngineOptions options) {
-    if (!own_family_artifact(options.artifact_path)) { return options; }
+    if (options.context_cache.stable_prefill &&
+        !runtime::is_qwen4_exp_artifact(options.artifact_path)) {
+        throw std::invalid_argument("--stable-prefill applies to Qwen3.8-Flash-Next's family");
+    }
+    if (!own_family_artifact(options.artifact_path)) {
+        if (options.context_cache.host_cache_sharing.value_or(false)) {
+            throw std::invalid_argument(
+                "--host-cache-sharing applies to the families that keep whole state images; "
+                "Qwen3_5ForCausalLM and Qwen3_5MoeForCausalLM share their KV blocks already");
+        }
+        options.context_cache.host_cache_sharing = false;
+        return options;
+    }
     const char* option = nullptr;
     if (!options.grafts.empty()) {
         option = "--graft";
@@ -77,22 +95,50 @@ EngineOptions with_family_context_cache(EngineOptions options) {
                                     "artifacts");
     }
     options.context_cache.mode = ContextCacheMode::Legacy;
+    if (!options.context_cache.host_cache_sharing) {
+        options.context_cache.host_cache_sharing = true;
+    }
     return options;
 }
 
-// The host token embedding is a Qwen3.5 load placement; the other families bind their own tables.
-// The other families keep their tables on the device, which `auto` selects for them.
+// The host token embedding is a load placement of Qwen3.5, of Flash-Next's family and of Mistral 5
+// Nano; the other families bind their own tables on the device, which `auto` selects for them and
+// for Flash-Next. Nano's 1.5 GiB table goes beside its host or disk experts, whose device cache takes
+// the memory.
 EngineOptions with_family_embedding(EngineOptions options) {
     if (options.embedding_residency == EmbeddingResidency::Device ||
         !own_family_artifact(options.artifact_path)) {
         return options;
     }
+    const bool flash_next = runtime::is_qwen4_exp_artifact(options.artifact_path);
+    const bool mistral5   = runtime::is_mistral5_artifact(options.artifact_path);
     if (options.embedding_residency == EmbeddingResidency::Host) {
+        if (flash_next || mistral5) { return options; }
         throw std::invalid_argument(
-            "--embedding-residency host applies to Qwen3_5ForCausalLM and "
-            "Qwen3_5MoeForCausalLM artifacts");
+            "--embedding-residency host applies to Qwen3_5ForCausalLM, Qwen3_5MoeForCausalLM, "
+            "Qwen3.8-Flash-Next's family and Mistral 5 Nano");
     }
-    options.embedding_residency = EmbeddingResidency::Device;
+    options.embedding_residency =
+        mistral5 && options.expert_residency != ExpertResidency::Device ? EmbeddingResidency::Host
+                                                                        : EmbeddingResidency::Device;
+    return options;
+}
+
+// With the routed experts off the device, the tower's memory holds more of them in the device
+// cache, and an item's blocks reach the GPU while the one before computes. The Qwen3.5 Program's
+// overlay instead borrows its window from the weights that stay on the device: an MoE's are smaller
+// than the window of the default --vision-max-merged. Flash-Next's family with every expert on one
+// device chooses at load, by what the weights leave for the context (construct_qwen4_exp).
+EngineOptions with_family_vision(EngineOptions options) {
+    if (options.vision_residency != VisionResidency::Auto) { return options; }
+    if (options.enable_vision && options.expert_residency == ExpertResidency::Device &&
+        options.devices.size() <= 1 && runtime::is_qwen4_exp_artifact(options.artifact_path)) {
+        return options;
+    }
+    const bool streams = options.enable_vision &&
+                         options.expert_residency != ExpertResidency::Device &&
+                         own_family_artifact(options.artifact_path);
+    options.vision_residency = streams ? VisionResidency::Overlay : VisionResidency::Resident;
     return options;
 }
 
@@ -116,10 +162,20 @@ EngineOptions with_family_steering(EngineOptions options) {
     return options;
 }
 
-// A drive mirror and the direct path change how disk experts are read; a host budget, how many
-// host experts are pinned.
-EngineOptions with_expert_disk_reads(EngineOptions options) {
+// Check cross-option constraints before the model plans its expert buffers.
+EngineOptions with_expert_options(EngineOptions options) {
     const auto& hybrid = options.hybrid_experts;
+    if (hybrid.tail_skip_rank && hybrid.experts_per_token &&
+        hybrid.tail_skip_rank >= *hybrid.experts_per_token) {
+        throw std::invalid_argument("--expert-tail-skip must be less than --experts-per-token");
+    }
+    if (hybrid.token_alpha &&
+        (!hybrid.experts_per_token || hybrid.route_bias != 0 ||
+         (own_family_artifact(options.artifact_path) &&
+          !runtime::is_qwen4_exp_artifact(options.artifact_path)))) {
+        throw std::invalid_argument("--expert-token-alpha requires --experts-per-token on Qwen "
+                                    "MoE without --expert-route-bias");
+    }
     if ((!hybrid.mirror.empty() || hybrid.direct == ExpertDirect::On) &&
         options.expert_residency != ExpertResidency::Disk) {
         throw std::invalid_argument(
@@ -128,6 +184,9 @@ EngineOptions with_expert_disk_reads(EngineOptions options) {
     if (hybrid.host_bytes && options.expert_residency != ExpertResidency::Host) {
         throw std::invalid_argument("--expert-host-mib requires --expert-residency host");
     }
+    if (hybrid.locked_bytes && options.expert_residency != ExpertResidency::Host) {
+        throw std::invalid_argument("--expert-locked-mib requires --expert-residency host");
+    }
     return options;
 }
 
@@ -135,27 +194,54 @@ EngineOptions with_expert_disk_reads(EngineOptions options) {
 // partial-sum exchange is the Qwen3.5 Program's and Flash-Next's; the other families divide only
 // their routed experts and sum them their own way.
 EngineOptions with_family_attention(EngineOptions options) {
+    // --ada-fp8 admits the stored FP8 A8 permissions on sm_89/Blackwell. Qwen3.5 has them for its
+    // projections; Qwen4Exp (Flash-Next, dense Qwen4 and Qwen4-35B-A3B) has them for its FP8 MoE
+    // experts and dense projections. The other own-family artifacts keep no FP8 A8 route.
+    if (options.ada_fp8 && own_family_artifact(options.artifact_path) &&
+        !runtime::is_qwen4_exp_artifact(options.artifact_path)) {
+        throw std::invalid_argument(
+            "--ada-fp8 requires a Qwen3.5-family or Qwen4Exp artifact");
+    }
     // Flash-Next and dense Qwen4 store FP32 keys and values once in F16; Gemma 4, Flint and
     // Inkling 2 keep F16 caches under either name; DeepSeek-V4.1 refuses it in its core. The
     // Qwen3.5 Program's attention reads BF16.
     if (options.kv_cache == KvCacheStorage::Float16 && !own_family_artifact(options.artifact_path)) {
         throw std::invalid_argument(
-            "--kv-dtype fp16 applies to Qwen4ExpForCausalLM, Qwen4ForCausalLM, Gemma 4, Flint "
-            "and Inkling 2 artifacts");
+            "--kv-dtype fp16 applies to Qwen4ExpForCausalLM, Qwen4ForCausalLM, Gemma 4, Flint, "
+            "Inkling 2, Mistral 5 Nano and Muse Glimmer artifacts");
     }
     // Inkling 2's release trained with an MXFP8 KV cache, so without --kv-dtype the family stores
-    // MXFP8; no other family implements it. Flint and DeepSeek-V4.1 keep one cache of their own,
-    // which a caller's quantized default (ninfer-perplexity's int8) must not refuse.
+    // MXFP8; Mistral 5 Nano's E4M3 rows hold the same values. Flint and DeepSeek-V4.1 keep one
+    // cache of their own, which a caller's quantized default (ninfer-perplexity's int8) must not
+    // refuse.
     const bool inkling2 = runtime::is_inkling2_artifact(options.artifact_path);
     if (inkling2 && options.kv_cache_automatic) {
         options.kv_cache = KvCacheStorage::Mxfp8;
     }
+    // Mistral 5 Nano rounds its keys, values and index keys to E4M3 over a power of two a 128, so its
+    // fp8 rows hold them without loss in about half of BF16's bytes: int8, mxfp8 and bf16p, which
+    // would hold them in more bytes or with a loss, store those rows, and f16 the BF16 rows, which
+    // the report then names. Its other formats are its own (mistral5_core.cpp).
+    const bool mistral5 = runtime::is_mistral5_artifact(options.artifact_path);
+    if (mistral5) {
+        switch (options.kv_cache_automatic ? KvCacheStorage::Fp8E4M3Row256 : options.kv_cache) {
+        case KvCacheStorage::Fp8E4M3Row256:
+        case KvCacheStorage::Int8Group64:
+        case KvCacheStorage::Mxfp8:
+        case KvCacheStorage::Bf16Packed: options.kv_cache = KvCacheStorage::Fp8E4M3Row256; break;
+        case KvCacheStorage::Float16: options.kv_cache = KvCacheStorage::BFloat16; break;
+        default: break;
+        }
+    }
     if (options.kv_cache_automatic && (runtime::is_flint_artifact(options.artifact_path) ||
-                                       runtime::is_deepseek_v41_artifact(options.artifact_path))) {
+                                       runtime::is_muse_glimmer_artifact(options.artifact_path) ||
+                                       runtime::is_deepseek_v41_artifact(options.artifact_path) ||
+                                       runtime::is_hy4_flash_artifact(options.artifact_path))) {
         options.kv_cache = KvCacheStorage::BFloat16;
     }
-    if (options.kv_cache == KvCacheStorage::Mxfp8 && !inkling2) {
-        throw std::invalid_argument("--kv-dtype mxfp8 applies to Inkling2ForCausalLM artifacts");
+    if (options.kv_cache == KvCacheStorage::Mxfp8 && !inkling2 && !mistral5) {
+        throw std::invalid_argument(
+            "--kv-dtype mxfp8 applies to Inkling2ForCausalLM and Mistral 5 Nano artifacts");
     }
     // Only Inkling 2 runs layers more than once a token.
     if (options.loop_kv != LoopKvCache::PerPass && !inkling2) {
@@ -222,6 +308,18 @@ EngineOptions with_family_attention(EngineOptions options) {
     return options;
 }
 
+// The device that runs the head and the drafts: the first of --devices, else --device.
+int head_device(const EngineOptions& options) {
+    return options.devices.empty() ? options.device : options.devices.front();
+}
+
+int head_compute_major(const EngineOptions& options) {
+    int major = 0;
+    CUDA_CHECK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor,
+                                      head_device(options)));
+    return major;
+}
+
 // Without --spec (SpeculativeOptions::automatic), a Flash-Next artifact with host experts, or a
 // Gemma 4 one with host or disk experts, drafts with the drafter it carries: a verification
 // window's routes share the layer's missing experts, which the CPU computes while the cached ones
@@ -230,26 +328,70 @@ EngineOptions with_family_attention(EngineOptions options) {
 // CPU share: a layer reads every expert its cache lacks before it runs, so a verification's drafts
 // multiply the reads. Flash-Next takes its DFlash2 drafter where the artifact carries one, which
 // drafted faster than its MTP block, else the block; over pipeline stages, where DFlash2 does not
-// run, the block. Gemma 4 takes its assistant. Edge0's latent-MoE form of Flash-Next also drafts
+// run, the block. Gemma 4 26B-A4B also takes its assistant with device experts when it serves one
+// request on one device. Edge0's latent-MoE form of Flash-Next also drafts
 // with device experts when it serves one request at a time: each layer's chain of group encoders,
 // latent experts and decoders makes a token's step cost enough that MTP's verification pays on
 // prose too (Edge0-120B-q3k on an A40: 1.28 times as fast on prose, 1.84 on code, 1.49 after a
 // 5,415-token document, 1.23 on prose over two tensor-parallel ranks), while eight requests at
-// once decoded 0.84-0.87 times as fast with drafts as without. Inkling 2 drafts with its DSpark
-// drafter whenever it serves one request at a time: three passes of its core make a token's step
-// cost enough that verification pays with device experts too. Three drafts a round adapting from
-// one to three, each round ending after its first draft at or below 0.5, decoded 1.14 times as
-// fast on greedy prose, 1.41 on code and 1.26 after a 5,748-token document on an RTX 3090, and
+// once decoded 0.84-0.87 times as fast with drafts as without. Qwen4-35B-A3B (hidden 2048) drafts
+// with its MTP block with device experts too when it serves up to kMaximumMtpRows requests on one
+// device, through the proposal head of the published artifacts: on an RTX 3090 (UD-IQ4_XS,
+// UD-IQ1_S) two drafts a round decoded 1.35-1.40 times as fast on code, 1.14-1.19 on greedy prose
+// and 1.09-1.15 on prose at the release's sampling. Both MoEs draft up to six tokens a round that
+// ends at the first draft at or below 0.9 (docs/qwen4-35b-a3b.md#mtp-with-a-confidence-floor-on-
+// one-gpu, docs/gemma4.md#decoding-speed). Under the batch gate, 1, 2, 4
+// and 8 greedy story requests at once decoded 214.2, 269.6, 359.8 and 472.5 tok/s against 170.8,
+// 250.9, 363.5 and 481.6 without drafts (UD-IQ4_XS, RTX 3090). It keeps the block where the
+// artifact also carries RadixArk's DFlash2 drafter, which on the same card and artifact (four
+// drafts, the floor 0.7, BF16 or Q8_0 projections) decoded an AIME problem with thinking 1.21-1.23
+// times as fast as the block and code without thinking 1.06-1.07 times, but code with thinking
+// 0.92-0.96 times, greedy prose 0.88-0.89, prose with thinking 0.95-0.98 and sampled prose
+// 0.92-0.94. Inkling 2 drafts with its
+// DSpark drafter whenever it serves one request at a time: three passes of its core make a token's
+// step cost enough that verification pays with device experts too. Three drafts a round adapting
+// from one to three, each round ending after its first draft at or below 0.5, decoded 1.14 times
+// as fast on greedy prose, 1.41 on code and 1.26 after a 5,748-token document on an RTX 3090, and
 // 0.99-1.05 times as fast on prose and 1.24 on code at the release's temperature; with slower
 // decode kernels, a fixed three drafts had decoded sampled prose 0.87-0.95 times as fast, one
 // draft 1.06-1.12 times. Its expert parallelism drafts too: the drafter runs on rank 0 and a
 // verification of up to eight tokens crosses the devices once per MoE block as a decode step does,
 // so on two RTX 3090s without peer access the same rounds decoded 1.33 times as fast on greedy
-// prose, 1.70 on code and 1.18 on sampled prose as the split without drafts.
+// prose, 1.70 on code and 1.18 on sampled prose as the split without drafts. A Qwen3.5-core
+// artifact (Qwen3.8-27B, Qwen3.6-35B-A3B) and DeepSeek-V4.1 draft whenever they serve one
+// request: a decode step reads the whole model for one token, and a verification of a few
+// drafts costs little more. Their measurements stand beside their rules below. Where the drafts
+// leave the window, the requests' state or the weights too little device memory, construct()
+// loads the model again without them.
 EngineOptions with_family_speculation(EngineOptions options) {
     SpeculativeOptions& speculative = options.speculative;
     if (!speculative.automatic || speculative.backend != SpeculativeBackend::None ||
         options.purpose != EnginePurpose::Generation) {
+        return options;
+    }
+    if (runtime::is_flint_artifact(options.artifact_path)) {
+        // Flint has no drafter: serving one request at a time it drafts by context lookup, which
+        // proposes only where the sequence repeats itself.
+        if (options.max_concurrency == 1 && speculative.lookup_ngram == 0) {
+            speculative.lookup_ngram = SpeculativeOptions::kAutomaticLookupNgram;
+        }
+        return options;
+    }
+    if (runtime::is_muse_glimmer_artifact(options.artifact_path)) {
+        // Muse Glimmer drafts with the DFlash2 drafter its artifact carries while it serves one
+        // request at a time, and verifies a context lookup beside it; without the drafter it drafts
+        // by context lookup alone.
+        if (options.max_concurrency != 1) { return options; }
+        if (speculative.lookup_ngram == 0) {
+            speculative.lookup_ngram = SpeculativeOptions::kAutomaticLookupNgram;
+        }
+        if (artifact::Reader(options.artifact_path).directory().components.contains("dflash2")) {
+            speculative.backend      = SpeculativeBackend::DFlash2;
+            speculative.draft_tokens = SpeculativeOptions::kAutomaticDFlash2Tokens;
+            if (!speculative.draft_min_p) {
+                speculative.draft_min_p = SpeculativeOptions::kAutomaticDFlash2MinP;
+            }
+        }
         return options;
     }
     if (runtime::is_inkling2_artifact(options.artifact_path)) {
@@ -268,20 +410,170 @@ EngineOptions with_family_speculation(EngineOptions options) {
         }
         return options;
     }
+    if (runtime::is_mistral5_artifact(options.artifact_path)) {
+        // Mistral 5 Nano drafts with its MTP block while it serves one request at a time with its
+        // experts on the GPU or in host memory, two drafts a round. With host experts a
+        // verification's three tokens share the experts the GPU cache lacks, and a floor ends a round
+        // at its first draft at or below it, so that rounds whose drafts would fail copy fewer of
+        // them. 256 greedy tokens, every answer the same per card: after 4,096 tokens an RTX 5090
+        // decoded 172.4 tok/s with the floor 0.5, 172.8 with 0.8, 170.2 without a floor and 128.5
+        // without drafts, after 64,000 tokens 170.9, 164.5, 171.3 and 121.8; an RTX 3090 85.2, 84.8,
+        // 85.1 and 69.5, then 82.1, 76.6, 81.6 and 64.2; a Tesla V100 65.7, 57.1, 65.9 and 57.6,
+        // then 59.8, 59.7, 59.4 and 55.3. Turing verifies on slower routes: a Quadro RTX 6000 decoded
+        // 39.0, 44.7, 38.4 and 38.3 after 4,096 tokens and 36.2, 36.4, 36.6 and 31.5 after 64,000. A
+        // Tesla P40, without tensor cores, decoded 21.1, 21.2, 21.5 and 22.0 after 4,096 tokens, so
+        // it decodes host experts without drafts. Disk experts draft where the card's memory holds a
+        // larger cache: 256 greedy tokens with the floor 0.5 and without drafts, the file in the page
+        // cache, an RTX 5090 decoded 125.2 and 110.2 tok/s after 4,096 tokens and 117.0 and 103.4
+        // after 64,000, a Tesla V100 32 GB 55.6 and 49.4, then 54.0 and 48.1, both with about 60% of
+        // the experts in the cache; an RTX 3090, 24 GB with 43% in its cache, 42.1 and 44.3, then
+        // 42.9 and 44.0. Beside the drafts it verifies a context lookup, which proposes where the
+        // reply repeats its context: 512 greedy tokens of code, prose, arithmetic and a file edit,
+        // three runs each on an RTX PRO 6000 Blackwell Server, decoded 234.1, 234.8, 277.0 and 251.0
+        // tok/s with it against 234.4, 222.1, 271.6 and 253.3 without it with device experts, and
+        // 206.5, 209.1, 240.2 and 217.7 against 206.6, 197.6, 235.4 and 221.2 with host experts, and
+        // 209.3, 212.2, 243.6 and 220.0 against 209.4, 199.4, 238.2 and 221.0 with disk experts. Four
+        // lookup drafts instead of seven lost 0.8% with device experts. With host experts it also
+        // drafts while it serves two requests at once: on an RTX 3090, two clients each sending
+        // the four prompts for 512 tokens decoded 120.2 tok/s together against 109.7 without
+        // drafts (120.0 without the lookup) and 117.7 against 108.7 at the release's sampling;
+        // four decoded 125.5 against 137.2 and eight 182.2 against 188.9.
+        const bool drafted_concurrency =
+            options.max_concurrency == 1 ||
+            (options.expert_residency == ExpertResidency::Host &&
+             options.max_concurrency <= SpeculativeOptions::kAutomaticNanoHostDraftConcurrency);
+        if (drafted_concurrency &&
+            artifact::Reader(options.artifact_path).directory().components.contains("mtp")) {
+            int major = 0, minor = 0;
+            if (options.expert_residency != ExpertResidency::Device) {
+                const int head = head_device(options);
+                CUDA_CHECK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, head));
+                CUDA_CHECK(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, head));
+                if (major < 7) { return options; }
+                if (options.expert_residency == ExpertResidency::Disk) {
+                    cudaDeviceProp properties{};
+                    CUDA_CHECK(cudaGetDeviceProperties(&properties, head));
+                    if (properties.totalGlobalMem < SpeculativeOptions::kAutomaticNanoDiskDraftMemory) {
+                        return options;
+                    }
+                }
+            }
+            speculative.backend      = SpeculativeBackend::Mtp;
+            speculative.draft_tokens = SpeculativeOptions::kAutomaticNanoDraftTokens;
+            if (options.expert_residency != ExpertResidency::Device && !speculative.draft_min_p) {
+                speculative.draft_min_p = major == 7 && minor >= 5
+                                              ? SpeculativeOptions::kAutomaticNanoTuringDraftMinP
+                                              : SpeculativeOptions::kAutomaticNanoDraftMinP;
+            }
+            if (speculative.lookup_ngram == 0) {
+                speculative.lookup_ngram = SpeculativeOptions::kAutomaticLookupNgram;
+            }
+        }
+        return options;
+    }
+    if (runtime::is_deepseek_v41_artifact(options.artifact_path)) {
+        // DeepSeek-V4.1 drafts with its DSpark drafter while it serves one request on a Volta or
+        // newer card, its experts on the device or in host memory with the CPU share. 512 tokens
+        // each of code, prose, arithmetic and a file edit, thinking off, the 1017 Coder GSQ-RCO
+        // IQ2_XXS with host experts on an RTX 3090 without its Engram table: five drafts a round
+        // kept through the first below the confidence 0.7 decoded 42.7, 37.3, 53.2 and 47.3 tok/s
+        // greedy against 36.2, 36.1, 44.6 and 35.9 without drafts, and 34.1, 35.4, 47.5 and 46.3
+        // at the release's sampling against 34.8, 37.1, 39.0 and 35.6; the drafter's own floor
+        // 0.5 decoded 42.3, 38.0, 51.8 and 47.9, then 32.2, 35.6, 43.4 and 43.7, and a context
+        // lookup of 8 tokens 35.6, 43.3, 52.8 and 41.8, then 34.7, 37.1, 40.0 and 41.5. With disk
+        // experts the drafter decoded 18.5, 16.7, 24.5 and 19.6 greedy and 15.1, 17.5, 19.6 and
+        // 18.4 sampled against 17.0, 19.8, 29.9 and 20.5, then 19.6, 22.1, 24.5 and 20.8, and
+        // copying every miss (--expert-dma-share 1) it decoded 25% slower than plain decoding on
+        // an RTX 4090 (docs/deepseek-execution.md#the-dspark-drafter): neither drafts. There an RTX
+        // PRO 6000, whose cache kept most host experts, decoded 1.55-1.6 times as fast with the
+        // floor 0.5 (0.7 not measured); device experts keep the drafter's floor.
+        if (options.max_concurrency == 1 && speculative.lookup_ngram == 0 &&
+            options.expert_residency != ExpertResidency::Disk &&
+            options.hybrid_experts.dma_share.value_or(0.0F) < 1.0F &&
+            head_compute_major(options) >= 7 &&
+            artifact::Reader(options.artifact_path).directory().components.contains("dspark")) {
+            speculative.backend = SpeculativeBackend::DSpark;
+            if (options.expert_residency == ExpertResidency::Host) {
+                speculative.draft_confidence = SpeculativeOptions::kAutomaticDSparkHostConfidence;
+            }
+        }
+        return options;
+    }
+    if (!own_family_artifact(options.artifact_path)) {
+        // A Qwen3.5-core artifact drafts while it serves one request on one Volta or newer device,
+        // with the copy proposals --spec mtp and dflash2 give. 512 tokens each of code, prose,
+        // arithmetic and a file edit, thinking off, on an RTX 3090 at its stock 350 W: the 27B
+        // GSQ-RCO IQ3_S decoded 139.0, 134.8, 165.7 and 171.4 tok/s greedy with five DFlash2
+        // drafts against 59.8 each without drafts, 128.3, 103.0, 138.8 and 162.2 with three MTP
+        // drafts, 136.8, 104.4, 159.1 and 141.0 with four DFlash2 drafts and 122.4, 79.7, 161.7 and
+        // 125.6 with seven; at its sampling 137.8, 101.8, 158.9 and 128.9 with five DFlash2
+        // drafts against 60.0-60.2. A sampled text changes with the rounds, so sampled sums vary by
+        // text: four to seven drafts summed 528.8-548.1, three seeds 515.5-543.3 with five drafts
+        // and 541.9-569.2 with six adapting (--adaptive-mtp), whose greedy sum was 585.1 against
+        // 609.5; an adapting round's width follows its timing, so its sampled text also changes
+        // between runs. On Volta and Turing the dense model drafts with
+        // its MTP block: short chats on a Tesla V100 decoded 77.0 tok/s with three MTP drafts and
+        // 65.3 with five DFlash2 drafts, and the TITAN RTX 41.6 with three MTP drafts, 32.5 with
+        // three DFlash2 drafts and 34.8 without drafts (docs/performance-qwen.md). Qwen3.6-35B-A3B
+        // drafts with its MTP block: the groupwise artifact decoded 377.2, 363.3, 398.0 and 473.6
+        // greedy and 380.7, 378.8, 413.5 and 452.5 sampled with three drafts against 218.6-220.3
+        // without drafts and 327.4, 265.4, 443.4 and 439.3, then 342.2, 281.1, 404.5 and 439.7
+        // with seven DFlash drafts; with host experts 265.4, 313.0, 345.5 and 418.1 greedy and
+        // 266.9, 327.2, 358.6 and 399.1 sampled against 191.6-192.7; with disk experts, the file
+        // in the page cache, 184.2, 294.1, 334.6 and 401.7, then 182.2, 305.2, 346.0 and 386.4
+        // against 190.1-192.0.
+        const int major = options.max_concurrency == 1 && options.devices.size() <= 1
+                              ? head_compute_major(options)
+                              : 0;
+        if (major < 7) { return options; }
+        const artifact::Reader reader(options.artifact_path);
+        const auto& components = reader.directory().components;
+        const auto text        = components.find("text");
+        if (text == components.end()) { return options; }
+        const auto& config = text->second.config;
+        // The dense model drafts with its DFlash2 drafter on Ampere and newer, which predicts the
+        // official vocabulary's ids; with a condensed vocabulary, on Volta and Turing, and the MoE,
+        // with the MTP block.
+        const bool dense = config.value("num_experts", std::uint64_t{0}) == 0;
+        const bool official_vocabulary = config.value("vocab_size", std::uint64_t{0}) ==
+                                         models::qwen3_5::kOfficialVocabularyRows;
+        if (dense && official_vocabulary && major >= 8 && components.contains("dflash2")) {
+            speculative.backend      = SpeculativeBackend::DFlash2;
+            speculative.draft_tokens = SpeculativeOptions::kAutomaticDenseDFlash2Tokens;
+        } else if (components.contains("mtp")) {
+            speculative.backend      = SpeculativeBackend::Mtp;
+            speculative.draft_tokens = SpeculativeOptions::kAutomaticDraftTokens;
+        } else {
+            return options;
+        }
+        // The copy proposals that ride along with --spec mtp or dflash2.
+        speculative.ngram_draft_tokens = SpeculativeOptions::kDefaultNgramDraftTokens;
+        return options;
+    }
     const bool flash_next = runtime::is_qwen4_exp_artifact(options.artifact_path);
     if (!flash_next && !runtime::is_gemma4_artifact(options.artifact_path)) { return options; }
     const artifact::Reader reader(options.artifact_path);
     const auto& components = reader.directory().components;
-    const bool latent = flash_next && components.at("text").config.contains("latent_moe");
-    if ((options.expert_residency == ExpertResidency::Device &&
-         !(latent && options.max_concurrency == 1)) ||
+    const auto& text  = components.at("text").config;
+    const bool latent = flash_next && text.contains("latent_moe");
+    const bool a3b    = flash_next && !latent && text.contains("num_experts") &&
+                     text.value("hidden_size", std::int64_t{0}) == 2048;
+    const bool gemma_moe = !flash_next && text.value("enable_moe_block", false);
+    const bool single = options.max_concurrency == 1 && options.devices.size() <= 1;
+    // Qwen4-35B-A3B drafts with up to kMaximumMtpRows requests on one device: the Engine's batch
+    // gate runs plain steps for the counts of requests whose plain steps commit faster.
+    const bool few = options.max_concurrency <= kMaximumMtpRows && options.devices.size() <= 1;
+    const bool device_drafts =
+        (single && gemma_moe) || (few && a3b) || (latent && options.max_concurrency == 1);
+    const bool device = options.expert_residency == ExpertResidency::Device;
+    if ((device && !device_drafts) ||
         (flash_next && options.expert_residency == ExpertResidency::Disk)) {
         return options;
     }
     const bool stages = options.devices.size() > 1 && !options.tensor_parallel;
     // The block drafter keeps a slot for every request; past kMaximumSpeculativeRows requests MTP
-    // drafts instead.
-    if (flash_next && !stages && components.contains("dflash2") &&
+    // drafts instead. Qwen4-35B-A3B keeps its MTP block beside RadixArk's drafter.
+    if (flash_next && !a3b && !stages && components.contains("dflash2") &&
         options.max_concurrency <= kMaximumSpeculativeRows) {
         speculative.backend      = SpeculativeBackend::DFlash2;
         speculative.draft_tokens = SpeculativeOptions::kAutomaticDFlash2Tokens;
@@ -294,13 +586,48 @@ EngineOptions with_family_speculation(EngineOptions options) {
     }
     if (!components.contains("mtp")) { return options; }
     speculative.backend      = SpeculativeBackend::Mtp;
-    speculative.draft_tokens = SpeculativeOptions::kAutomaticDraftTokens;
-    // Flash-Next's chain stops at an unlikely draft, which the round would likely reject, unless
-    // --draft-min-p sets the floor.
-    if (flash_next && !speculative.draft_min_p) {
-        speculative.draft_min_p = SpeculativeOptions::kAutomaticDraftMinP;
+    // The chain stops at an unlikely draft, which the round would likely reject, unless
+    // --draft-min-p sets the floor. A high floor lets it run long where the block is sure (code,
+    // copies) and keeps it short in prose.
+    const bool long_chain    = a3b || gemma_moe;
+    speculative.draft_tokens = long_chain ? SpeculativeOptions::kAutomaticLongDraftTokens
+                                          : SpeculativeOptions::kAutomaticDraftTokens;
+    if ((flash_next || long_chain) && !speculative.draft_min_p) {
+        speculative.draft_min_p = long_chain ? SpeculativeOptions::kAutomaticLongDraftMinP
+                                             : SpeculativeOptions::kAutomaticDraftMinP;
+    }
+    // Qwen4-35B-A3B on one device also verifies a context lookup, up to
+    // kAutomaticLookupDraftTokens: a copy of the context then commits several tokens a round,
+    // where the MTP block's chain stops at its first unlikely draft. With device
+    // experts it does for several requests too, which share the round's columns. Gemma 4 26B-A4B
+    // with device experts does while it serves one request.
+    const bool lookup = single ? a3b || (gemma_moe && device) : few && a3b && device;
+    if (lookup && speculative.lookup_ngram == 0) {
+        speculative.lookup_ngram = SpeculativeOptions::kAutomaticLookupNgram;
     }
     return options;
+}
+
+// The Engine's options: each family's resolution of the request's, then their normalization.
+EngineOptions prepared_engine_options(EngineOptions options) {
+    if (ActionEngine::accepts(options.artifact_path)) {
+        throw std::invalid_argument("this artifact is an action model (DexterPolicy): it answers "
+                                    "observations with cursor rows, not prompts with text, and "
+                                    "runs in a server of its own, ninfer-serve FILE");
+    }
+    if (options.memory_plan) {
+        ContextCacheOptions& cache = options.context_cache;
+        cache.hybrid.persistent_file.clear();
+        cache.disk_kv_path.clear();
+        cache.disk_kv_capacity_bytes = 0;
+        cache.disk_kv_restore        = false;
+        cache.disk_kv_directstorage  = false;
+        options.hybrid_experts.record_profile.clear();
+        options.slot_auto_save.enabled = false;
+    }
+    return runtime::normalize_engine_options(with_family_speculation(with_family_context_cache(
+        with_family_attention(with_family_steering(with_family_vision(with_family_embedding(
+            with_family_kv_host_tier(with_expert_options(std::move(options))))))))));
 }
 
 // One line naming the pairs of devices without peer access: their transfers, a tensor-parallel
@@ -334,6 +661,9 @@ void report_peer_access(const EngineOptions& options, const DeviceContext& devic
 
 DeviceContext initialize_device(const EngineOptions& options) {
     StartupPhaseScope phase(options.startup_observer, StartupPhase::CudaInitialize);
+    runtime::run_beside_gpus(options.diagnostic_observer,
+                             options.devices.empty() ? std::span<const int>(&options.device, 1)
+                                                     : std::span<const int>(options.devices));
     if (options.devices.empty()) {
         DeviceContext device(options.device);
         phase.complete();
@@ -401,6 +731,8 @@ runtime::ResolvedRequestOptions resolve_request_options(const ModelSamplingDefau
     resolved.execution.thinking                = options.execution.thinking;
     resolved.execution.structured_output       = std::move(options.execution.structured_output);
     resolved.execution.bad_words = text::normalize_bad_words(options.execution.bad_words);
+    resolved.execution.banned_scripts =
+        text::normalize_banned_scripts(options.execution.banned_scripts);
     resolved.execution.logprobs                = options.execution.logprobs;
     resolved.execution.readout_tokens          = std::move(options.execution.readout_tokens);
     resolved.execution.speculative_drafting    = options.execution.speculative_drafting;
@@ -557,6 +889,10 @@ std::string slot_model_binding(const EngineOptions& options, const LoadSummary& 
     std::string binding = load.architecture + '\n' + load.model_name + '\n';
     for (const std::string& format : load.weight_formats) { binding += format + ','; }
     binding += '\n' + load.prefill_signature + '\n';
+    if (const auto top = options.hybrid_experts.experts_per_token) {
+        binding += "experts-per-token=" + std::to_string(*top) + '\n';
+        if (options.hybrid_experts.token_alpha) { binding += "token-alpha\n"; }
+    }
     std::error_code size_error;
     const std::uintmax_t size = std::filesystem::file_size(options.artifact_path, size_error);
     binding += size_error ? std::string("?") : std::to_string(size);
@@ -564,31 +900,6 @@ std::string slot_model_binding(const EngineOptions& options, const LoadSummary& 
         binding += "\ncontrol=" + load.control_vectors_digest;
     }
     return binding;
-}
-
-// Write-then-rename, so a torn write never shadows a good snapshot at `path`. The staging name
-// embeds the thread id so concurrent writers of one path never share a temporary file.
-void write_snapshot_file(const std::string& path, const std::vector<std::uint8_t>& bytes) {
-    std::ostringstream staging_name;
-    staging_name << path << ".tmp." << std::this_thread::get_id();
-    const std::string staging = staging_name.str();
-    {
-        std::ofstream file(staging, std::ios::binary | std::ios::trunc);
-        file.write(reinterpret_cast<const char*>(bytes.data()),
-                   static_cast<std::streamsize>(bytes.size()));
-        if (!file.good()) {
-            file.close();
-            (void)std::remove(staging.c_str());
-            throw std::invalid_argument("failed to write session snapshot file");
-        }
-    }
-    std::error_code rename_error;
-    std::filesystem::rename(staging, path, rename_error);
-    if (rename_error) {
-        (void)std::remove(staging.c_str());
-        throw std::invalid_argument("failed to publish session snapshot file: " +
-                                    rename_error.message());
-    }
 }
 
 // Auto-save spills queue at most this many snapshots. Each holds a whole session, several GB for
@@ -610,23 +921,162 @@ public:
     using Gemma4Core = runtime::Gemma4Core;
     // Flint: likewise.
     using FlintCore = runtime::FlintCore;
+    using Mistral5Core = runtime::Mistral5Core;
+    using MuseGlimmerCore = runtime::MuseGlimmerCore;
     using DeepSeekV41Core = runtime::DeepSeekV41Core;
+    using Hy4FlashCore    = runtime::Hy4FlashCore;
     using Inkling2Core    = runtime::Inkling2Core;
     using Core = std::variant<std::monostate, std::unique_ptr<GenerationCore>,
                               std::unique_ptr<HybridGenerationCore>, std::unique_ptr<ScoringCore>,
                               std::unique_ptr<Qwen4ExpCore>, std::unique_ptr<Gemma4Core>,
-                              std::unique_ptr<FlintCore>, std::unique_ptr<DeepSeekV41Core>,
-                              std::unique_ptr<Inkling2Core>>;
+                              std::unique_ptr<FlintCore>, std::unique_ptr<Mistral5Core>, std::unique_ptr<DeepSeekV41Core>,
+                              std::unique_ptr<Hy4FlashCore>, std::unique_ptr<Inkling2Core>,
+                              std::unique_ptr<MuseGlimmerCore>>;
 
     explicit Impl(EngineOptions engine_options)
-        : options(runtime::normalize_engine_options(with_family_speculation(
-              with_family_context_cache(with_family_attention(with_family_steering(
-                  with_family_embedding(with_family_kv_host_tier(
-                      with_expert_disk_reads(std::move(engine_options)))))))))),
+        : options(prepared_engine_options(engine_options)),
           device(initialize_device(options)),
           clock_floor(device.device_ids(), options.gpu_clock_floor_mhz) {
+        if (options.speculative.backend == SpeculativeBackend::DMtp &&
+            !runtime::is_qwen4_exp_artifact(options.artifact_path)) {
+            throw std::invalid_argument("--spec dmtp requires Qwen4-35B-A3B");
+        }
+        if (options.kv_page_budget_mib && !runtime::is_inkling2_artifact(options.artifact_path)) {
+            throw std::invalid_argument("--kv-page-budget requires Inkling 2");
+        }
+        if (options.qsa_indexer_dtype != QsaIndexerDtype::Fp32 &&
+            !runtime::is_qwen4_exp_artifact(options.artifact_path)) {
+            throw std::invalid_argument("--qsa-indexer-dtype requires Qwen4/Flash-Next");
+        }
+        if (options.vision_adaptive_video &&
+            (!options.enable_vision || !runtime::is_qwen4_exp_artifact(options.artifact_path))) {
+            throw std::invalid_argument(
+                "--vision-adaptive-video requires --vision on Qwen4/Flash-Next");
+        }
         report_gpu_clock_floor(options, clock_floor);
         nvtx::ScopedRange load_range(nvtx::Name::EngineLoad, nvtx::Category::Runtime);
+        construct(std::move(engine_options));
+    }
+
+    // The family's instance and core. Where the device refuses the weights, the requests' state,
+    // KV, workspace or graphs, the Engine frees the attempt and loads again without what it put
+    // there by itself:
+    // - The Vision tower (--vision-residency auto) of a family with a core of its own goes to
+    //   pinned host memory.
+    // - The drafter (no --spec, with_family_speculation) goes, with its rounds' buffers.
+    //   Qwen4-35B-A3B at two requests of 524,288 positions with INT8 KV and Vision in overlay on
+    //   an RTX 3090 (24 GB) started with 406 MiB free without its MTP block, whose 0.7 GiB then
+    //   left too little. A Qwen3.5-core artifact's DFlash2 drafter gives way to its MTP block
+    //   first: on an RTX 3090 the 27B GSQ-RCO IQ3_S keeps 124,928 tokens of BF16 KV beside
+    //   DFlash2 (13.4 GiB of weights), 149,120 beside the block (11.6 GiB) and 178,368
+    //   without drafts (10.9 GiB), so a 131,072-token window drafts with the block.
+    void construct(EngineOptions requested) {
+        const SpeculativeOptions asked = requested.speculative;
+        for (;;) {
+            const bool tower = options.enable_vision &&
+                               requested.vision_residency == VisionResidency::Auto &&
+                               options.vision_residency != VisionResidency::Overlay &&
+                               own_family_artifact(options.artifact_path);
+            const bool drafts = options.speculative.automatic &&
+                                options.speculative.backend != SpeculativeBackend::None;
+            if (!tower && !drafts) {
+                construct_family();
+                return;
+            }
+            // The attempt's failed phases end the startup only where the Engine does not load
+            // again: they wait here and reach the observer when the failure is not the device's
+            // memory.
+            const StartupObserver observer = options.startup_observer;
+            const auto failed              = std::make_shared<std::vector<StartupEvent>>();
+            if (observer.callback) {
+                options.startup_observer.callback = [observer, failed](const StartupEvent& event) {
+                    if (event.status == StartupStatus::Failed) {
+                        failed->push_back(event);
+                    } else {
+                        observer.callback(event);
+                    }
+                };
+            }
+            const auto replay = [&] {
+                options.startup_observer = observer;
+                for (const StartupEvent& event : *failed) {
+                    try {
+                        observer.callback(event);
+                    } catch (...) {}
+                }
+            };
+            try {
+                construct_family();
+                options.startup_observer = observer;
+                return;
+            } catch (const DeviceMemoryExhausted& error) {
+                // The load itself may have streamed the tower (construct_qwen4_exp).
+                const bool resident = options.vision_residency != VisionResidency::Overlay;
+                if (!(tower && resident) && !drafts) {
+                    replay();
+                    throw;
+                }
+                release_family();
+                if (tower && resident) {
+                    runtime::publish_diagnostic(
+                        options.diagnostic_observer, DiagnosticLevel::Warning,
+                        "Vision: the tower does not fit the device beside the other weights, the "
+                        "requests' state, KV and workspace (%s); loading again with it in pinned "
+                        "host memory",
+                        error.what());
+                    requested.vision_residency = VisionResidency::Overlay;
+                } else if (options.speculative.backend == SpeculativeBackend::DFlash2 &&
+                           !own_family_artifact(options.artifact_path) &&
+                           artifact::Reader(options.artifact_path)
+                               .directory()
+                               .components.contains("mtp")) {
+                    runtime::publish_diagnostic(
+                        options.diagnostic_observer, DiagnosticLevel::Warning,
+                        "speculation: the DFlash2 drafter chosen without --spec does not fit "
+                        "the device beside the weights, the requests' state, KV and workspace "
+                        "(%s); loading again with the MTP block",
+                        error.what());
+                    requested.speculative.backend      = SpeculativeBackend::Mtp;
+                    requested.speculative.draft_tokens = SpeculativeOptions::kAutomaticDraftTokens;
+                    requested.speculative.ngram_draft_tokens =
+                        SpeculativeOptions::kDefaultNgramDraftTokens;
+                } else {
+                    runtime::publish_diagnostic(
+                        options.diagnostic_observer, DiagnosticLevel::Warning,
+                        "speculation: the drafts chosen without --spec do not fit the device "
+                        "beside the weights, the requests' state, KV and workspace (%s); loading "
+                        "again without drafts",
+                        error.what());
+                    requested.speculative           = asked;
+                    requested.speculative.automatic = false;
+                    // The floor applies only to drafts.
+                    requested.speculative.draft_min_p.reset();
+                }
+            } catch (...) {
+                replay();
+                throw;
+            }
+            options = prepared_engine_options(requested);
+        }
+    }
+
+    // Frees a construction attempt's core and instance, and with them their device memory.
+    void release_family() {
+        core.emplace<std::monostate>();
+        active.reset();
+        flash.reset();
+        gemma.reset();
+        flint.reset();
+        mistral5.reset();
+        muse.reset();
+        deepseek.reset();
+        hy4.reset();
+        inkling.reset();
+        device.synchronize();
+    }
+
+    // The instance and core of the artifact's family under options.
+    void construct_family() {
         if (runtime::is_gemma4_artifact(options.artifact_path)) {
             require_own_core_concurrency(options, "Gemma 4", kMaximumConcurrency);
             auto constructed    = runtime::construct_gemma4(options, device);
@@ -664,6 +1114,40 @@ public:
             finalize_phase.complete();
             return;
         }
+        if (runtime::is_mistral5_artifact(options.artifact_path)) {
+            require_own_core_concurrency(options, "Mistral5", kMaximumConcurrency);
+            auto constructed    = runtime::construct_mistral5(options, device);
+            mistral5               = std::move(constructed.instance);
+            load                = std::move(constructed.load);
+            load.cuda_sync_mode = device.sync_mode();
+            load.driver_model   = driver_model_description();
+            model_metadata      = std::move(constructed.model_metadata);
+            sampling_defaults   = mistral5->frontend.sampling_defaults();
+            options.cuda_graph_mode =
+                runtime::resolved_cuda_graph_mode(mistral5->executor->options().cuda_graphs);
+            StartupPhaseScope finalize_phase(options.startup_observer,
+                                             StartupPhase::EngineFinalize);
+            core = std::make_unique<Mistral5Core>(*mistral5, device, options);
+            finalize_phase.complete();
+            return;
+        }
+        if (runtime::is_muse_glimmer_artifact(options.artifact_path)) {
+            require_own_core_concurrency(options, "Muse Glimmer", kMaximumConcurrency);
+            auto constructed    = runtime::construct_muse_glimmer(options, device);
+            muse                = std::move(constructed.instance);
+            load                = std::move(constructed.load);
+            load.cuda_sync_mode = device.sync_mode();
+            load.driver_model   = driver_model_description();
+            model_metadata      = std::move(constructed.model_metadata);
+            sampling_defaults   = muse->frontend.sampling_defaults();
+            options.cuda_graph_mode =
+                runtime::resolved_cuda_graph_mode(muse->executor->options().cuda_graphs);
+            StartupPhaseScope finalize_phase(options.startup_observer,
+                                             StartupPhase::EngineFinalize);
+            core = std::make_unique<MuseGlimmerCore>(*muse, device, options);
+            finalize_phase.complete();
+            return;
+        }
         if (runtime::is_inkling2_artifact(options.artifact_path)) {
             require_own_core_concurrency(options, "Inkling 2", kMaximumConcurrency);
             auto constructed    = runtime::construct_inkling2(options, device);
@@ -681,9 +1165,26 @@ public:
             finalize_phase.complete();
             return;
         }
+        if (runtime::is_hy4_flash_artifact(options.artifact_path)) {
+            require_own_core_concurrency(options, "Hy4-Flash", kMaximumConcurrency);
+            auto constructed    = runtime::construct_hy4_flash(options, device);
+            hy4                 = std::move(constructed.instance);
+            load                = std::move(constructed.load);
+            load.cuda_sync_mode = device.sync_mode();
+            load.driver_model   = driver_model_description();
+            model_metadata      = std::move(constructed.model_metadata);
+            sampling_defaults   = hy4->frontend.sampling_defaults();
+            options.cuda_graph_mode =
+                runtime::resolved_cuda_graph_mode(hy4->executor->options().cuda_graphs);
+            StartupPhaseScope finalize_phase(options.startup_observer,
+                                             StartupPhase::EngineFinalize);
+            core = std::make_unique<Hy4FlashCore>(*hy4, device, options);
+            finalize_phase.complete();
+            return;
+        }
         if (options.expert_placement != ExpertPlacement::Contiguous) {
             throw std::invalid_argument("--expert-placement applies to the device experts of "
-                                        "Gemma 4, Flint and Inkling 2");
+                                        "Gemma 4, Flint, Hy4-Flash and Inkling 2");
         }
         if (runtime::is_deepseek_v41_artifact(options.artifact_path)) {
             require_own_core_concurrency(options, "DeepSeek-V4.1-Flash", kMaximumConcurrency);
@@ -874,7 +1375,10 @@ public:
                 if constexpr (std::is_same_v<CoreState, std::unique_ptr<Qwen4ExpCore>> ||
                               std::is_same_v<CoreState, std::unique_ptr<Gemma4Core>> ||
                               std::is_same_v<CoreState, std::unique_ptr<FlintCore>> ||
+                              std::is_same_v<CoreState, std::unique_ptr<Mistral5Core>> ||
+                              std::is_same_v<CoreState, std::unique_ptr<MuseGlimmerCore>> ||
                               std::is_same_v<CoreState, std::unique_ptr<DeepSeekV41Core>> ||
+                              std::is_same_v<CoreState, std::unique_ptr<Hy4FlashCore>> ||
                               std::is_same_v<CoreState, std::unique_ptr<Inkling2Core>>) {
                     if (state == nullptr) { throw std::logic_error("Engine core is unavailable"); }
                     f(*state);
@@ -904,8 +1408,11 @@ public:
     // The model's frontend and prompt capacity, whichever family it is.
     [[nodiscard]] const models::qwen3_5::Frontend& frontend() const {
         return gemma      ? gemma->frontend
+               : mistral5 ? mistral5->frontend
+               : muse     ? muse->frontend
                : flint    ? flint->frontend
                : deepseek ? deepseek->frontend
+               : hy4      ? hy4->frontend
                : inkling  ? inkling->frontend
                : flash    ? flash->frontend
                           : active->frontend;
@@ -913,11 +1420,22 @@ public:
 
     [[nodiscard]] std::uint32_t capacity() const {
         return gemma      ? gemma->capacity
+               : mistral5 ? mistral5->capacity
+               : muse     ? muse->capacity
                : flint    ? flint->capacity
                : deepseek ? deepseek->capacity
+               : hy4      ? hy4->capacity
                : inkling  ? inkling->capacity
                : flash    ? flash->capacity
                           : active->capacity;
+    }
+
+    // A request arrived: its devices are in use (core/device_wait.h).
+    void note_use() const {
+        if (options.memory_plan) {
+            throw std::logic_error("a memory plan holds no weights and answers no request");
+        }
+        for (const int id : device.device_ids()) { note_device_use(id); }
     }
 
     EngineOptions options;
@@ -928,7 +1446,10 @@ public:
     std::unique_ptr<runtime::Qwen4ExpInstance> flash;
     std::unique_ptr<runtime::Gemma4Instance> gemma;
     std::unique_ptr<runtime::FlintInstance> flint;
+    std::unique_ptr<runtime::Mistral5Instance> mistral5;
+    std::unique_ptr<runtime::MuseGlimmerInstance> muse;
     std::unique_ptr<runtime::DeepSeekV41Instance> deepseek;
+    std::unique_ptr<runtime::Hy4FlashInstance> hy4;
     std::unique_ptr<runtime::Inkling2Instance> inkling;
     LoadSummary load;
     ModelMetadata model_metadata;
@@ -1049,15 +1570,15 @@ public:
             if (!local || local->usage_bytes <= local->budget_bytes) { continue; }
             const double usage_gib  = static_cast<double>(local->usage_bytes) / double(1ULL << 30);
             const double budget_gib = static_cast<double>(local->budget_bytes) / double(1ULL << 30);
-            const double spill_mib =
+            const double over_budget_mib =
                 static_cast<double>(local->usage_bytes - local->budget_bytes) / double(1ULL << 20);
             runtime::publish_diagnostic(
                 options.diagnostic_observer, DiagnosticLevel::Warning,
                 "device %d (%s) exceeds its WDDM dedicated VRAM budget (%.2f GiB used vs %.2f "
-                "GiB budget; ~%.0f MiB spilled into shared system memory over PCIe): decode and "
+                "GiB budget, %.0f MiB over budget). WDDM may evict allocations. Decode and "
                 "prefill may slow down sharply; reduce --max-context, use a narrower --kv-dtype, "
                 "or move routed experts with --expert-residency host",
-                ctx.device, ctx.props.name, usage_gib, budget_gib, spill_mib);
+                ctx.device, ctx.props.name, usage_gib, budget_gib, over_budget_mib);
         }
     }
 
@@ -1178,6 +1699,7 @@ std::vector<float> Engine::score_tokens(std::vector<TokenId> tokens, std::uint32
     }
     PreparedPrompt prompt      = prepare_tokens(std::move(tokens), false);
     const std::size_t expected = prompt.summary().prompt_tokens - first_target;
+    impl_->note_use();
     const std::shared_ptr<void> clock_floor = impl_->clock_floor.hold();
     std::vector<float> result  = std::visit(
         [&](auto& core) -> std::vector<float> {
@@ -1186,7 +1708,10 @@ std::vector<float> Engine::score_tokens(std::vector<TokenId> tokens, std::uint32
                           std::is_same_v<CoreState, std::unique_ptr<Impl::Qwen4ExpCore>> ||
                           std::is_same_v<CoreState, std::unique_ptr<Impl::Gemma4Core>> ||
                           std::is_same_v<CoreState, std::unique_ptr<Impl::FlintCore>> ||
+                          std::is_same_v<CoreState, std::unique_ptr<Impl::Mistral5Core>> ||
+                          std::is_same_v<CoreState, std::unique_ptr<Impl::MuseGlimmerCore>> ||
                           std::is_same_v<CoreState, std::unique_ptr<Impl::DeepSeekV41Core>> ||
+                          std::is_same_v<CoreState, std::unique_ptr<Impl::Hy4FlashCore>> ||
                           std::is_same_v<CoreState, std::unique_ptr<Impl::Inkling2Core>>) {
                 return core->score(std::move(prompt.impl_->value), first_target);
             } else {
@@ -1316,6 +1841,7 @@ std::vector<GenerationHandle> Engine::submit_group(std::vector<GenerationSubmiss
             } else if constexpr (std::is_same_v<CoreState, std::unique_ptr<Impl::ScoringCore>>) {
                 throw std::logic_error("Engine generation core is unavailable");
             } else {
+                impl_->note_use();
                 // Held before the core can start a request, so its prompt runs at the floor.
                 std::vector<std::shared_ptr<void>> keep_alive;
                 keep_alive.reserve(queued.size());
@@ -1424,6 +1950,7 @@ GenerationHandle Engine::submit_branches(std::vector<GenerationBranch> branches,
     const PromptSummary summary  = split.prefix.summary();
     const double prepare_seconds = split.prefix.preparation_stats().seconds;
     std::shared_ptr<void> held   = impl_;
+    impl_->note_use();
     if (auto clock_floor = impl_->clock_floor.hold()) {
         held = std::make_shared<HeldEngine>(
             HeldEngine{.engine = impl_, .clock_floor = std::move(clock_floor)});
@@ -1456,7 +1983,8 @@ GenerationHandle Engine::submit_branches(std::vector<GenerationBranch> branches,
 bool Engine::runs_branches() const {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
     if (impl_->options.purpose != EnginePurpose::Generation) { return false; }
-    if (impl_->flash || impl_->gemma || impl_->flint || impl_->deepseek || impl_->inkling) {
+    if (impl_->flash || impl_->gemma || impl_->flint || impl_->mistral5 || impl_->muse ||
+        impl_->deepseek || impl_->hy4 || impl_->inkling) {
         return true;
     }
     return impl_->active->program->runs_branched_reads();
@@ -1465,7 +1993,8 @@ bool Engine::runs_branches() const {
 bool Engine::read_endpoints_need_drafting() const {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
     if (impl_->options.purpose != EnginePurpose::Generation || impl_->flash || impl_->gemma ||
-        impl_->flint || impl_->deepseek || impl_->inkling) {
+        impl_->flint || impl_->mistral5 || impl_->muse || impl_->deepseek || impl_->hy4 ||
+        impl_->inkling) {
         return false;
     }
     return impl_->options.speculative.backend != SpeculativeBackend::None;
@@ -1473,7 +2002,8 @@ bool Engine::read_endpoints_need_drafting() const {
 
 std::uint32_t Engine::branch_token_limit() const {
     if (!runs_branches()) { return 0; }
-    if (impl_->flash || impl_->gemma || impl_->flint || impl_->deepseek || impl_->inkling) {
+    if (impl_->flash || impl_->gemma || impl_->flint || impl_->mistral5 || impl_->muse ||
+        impl_->deepseek || impl_->hy4 || impl_->inkling) {
         return std::numeric_limits<std::uint32_t>::max();
     }
     return impl_->active->program->prefill_batch_capacity();
@@ -1494,7 +2024,12 @@ const EngineOptions& Engine::options() const {
 
 LoadSummary Engine::load_summary() const {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
-    return impl_->load;
+    LoadSummary summary = impl_->load;
+    if (const auto top = impl_->options.hybrid_experts.experts_per_token) {
+        summary.prefill_signature += "-k" + std::to_string(*top);
+        if (impl_->options.hybrid_experts.token_alpha) { summary.prefill_signature += "-token-alpha"; }
+    }
+    return summary;
 }
 
 ModelMetadata Engine::model_metadata() const {
@@ -1508,7 +2043,8 @@ std::uint32_t Engine::concurrent_output_budget(const PreparedPrompt& prompt) con
         throw std::logic_error("concurrent_output_budget requires a Generation Engine");
     }
     if (prompt.impl_ == nullptr) { throw std::invalid_argument("PreparedPrompt is empty"); }
-    if (impl_->flash || impl_->gemma || impl_->flint || impl_->deepseek || impl_->inkling) {
+    if (impl_->flash || impl_->gemma || impl_->flint || impl_->mistral5 || impl_->muse ||
+        impl_->deepseek || impl_->hy4 || impl_->inkling) {
         // One sequence at a time: the whole window past the prompt.
         const std::uint32_t prompt_tokens = prompt.impl_->summary.prompt_tokens;
         return prompt_tokens >= impl_->capacity() ? 0U : impl_->capacity() - prompt_tokens + 1U;
@@ -1538,13 +2074,8 @@ SlotSaveResult Engine::save_slot(std::uint32_t slot, const std::string& path,
     SlotSaveResult result;
     if (impl_->with_own_core([&](auto& core) {
             runtime::SessionSlotRecord record = core.save_slot(slot, expected_digest);
-            // The file ends with the records' checksum, which a restore checks first.
-            const std::uint64_t checksum = snapshot_checksum(record.bytes);
-            const auto* tail             = reinterpret_cast<const std::uint8_t*>(&checksum);
-            record.bytes.insert(record.bytes.end(), tail, tail + sizeof(checksum));
-            write_snapshot_file(path, record.bytes);
-            result.tokens         = record.tokens;
-            result.bytes          = record.bytes.size();
+            result.bytes                      = write_snapshot_file(path, record.bytes);
+            result.tokens                     = record.tokens;
             result.session_digest = std::move(record.session_digest);
         })) {
         result.seconds =
@@ -1554,11 +2085,10 @@ SlotSaveResult Engine::save_slot(std::uint32_t slot, const std::string& path,
     auto snapshot = impl_->generation_core().save_slot(
         slot, slot_model_binding(impl_->options, impl_->load), expected_digest, path,
         [&] { impl_->spill_guard.claim(path); });
-    write_snapshot_file(path, snapshot.bytes);
+    result.bytes = write_snapshot_file(path, snapshot.bytes);
     impl_->spill_guard.note_authoritative(path, snapshot.tokens);
 
     result.tokens         = snapshot.tokens;
-    result.bytes          = snapshot.bytes.size();
     result.session_digest = std::move(snapshot.session_digest);
     result.seconds =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
@@ -1570,27 +2100,13 @@ SlotRestoreResult Engine::restore_slot(std::uint32_t slot, const std::string& pa
     const auto started = std::chrono::steady_clock::now();
     std::scoped_lock io(impl_->slot_io_mutex);
     impl_->flush_pending_for_path(path);
-    std::ifstream file(path, std::ios::binary | std::ios::ate);
-    if (!file.is_open()) { throw std::invalid_argument("session snapshot file is unavailable"); }
-    const std::streamsize size = file.tellg();
-    if (size <= 0) { throw std::invalid_argument("session snapshot file is empty"); }
-    std::vector<std::uint8_t> bytes(static_cast<std::size_t>(size));
-    file.seekg(0);
-    file.read(reinterpret_cast<char*>(bytes.data()), size);
-    if (!file.good()) { throw std::invalid_argument("failed to read session snapshot file"); }
-    file.close();
+    // Checked against its checksum before anything is allocated or uploaded.
+    const HostBytes snapshot = read_snapshot_file(path);
 
     SlotRestoreResult result;
-    result.bytes = bytes.size();
+    result.bytes = snapshot_file_bytes(snapshot.size());
     if (impl_->with_own_core([&](auto& core) {
-            std::uint64_t checksum = 0;
-            const std::size_t body = bytes.size() - std::min(bytes.size(), sizeof(checksum));
-            if (body != 0) { std::memcpy(&checksum, bytes.data() + body, sizeof(checksum)); }
-            const std::span<const std::uint8_t> records(bytes.data(), body);
-            if (body == 0 || snapshot_checksum(records) != checksum) {
-                throw std::invalid_argument("session snapshot file is corrupt");
-            }
-            auto [tokens, digest] = core.restore_slot(slot, records);
+            auto [tokens, digest] = core.restore_slot(slot, snapshot.span());
             result.tokens         = tokens;
             result.session_digest = std::move(digest);
         })) {
@@ -1599,8 +2115,7 @@ SlotRestoreResult Engine::restore_slot(std::uint32_t slot, const std::string& pa
         return result;
     }
     auto [tokens, digest] = impl_->generation_core().restore_slot(
-        slot, std::span<const std::uint8_t>(bytes.data(), bytes.size()),
-        slot_model_binding(impl_->options, impl_->load), path,
+        slot, snapshot.span(), slot_model_binding(impl_->options, impl_->load), path,
         [&] { impl_->spill_guard.claim(path); });
     impl_->spill_guard.note_authoritative(path, tokens);
 
@@ -1622,6 +2137,28 @@ std::uint32_t Engine::erase_slot(std::uint32_t slot, const std::string& expected
     return impl_->generation_core().erase_slot(
         slot, expected_digest,
         [&](const std::string& bound_path) { impl_->spill_guard.claim(bound_path); });
+}
+
+void Engine::clear_context_cache() {
+    if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
+    std::scoped_lock io(impl_->slot_io_mutex);
+    if (impl_->with_own_core([](auto& core) { core.clear_context_cache(); })) {
+        impl_->frontend().clear_media_cache();
+        return;
+    }
+    std::visit(
+        [&](auto& core) {
+            using CoreState = std::remove_cvref_t<decltype(core)>;
+            if constexpr (std::is_same_v<CoreState, std::unique_ptr<Impl::GenerationCore>> ||
+                          std::is_same_v<CoreState, std::unique_ptr<Impl::HybridGenerationCore>>) {
+                core->clear_context_cache(
+                    [&](const std::string& path) { impl_->spill_guard.claim(path); });
+            } else {
+                throw std::invalid_argument("a scoring Engine keeps no context cache");
+            }
+        },
+        impl_->core);
+    impl_->frontend().clear_media_cache();
 }
 
 std::vector<SlotState> Engine::slot_states() const {

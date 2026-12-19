@@ -142,7 +142,9 @@ void quantize_matrix_activation(GgmlType type, const __nv_bfloat16* x, int k, in
 
 // Bytes of the stream-k fixup plane the matrix kernel may need for this product on the current
 // device (zero when the tiles divide evenly across the machine).
-[[nodiscard]] std::size_t matrix_fixup_bytes(GgmlType type, int rows, int columns);
+[[nodiscard]] std::size_t matrix_fixup_bytes(GgmlType type, int rows, int columns, int k);
+// Capacity for any supported matrix product on the current device.
+[[nodiscard]] std::size_t matrix_fixup_capacity_bytes();
 
 // out[c * out_column_stride + r] = sum_k W[r, k] x[k, c] in FP32. `k` is a whole number of the
 // kernel's 256-value steps. A matrix whose rows are shorter (row_bytes holds fewer than k values) is
@@ -228,22 +230,16 @@ void moe_keep_experts(const std::int32_t* ids, int pairs, const std::int32_t* he
 // The same with each kept id less `begin`: ids into tables of the device's experts alone.
 void moe_local_experts(const std::int32_t* ids, int pairs, int begin, int end, std::int32_t* out,
                        cudaStream_t stream);
+// Fused local-expert filter + fast vector-only route sort (pairs <= 64, experts = end - begin <=
+// 512): computes bounds, sorted, active, active_count in one 128-thread block without matrix tile
+// scans. Also writes the same per-pair local IDs (or -1) as moe_local_experts.
+MoeRouting moe_local_sort_vector(const std::int32_t* ids, int pairs, int begin, int end,
+                                 std::int32_t* local, void* workspace, cudaStream_t stream);
 void moe_weighted_rows(const float* rows, const std::int32_t* ids, const float* weights, int tokens,
                        int per_token, int row_values, unsigned long long* fixed,
                        cudaStream_t stream);
 void add_fixed_parts(unsigned long long* sums, const unsigned long long* const* parts, int count,
                      std::int64_t n, cudaStream_t stream);
-
-// One projection of every expert: expert e's `rows` rows of `k` values start at experts[e].
-struct MoeTable {
-    const void* const* experts = nullptr; // device array [experts]
-    std::int64_t row_bytes     = 0;
-    int rows                   = 0;
-    int k                      = 0;
-    bool aligned16             = false; // every expert's base pointer is 16-byte aligned
-    // The engine's permission for NVFP4 activations in the matrix products (moe_matrix_fp4).
-    bool a4 = false;
-};
 
 // Where a product over experts puts pair p's row r.
 struct MoeOutput {
@@ -283,14 +279,41 @@ void moe_vector_swiglu(GgmlType type, const MoeTable& gate, const MoeTable& up,
 //
 // A call can be prepared once instead of in every block: moe_decode_prep lists each slot's pairs
 // (records) and quantizes the tokens' inputs, and the up launches quantize the pairs' middles for
-// the down kernel (and list the second stage's slots, whose ids are final only then). Their
-// arguments are in ggml_bridge_args.h.
+// the down kernel (and list the second stage's slots, whose ids are final only then). The down
+// kernel of a prepared call runs one block a multiprocessor, whose warps share the experts' rows
+// evenly. Their arguments are in ggml_bridge_args.h.
 void moe_decode_prep(GgmlType type, const MoeDecodePrepArgs& args, cudaStream_t stream);
 // Whether `type`'s decode kernels read transposed activations (MoeDecodeUpArgs::middle_transposed).
 [[nodiscard]] bool moe_decode_transposed(GgmlType type);
 
 void moe_decode_up(GgmlType type, const MoeDecodeUpArgs& args, int chunk, cudaStream_t stream);
 void moe_decode_down(GgmlType type, const MoeDecodeDownArgs& args, int chunk, cudaStream_t stream);
+
+// The decode kernels over a call of 2 to 8 tokens that a MoeRouting groups by expert, or over the
+// stage of it the routing's active experts are (Gemma 4 26B, Flint): moe_grouped_up writes the
+// middles of their pairs, lists the pairs for moe_grouped_down and, with `quantize`, leaves the
+// middles' vector activation for it; without, the caller fills that activation in between.
+// Middles, activations and sums are moe_vector_swiglu's, quantize_vector_activation's and
+// moe_vector_product's, bit for bit. moe_grouped_supported tells which calls take these kernels: one
+// token's run faster as separate products (Gemma 4 26B decoded 199.2 and 197.5 tok/s instead of 192.0
+// and 191.1 on an RTX 3090, Flint 450.8 instead of 435.6 on an RTX 5090).
+struct MoeGroupedCall {
+    GgmlType gate_up_type{}, down_type{};
+    MoeTable gate, up, down;
+    MoeRouting routing;
+    int tokens = 0, per_token = 0;
+    const void* activation    = nullptr; // the tokens' inputs (quantize_vector_activation)
+    __nv_bfloat16* middle     = nullptr; // [pairs][width]
+    void* middle_activation   = nullptr; // vector_activation_bytes(width, pairs)
+    void* state               = nullptr; // moe_grouped_state_bytes, zeroed once before the first call
+    const float* weights      = nullptr; // [pairs]
+    unsigned long long* fixed = nullptr; // [tokens][k]
+};
+[[nodiscard]] bool moe_grouped_supported(GgmlType gate_up_type, GgmlType down_type, int k, int width,
+                                         int tokens, int per_token, GateActivation gate_activation);
+[[nodiscard]] std::size_t moe_grouped_state_bytes(int per_token, int width);
+void moe_grouped_up(const MoeGroupedCall& call, bool quantize, cudaStream_t stream);
+void moe_grouped_down(const MoeGroupedCall& call, cudaStream_t stream);
 
 // The matrix kernel over the experts a router selected, for products wide enough for its tiles:
 // pair p's FP32 row lands at out[p * table.rows]. The activation holds the pairs' columns in

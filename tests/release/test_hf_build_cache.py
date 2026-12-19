@@ -85,6 +85,16 @@ class CheckpointTests(unittest.TestCase):
     def manifest(self):
         return json.loads(self.bucket.files[CACHE.prefix(self.family, self.ref) + '/snapshot.json'])
 
+    def test_each_cache_transfer_reports_one_short_result(self):
+        with redirect_stdout(io.StringIO()) as output:
+            self.save('example')
+            self.assertEqual(self.restored(), 'example')
+        saved, restored = map(json.loads, output.getvalue().splitlines())
+        self.assertEqual((saved['state'], restored['state']), ('saved', 'restored'))
+        self.assertEqual(saved['bytes'], self.manifest()['bytes'])
+        self.assertEqual(restored['files'], 1)
+        self.assertNotIn('archive', saved)
+
     def test_each_save_replaces_the_previous_snapshot(self):
         for content in ('first', 'second', 'third'):
             self.save(content)
@@ -256,6 +266,43 @@ class CheckpointTests(unittest.TestCase):
                                           over=CACHE.read_baseline(baseline)))
         self.assertEqual((package / 'manifest').read_text(), 'previous and current headers, longer')
 
+    def test_ci_adds_newer_shards_without_replaying_old_or_corrupt_entries(self):
+        manifest = self.source / 'manifest'
+        manifest.write_text('base')
+        # A cache hit made the old copy look newer than the shard's manifest.
+        os.utime(manifest, (2000000000, 2000000000))
+        CACHE.save(self.bucket, self.source, self.family, CACHE.MASTER, source_run='10')
+        for index, run in enumerate(('9', '10', '11', '12')):
+            directory = self.root / str(index)
+            directory.mkdir()
+            (directory / f'object-{index}').write_text('result')
+            if index == 2:
+                (directory / 'manifest').write_text('from cancelled build')
+            family = f'{self.family}-shard-{index}'
+            CACHE.save(self.bucket, directory, family, CACHE.MASTER, source_run=run)
+        bad = next(p for p in self.family_files(family, CACHE.MASTER) if p.endswith('.tar'))
+        self.bucket.write(bad, b'incomplete')
+        before = self.bucket.files.copy()
+        target = self.root / 'reader'
+        CACHE.restore(self.bucket, target, self.family, self.ref, newer_shards=8)
+        self.assertEqual({p.name for p in target.iterdir()}, {'object-2', 'manifest'})
+        self.assertEqual((target / 'manifest').read_text(), 'from cancelled build')
+        self.assertEqual(before, self.bucket.files)
+
+    def test_optional_shard_lookup_failure_keeps_verified_aggregate(self):
+        self.save('complete')
+        paths_info = self.bucket.get_bucket_paths_info
+
+        def lookup(bucket, paths):
+            if any('-shard-' in path for path in paths):
+                raise ConnectionError('transport')
+            return paths_info(bucket, paths)
+
+        target = self.root / 'restored'
+        with patch.object(self.bucket, 'get_bucket_paths_info', lookup):
+            CACHE.restore(self.bucket, target, self.family, self.ref, newer_shards=8)
+        self.assertEqual((target / 'object').read_text(), 'complete')
+
     def test_baseline_leaves_out_the_files_another_snapshot_supplied_unchanged(self):
         # A shard restores the aggregate first: its own snapshot holds only what the shard changed.
         for name, content in (('result', 'object of another shard'), ('manifest', 'headers')):
@@ -281,6 +328,37 @@ class CheckpointTests(unittest.TestCase):
         target = self.root / 'package'
         self.assertTrue(CACHE.restore(self.bucket, target, self.family, self.ref, required=True))
         self.assertEqual(list(target.iterdir()), [])
+
+    def test_only_completed_matching_ci_snapshot_seeds_later_branches(self):
+        family = 'ci-linux-cuda-12.9.2-v1'
+        head = 'a' * 40
+        (self.source / 'test-object').write_text('built')
+        with patch.dict(os.environ, GITHUB_RUN_ID='32'):
+            CACHE.save(self.bucket, self.source, family, self.ref)
+            self.assertFalse(CACHE.promote_ci(self.bucket, family, self.ref, head))
+            CACHE.save(self.bucket, self.source, family, self.ref, completed_head=head)
+            self.assertFalse(CACHE.promote_ci(self.bucket, family, self.ref, 'b' * 40))
+            self.assertTrue(CACHE.promote_ci(self.bucket, family, self.ref, head))
+        target = self.root / 'next-pr'
+        CACHE.restore(self.bucket, target, family, 'refs/heads/another', required=True)
+        self.assertEqual((target / 'test-object').read_text(), 'built')
+        self.assertFalse(CACHE.promote_ci(self.bucket, family, self.ref, head))
+        with self.assertRaises(ValueError):
+            CACHE.promote_ci(self.bucket, 'native-linux-cuda-12.9.2-shared-v1', self.ref, head)
+
+    def test_promotion_rejects_corruption_and_stale_branch(self):
+        family = 'ci-linux-cuda-13.4.3-v1'
+        head = 'c' * 40
+        (self.source / 'test-object').write_text('built')
+        with patch.dict(os.environ, GITHUB_RUN_ID='22'):
+            CACHE.save(self.bucket, self.source, family, self.ref, completed_head=head)
+        archive = next(f for f in self.family_files(family) if f.endswith('.tar'))
+        self.bucket.files[archive] = b'partial'
+        with self.assertRaisesRegex(ValueError, 'checksum'):
+            CACHE.promote_ci(self.bucket, family, self.ref, head)
+        with patch.dict(os.environ, GITHUB_RUN_ID='25'):
+            CACHE.save(self.bucket, self.source, family, CACHE.MASTER)
+        self.assertFalse(CACHE.promote_ci(self.bucket, family, self.ref, head))
 
     def test_extra_ref_adds_a_merged_branch_snapshot_to_master(self):
         manifest = self.source / 'manifest'
@@ -449,8 +527,7 @@ class CacheOwnershipTests(unittest.TestCase):
             CACHE.require_cache_writer('ci-linux-cuda-13.4.3-v1', 'refs/heads/master')
             with patch.dict(os.environ, GITHUB_REF='refs/heads/ci/probe'):
                 CACHE.require_cache_writer('ci-linux-cuda-13.4.3-v1', 'refs/heads/ci/probe')
-            # A pull request's run, also one cancelled by the merge, keeps what it compiled for the
-            # head branch, which master's first CI run of the merge then reads.
+            # A pull request saves its CI objects for its own branch.
             with patch.dict(os.environ, pull):
                 CACHE.require_cache_writer('ci-linux-cuda-13.4.3-v1', 'refs/heads/dev/x')
             for family, ref, override in (
@@ -467,6 +544,18 @@ class CacheOwnershipTests(unittest.TestCase):
                     CACHE.require_cache_writer(family, ref)
         with patch.dict(os.environ, self.env, clear=True), self.assertRaises(ValueError):
             CACHE.require_cache_writer('ci-linux-cuda-13.4.3-v1', 'refs/heads/master')
+
+    def test_master_router_keeps_native_and_ci_families_separate(self):
+        ref = 'refs/heads/master'
+        workflow = 'iamwavecut/ninfer-all/.github/workflows/master.yml@' + ref
+        for job, own, other in [('cuda', 'ci-linux-cuda-test', 'native-linux-cuda-test'),
+                                ('linux', 'native-linux-cuda-test', 'ci-linux-cuda-test')]:
+            with self.subTest(job=job), patch.dict(os.environ, self.env | dict(
+                    GITHUB_WORKFLOW_REF=workflow, GITHUB_EVENT_NAME='push', GITHUB_REF=ref, GITHUB_JOB=job),
+                    clear=True):
+                CACHE.require_cache_writer(own, ref)
+                with self.assertRaises(ValueError):
+                    CACHE.require_cache_writer(other, ref)
 
     def test_native_writers_write_only_their_own_branch(self):
         env = dict(self.env, GITHUB_JOB='linux',

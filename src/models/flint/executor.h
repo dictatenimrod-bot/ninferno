@@ -6,17 +6,19 @@
 // flash attention; decode steps run one token of each of several sequences at once, replayed from
 // a CUDA graph per batch size. Both add each head's learned sink to its softmax denominator.
 //
-// With draft_tokens, verify() runs a sequence's next token (its anchor) and up to draft_tokens
-// proposed tokens after it (a context lookup's or a DSpine drafter's) as decode rows, and commit()
-// keeps the first ones. With a DSpine drafter (ExecutorOptions::dspine) every pass stores the
+// With draft_tokens or lookup_tokens, verify() runs a sequence's next token (its anchor) and up to
+// the wider of them proposed tokens after it (a DSpine drafter's or a context lookup's) as decode
+// rows, and commit() keeps the first ones. With a DSpine drafter (ExecutorOptions::dspine) every pass stores the
 // drafter's taps of the rows it computes, the rows a sequence keeps go into the drafter's context
 // ring (a lane per sequence and one per checkpoint), and draft() proposes.
 
 #include "core/device.h"
+#include "core/device_buffer.h"
 #include "core/expert_disk.h"
 #include "core/tensor.h"
 #include "models/expert_profile.h"
 #include "models/flint/model.h"
+#include "models/score_rows.h"
 #include "ninfer/kv_cache_storage.h"
 
 #include <cuda_runtime.h>
@@ -33,11 +35,14 @@ namespace ninfer::models::flint {
 
 // The device lacks the memory the options need (the caches, or the workspace and CUDA graphs
 // beside them); the message names the amounts.
-struct InsufficientMemory : std::runtime_error {
-    using std::runtime_error::runtime_error;
+struct InsufficientMemory : DeviceMemoryExhausted {
+    using DeviceMemoryExhausted::DeviceMemoryExhausted;
 };
 
 struct ExecutorOptions {
+    // Sequence images start with their whole blocks of positions (core/image_blocks.h), so later
+    // images of a state can share them (--host-cache-sharing).
+    bool image_blocks = false;
     // GGUF NVFP4 routed experts take NVFP4 activations in their matrix products on a device that
     // runs the 120a code (gguf::moe_matrix_fp4); false keeps q8_1 (--nvfp4-w4a16,
     // --nvfp4-w4a8-int).
@@ -46,10 +51,12 @@ struct ExecutorOptions {
     std::uint32_t prefill_chunk = 2048; // prompt tokens per forward()
     std::uint32_t sequences     = 1;
     bool cuda_graphs            = true;
-    // Proposed tokens a verification may carry per sequence after its anchor (0: no
-    // verification); a verification's rows, the anchors and drafts of all its sequences, are at
-    // most 8.
+    // Drafts a DSpine drafter proposes per sequence a round (0: no drafter); a verification's
+    // rows, the anchors and drafts of all its sequences, are at most 8.
     std::uint32_t draft_tokens = 0;
+    // Drafts of a context lookup a verification may carry per sequence (--lookup-draft-tokens, 0:
+    // no lookup). A verification takes the wider of the two.
+    std::uint32_t lookup_tokens = 0;
     // One checkpoint of every sequence's rings (snapshot/restore), allocated with the caches.
     bool checkpoints = true;
     // Drafts with the model's DSpine drafter (Model::dspine(), draft_tokens of them at most).
@@ -145,7 +152,13 @@ public:
     // the bytes the whole block writes. A call of more than prefill_chunk tokens (a span) has its
     // logit rows in its last chunk, and each of its chunks computes the bits it would alone.
     void forward(std::uint32_t sequence, std::span<const std::int32_t> tokens,
-                 std::uint32_t logit_rows);
+                 std::uint32_t logit_rows, std::uint32_t state_at = 0);
+    // Runs `tokens`, of any count the sequence has room for, at its next positions and hands `take`
+    // the logits of the rows from `first_row` on, in order. Where prompt_step() is a span, the
+    // tokens run a span at a time, so that experts kept off the GPU cross the bus once for its
+    // rows; else in chunks of up to kMaxLogitRows.
+    void score(std::uint32_t sequence, std::span<const std::int32_t> tokens, std::size_t first_row,
+               const LogitRows& take);
     // Branches of a prompt in one pass, each continuing the sequence from its position: branch b
     // runs `lengths[b]` of `tokens` (in branch order, at most prefill_chunk in all, at most
     // kMaxLogitRows branches) at the positions after the sequence's, seeing the sequence's keys
@@ -175,6 +188,8 @@ public:
     [[nodiscard]] Tensor logits(std::uint32_t rows) const;
 
     [[nodiscard]] std::uint32_t draft_tokens() const noexcept;
+    // The most drafts a verification takes per sequence: draft_tokens or lookup_tokens, the wider.
+    [[nodiscard]] std::uint32_t verify_tokens() const noexcept;
     // widths[j] tokens of sequence j (its anchor, then its drafts; without widths, tokens.size() /
     // sequences.size() each) at its next positions, as decode rows: logits one column each,
     // sequence by sequence. The positions advance only with commit().
@@ -210,8 +225,14 @@ public:
     // Snapshots, restores and image copies are enqueued on the executor's stream, ordered with
     // the work around them, and the host does not wait for them: device work enqueued later sees
     // them done, and pages are only to be rewritten by later image copies.
+    // The pages before `first_page` hold their bytes already.
     SequenceImage save_image(std::uint32_t sequence, const SequenceSnapshot* at,
-                             std::span<std::byte* const> pages, std::size_t page_bytes);
+                             std::span<std::byte* const> pages, std::size_t page_bytes,
+                             std::size_t first_page = 0);
+    // The bytes at an image's start that every later image of the same state repeats (none
+    // without ExecutorOptions::image_blocks), and ImageFloors::take.
+    [[nodiscard]] std::uint64_t image_stable_bytes(std::uint32_t position) const;
+    std::uint32_t take_image_floor(std::uint32_t sequence);
     // Makes the sequence hold the image's state.
     void load_image(std::uint32_t sequence, const SequenceImage& image,
                     std::span<std::byte* const> pages, std::size_t page_bytes);

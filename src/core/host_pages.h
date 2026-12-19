@@ -23,6 +23,10 @@ public:
     HostPages(const HostPages&)            = delete;
     HostPages& operator=(const HostPages&) = delete;
 
+    // A new block mapped for device reads. Its first touch can write directly because
+    // nobody has filled the pages yet.
+    [[nodiscard]] static std::unique_ptr<HostPages> allocate_mapped(std::size_t bytes);
+
     // Faults in the pages nobody wrote yet, on several threads, keeping what writers put there,
     // then locks and registers them; transfers may treat the block as pinned from then on.
     // `device_mapped` also maps the block into the device address space (see
@@ -41,15 +45,25 @@ public:
                            bool device_mapped = false, std::size_t refusal_headroom = 0,
                            std::size_t floor = 0);
 
+    // Keeps the pages of an unpinned block in physical memory where the host allows, so they are
+    // never paged out: on Linux under RLIMIT_MEMLOCK, raised to its hard limit, and on Windows
+    // within a process working set raised by the block's size. True when every page is locked;
+    // the pages stay usable either way.
+    [[nodiscard]] bool lock() noexcept;
+
     [[nodiscard]] std::byte* data() const noexcept { return data_; }
 
     [[nodiscard]] std::size_t size() const noexcept { return bytes_; }
 
     // Translate a range inside one independently registered part to its device address.
     [[nodiscard]] const std::byte* device_alias(std::size_t offset, std::size_t bytes) const;
+    // Where the registered part that holds `offset` begins.
+    [[nodiscard]] std::size_t registration_begin(std::size_t offset) const;
 
 private:
+    void register_block(bool device_mapped);
     struct RegistrationRange { std::size_t begin, end; };
+    [[nodiscard]] const RegistrationRange& range_at(std::size_t offset) const;
     std::vector<RegistrationRange> ranges_;
     std::byte* data_   = nullptr;
     std::size_t bytes_ = 0;

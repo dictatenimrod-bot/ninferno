@@ -21,6 +21,7 @@
 #include <condition_variable>
 #include <cstring>
 #include <exception>
+#include <future>
 #include <limits>
 #include <mutex>
 #include <new>
@@ -32,8 +33,12 @@
 namespace ninfer::artifact {
 namespace {
 
-constexpr std::size_t kSlotBytes        = 64ULL * 1024 * 1024;
+// Device weights stream through up to four 8 MiB slots with two direct reads in flight. A
+// Samsung 970 EVO (PCIe 3.0) read 0.6-1.0 GiB/s with 64 MiB slots and four or two reads in flight,
+// and 3.2 GiB/s, its rated sequential read, with this shape.
+constexpr std::size_t kSlotBytes        = 8ULL * 1024 * 1024;
 constexpr std::size_t kMaximumSlotCount = 4;
+constexpr std::size_t kReadsInFlight    = 2;
 
 void check_cuda(cudaError_t status, const char* operation) {
     if (status != cudaSuccess) {
@@ -103,6 +108,11 @@ struct CopyRange {
     std::uint64_t begin    = 0;
     std::uint64_t end      = 0;
     std::byte* destination = nullptr;
+};
+
+struct ZeroRange {
+    std::byte* destination = nullptr;
+    std::uint64_t bytes = 0;
 };
 
 // Binds a pipeline rank for a scope, and does nothing at all for the primary one: rank 0 is
@@ -218,8 +228,9 @@ std::uint64_t read_host_bytes(const Reader& reader, std::span<const HostReadTarg
                               StartupPhaseScope& phase, std::uint64_t total) {
     std::vector<CopyRange> ranges;
     std::uint64_t expected = 0;
+    std::vector<ReadSegment> segments;
     for (const auto& target : targets) {
-        for (const auto& segment : reader.segments(target.offset, target.bytes)) {
+        for (const auto& segment : reader.segments(target.offset, target.bytes, segments)) {
             ranges.push_back({segment.file_index, segment.file_offset,
                               checked_add(segment.file_offset, segment.bytes, "host range"),
                               target.destination + segment.destination_offset});
@@ -439,8 +450,10 @@ UploadTotals upload_device_bytes(const Reader& reader, std::span<const DevicePla
     UploadTotals totals;
     const std::size_t rank_count = bases.size();
     std::vector<std::vector<CopyRange>> ranges_by_rank(rank_count);
+    std::vector<std::vector<ZeroRange>> zeroes_by_rank(rank_count);
     std::vector<const DevicePlacement*> transcoded;
     std::vector<const DevicePlacement*> rebased;
+    std::vector<ReadSegment> segments;
     // Bytes of selected pieces that no run fills: the alignment between a small piece's planes,
     // zeroed instead of uploaded.
     std::uint64_t zeroed = 0;
@@ -450,9 +463,8 @@ UploadTotals upload_device_bytes(const Reader& reader, std::span<const DevicePla
         }
         std::byte* const destination = bases[placement.rank] + placement.offset;
         if (placement.tail != 0) {
-            const ScopedRank bound(device, placement.rank);
-            check_cuda(ninfer::fill_and_wait(destination + placement.bytes, 0, placement.tail),
-                       "zero a device tail");
+            zeroes_by_rank[placement.rank].push_back(
+                {destination + placement.bytes, placement.tail});
         }
         if (placement.transcode) {
             transcoded.push_back(&placement);
@@ -470,14 +482,13 @@ UploadTotals upload_device_bytes(const Reader& reader, std::span<const DevicePla
                 covered = checked_add(covered, run.bytes, "selected bytes");
             }
             if (covered < placement.bytes) {
-                const ScopedRank bound(device, placement.rank);
-                check_cuda(ninfer::fill_and_wait(destination, 0, placement.bytes),
-                           "zero a selected piece");
+                zeroes_by_rank[placement.rank].push_back({destination, placement.bytes});
                 zeroed = checked_add(zeroed, placement.bytes - covered, "zeroed bytes");
             }
             for (const SelectedRun& run : runs) {
-                for (const auto& segment : reader.segments(
-                         checked_add(descriptor.offset, run.source, "selected run"), run.bytes)) {
+                for (const auto& segment :
+                     reader.segments(checked_add(descriptor.offset, run.source, "selected run"),
+                                     run.bytes, segments)) {
                     ranges_by_rank[placement.rank].push_back(
                         {segment.file_index, segment.file_offset,
                          checked_add(segment.file_offset, segment.bytes, "copy range"),
@@ -487,7 +498,7 @@ UploadTotals upload_device_bytes(const Reader& reader, std::span<const DevicePla
             continue;
         }
         const auto& descriptor = reader.directory().tensor(placement.object);
-        for (const auto& segment : reader.segments(descriptor.offset, descriptor.bytes)) {
+        for (const auto& segment : reader.segments(descriptor.offset, descriptor.bytes, segments)) {
             ranges_by_rank[placement.rank].push_back(
                 {segment.file_index, segment.file_offset,
                  checked_add(segment.file_offset, segment.bytes, "copy range"),
@@ -542,10 +553,24 @@ UploadTotals upload_device_bytes(const Reader& reader, std::span<const DevicePla
     // the original single pass, on the original stream, with the original slot pool.
     for (std::size_t rank = 0; rank < rank_count; ++rank) {
         auto& ranges = ranges_by_rank[rank];
-        if (ranges.empty()) { continue; }
-        uploaded_any = true;
+        if (ranges.empty() && zeroes_by_rank[rank].empty()) { continue; }
         const ScopedRank bound(device, rank);
         const cudaStream_t transfer_stream       = device.transfer_stream_for_rank(rank);
+        std::vector<std::unique_ptr<Slot>> slots;
+        // Drain before the staging slots are destroyed, including allocation/error exits.
+        TransferCompletion completion{transfer_stream};
+        // A default-stream memset has no ordering with this nonblocking upload stream. Under
+        // load it can execute after the H2D and erase selected weight bytes. Both operations
+        // belong to the rank's upload queue, including a rank that only needs a zero tail.
+        for (const ZeroRange& range : zeroes_by_rank[rank]) {
+            check_cuda(cudaMemsetAsync(range.destination, 0, range.bytes, transfer_stream),
+                       "zero device upload padding");
+        }
+        if (ranges.empty()) {
+            completion.finish();
+            continue;
+        }
+        uploaded_any = true;
         const std::vector<RepeatedRange> repeats = take_repeated_ranges(ranges);
         const std::vector<ReadSpan> spans        = direct_spans(ranges);
         std::uint64_t aligned_bytes              = 0;
@@ -559,7 +584,6 @@ UploadTotals upload_device_bytes(const Reader& reader, std::span<const DevicePla
             static_cast<std::size_t>(std::min<std::uint64_t>(kSlotBytes, aligned_bytes));
         const auto slot_count = static_cast<std::size_t>(
             std::min<std::uint64_t>(kMaximumSlotCount, 1 + (aligned_bytes - 1) / slot_bytes));
-        std::vector<std::unique_ptr<Slot>> slots;
         // Passes run one after another and free their slots in between, so the process high-water
         // mark is the largest pass, not their sum.
         totals.peak_staging_bytes =
@@ -570,20 +594,43 @@ UploadTotals upload_device_bytes(const Reader& reader, std::span<const DevicePla
             slots.push_back(std::make_unique<Slot>(slot_bytes));
         }
         pin_phase.complete();
-        TransferCompletion completion{transfer_stream};
+        // A slot goes from disk to the transfer stream and back to disk. Only the owner
+        // waits for CUDA events. A reader writes the aligned buffer while the previous
+        // slot uploads. Drain all reads before releasing the slots, even on an error.
+        std::vector<std::future<std::size_t>> reads(slot_count);
         std::size_t next_slot  = 0;
         std::size_t next_range = 0;
         LineBatch lines;
         for (const auto& span : spans) {
+            const auto request_at = [&](std::uint64_t at) {
+                return static_cast<std::size_t>(std::min<std::uint64_t>(
+                    slot_bytes, align_up(span.end - at, kPayloadAlignment, "direct block bytes")));
+            };
+            const bool parallel = span.end - span.begin > slot_bytes;
+            auto ahead = span.begin;
+            std::size_t issue = next_slot;
             for (auto source = span.begin; source < span.end; source += slot_bytes) {
-                auto& slot = *slots[next_slot++ % slot_count];
-                slot.wait();
-                lines.begin(slot, slot_bytes);
+                while (parallel && ahead < span.end &&
+                       issue - next_slot < std::min(slot_count, kReadsInFlight)) {
+                    const auto index = issue++ % slot_count;
+                    auto& slot       = *slots[index];
+                    slot.wait();
+                    reads[index] = std::async(
+                        [&reader, file = span.file, at = ahead, destination = slot.data(),
+                         bytes = request_at(ahead)] {
+                            return reader.read_direct(file, at, {destination, bytes});
+                        });
+                    ahead += slot_bytes;
+                }
+                const auto index     = next_slot++ % slot_count;
+                auto& slot           = *slots[index];
                 const auto remaining = span.end - source;
-                const auto request   = static_cast<std::size_t>(std::min<std::uint64_t>(
-                    slot_bytes, align_up(remaining, kPayloadAlignment, "direct block bytes")));
-                const auto received  = reader.read_direct(
-                    span.file, source, {slot.data(), request});
+                const auto request   = request_at(source);
+                if (!parallel) { slot.wait(); }
+                lines.begin(slot, slot_bytes);
+                const auto received = parallel
+                                          ? reads[index].get()
+                                          : reader.read_direct(span.file, source, {slot.data(), request});
                 if (received < std::min<std::uint64_t>(request, remaining)) {
                     throw ArtifactError("direct read ended before the required payload");
                 }
@@ -683,27 +730,54 @@ UploadTotals upload_device_objects(const Reader& reader,
     return totals;
 }
 
+// Zeros every rank's weight arena instead of uploading to it (WeightValues::Zero).
+UploadTotals clear_device_objects(const MaterializationPlan& plan,
+                                  std::span<std::byte* const> bases, DeviceContext& device,
+                                  StartupPhaseScope& phase, std::uint64_t done) {
+    for (std::size_t rank = 0; rank < bases.size(); ++rank) {
+        if (!bases[rank]) { continue; }
+        const ScopedRank bound(device, rank);
+        check_cuda(cudaMemset(bases[rank], 0, static_cast<std::size_t>(plan.device_capacity(rank))),
+                   "zero the weight arena");
+        check_cuda(ninfer::wait_for_device(), "finish zeroing the weight arena");
+    }
+    phase.complete(done, done);
+    return {};
+}
+
 // Where the pinned block holds each placement it keeps: every placement that must be pinned at its
 // plan offset, then the Residency::PinnedOrFiles ones in order while they fit the memory the host
 // has available and MaterializeOptions::files_after_bytes, or without that cap, on Windows and
 // WSL2, what the host can still pin for the device less kPinnedHeadroomBytes for what later
 // startup pins: an explicit cap replaces that estimate. The latter lie in parts of at least
 // kPinPartBytes, each starting on a page of its own, so each registers apart and the first part
-// the host refuses ends the block without splitting an object.
+// the host refuses ends the block without splitting an object. When they do not all fit and the plan
+// names pieces of them (MaterializationPlan::pinned_pieces), the block takes the leading pieces that
+// fit instead, in the order they are stored: neighbours stay neighbours, read and copied as one run.
 struct PinnedLayout {
+    struct Piece {
+        PinnedPiece piece;
+        std::uint64_t offset = 0;
+    };
     std::vector<std::uint64_t> offsets;  // the kept placements', the plan's leading ones
+    std::vector<Piece> pieces;           // by object, then by begin
     std::vector<std::size_t> part_ends;  // every part's end, the required prefix's first
     std::uint64_t required_end = 0, end = 0;
     bool fallback = false; // some placement may stay in the files
     PinnedBlockEnd ended_by  = PinnedBlockEnd::Complete;
     std::uint64_t limit_bytes = 0; // the memory figure that ended it
+    // What the locked block holds (whole objects as pieces from 0), by object, then by begin, at
+    // offsets in that block; its end.
+    std::vector<Piece> locked;
+    std::uint64_t locked_end = 0;
 };
 
 constexpr std::uint64_t kPinPartBytes = 1ULL << 30;
 constexpr std::uint64_t kPinPage      = 64ULL << 10; // a multiple of every host page size
+constexpr std::uint64_t kPieceAlign   = 64;          // a cache line
 
-PinnedLayout lay_out_pinned(const Reader& reader, const MaterializationPlan& plan,
-                            const MaterializeOptions& options, const DeviceContext& device) {
+PinnedLayout lay_out_pinned_block(const Reader& reader, const MaterializationPlan& plan,
+                                  const MaterializeOptions& options, const DeviceContext& device) {
     PinnedLayout out;
     std::uint64_t previous_end = 0;
     std::vector<bool> placed(plan.object_count + plan.selected_count, false);
@@ -738,7 +812,7 @@ PinnedLayout lay_out_pinned(const Reader& reader, const MaterializationPlan& pla
     const auto available          = available_host_memory_bytes();
     const auto pinnable           = options.files_after_bytes
                                         ? std::nullopt
-                                        : pinnable_host_memory_bytes(device.props.luid);
+                                        : pinnable_host_memory_bytes(device);
     const std::uint64_t pinnable_limit =
         !pinnable                          ? kNone
         : *pinnable > kPinnedHeadroomBytes ? *pinnable - kPinnedHeadroomBytes
@@ -747,38 +821,134 @@ PinnedLayout lay_out_pinned(const Reader& reader, const MaterializationPlan& pla
     const std::uint64_t limit = std::min(available.value_or(kNone), pinnable_limit);
     const std::uint64_t budget =
         options.files_after_bytes.value_or(std::numeric_limits<std::uint64_t>::max());
-    // Each part closes where the next one starts, so its registration covers the padding.
-    std::uint64_t cursor = out.required_end, part_start = 0, taken = 0;
-    bool new_part = true;
+    // Lays `count` runs out behind the required prefix, as many as fit. Each part closes where the
+    // next one starts, so its registration covers the padding.
+    const auto fill = [&](std::size_t count, const auto& run, std::vector<std::uint64_t>& offsets) {
+        std::uint64_t cursor = out.required_end, part_start = 0, taken = 0;
+        bool new_part = true;
+        out.part_ends.clear();
+        for (std::size_t i = 0; i < count; ++i) {
+            const auto [bytes, alignment] = run(i);
+            const std::uint64_t at =
+                align_up(new_part ? align_up(cursor, kPinPage, "pinned Host offset") : cursor,
+                         alignment, "pinned Host offset");
+            const std::uint64_t end = checked_add(at, bytes, "pinned Host capacity");
+            if (end > limit) {
+                out.ended_by =
+                    pinnable_ends ? PinnedBlockEnd::Pinnable : PinnedBlockEnd::Available;
+                out.limit_bytes = pinnable_ends ? *pinnable : *available;
+                break;
+            }
+            if (bytes > budget - taken) {
+                out.ended_by = PinnedBlockEnd::Cap;
+                break;
+            }
+            if (new_part) {
+                if (cursor > 0) { out.part_ends.push_back(at); }
+                part_start = at;
+                new_part   = false;
+            }
+            offsets.push_back(at);
+            taken += bytes;
+            cursor   = end;
+            new_part = cursor - part_start >= kPinPartBytes;
+        }
+        if (cursor > 0 && (out.part_ends.empty() || out.part_ends.back() < cursor)) {
+            out.part_ends.push_back(cursor);
+        }
+        out.end = cursor;
+    };
+    fill(
+        plan.pinned_objects.size() - first_fallback,
+        [&](std::size_t i) {
+            const auto& placement = plan.pinned_objects[first_fallback + i];
+            return std::pair(placement.bytes, placement.alignment);
+        },
+        out.offsets);
+    if (out.ended_by == PinnedBlockEnd::Complete || plan.pinned_pieces.empty()) { return out; }
+    std::vector<bool> fallback(plan.object_count, false);
     for (std::size_t i = first_fallback; i < plan.pinned_objects.size(); ++i) {
-        const auto& placement = plan.pinned_objects[i];
+        fallback[plan.pinned_objects[i].object.index] = true;
+    }
+    for (const auto& piece : plan.pinned_pieces) {
+        if (piece.object.index >= fallback.size() || !fallback[piece.object.index]) {
+            throw ArtifactError("a pinned piece belongs to no object that may stay in the files");
+        }
+        const std::uint64_t whole = reader.geometry(piece.object).bytes;
+        if (piece.bytes == 0 || piece.begin > whole || piece.bytes > whole - piece.begin) {
+            throw ArtifactError("a pinned piece lies outside its object");
+        }
+    }
+    out.offsets.resize(first_fallback);
+    out.ended_by    = PinnedBlockEnd::Complete;
+    out.limit_bytes = 0;
+    std::vector<std::uint64_t> offsets;
+    fill(
+        plan.pinned_pieces.size(),
+        [&](std::size_t i) { return std::pair(plan.pinned_pieces[i].bytes, kPieceAlign); }, offsets);
+    std::vector<PinnedPiece> kept(plan.pinned_pieces.begin(),
+                                  plan.pinned_pieces.begin() + std::ptrdiff_t(offsets.size()));
+    std::sort(kept.begin(), kept.end(), [](const PinnedPiece& a, const PinnedPiece& b) {
+        return std::pair(a.object.index, a.begin) < std::pair(b.object.index, b.begin);
+    });
+    offsets.clear();
+    fill(
+        kept.size(),
+        [&](std::size_t i) {
+            const bool follows = i > 0 && kept[i - 1].object == kept[i].object &&
+                                 kept[i - 1].begin + kept[i - 1].bytes == kept[i].begin;
+            return std::pair(kept[i].bytes, follows ? std::uint64_t{1} : kPieceAlign);
+        },
+        offsets);
+    for (std::size_t i = 0; i < offsets.size(); ++i) { out.pieces.push_back({kept[i], offsets[i]}); }
+    return out;
+}
+
+// The pinned block (lay_out_pinned_block), then the locked block: the placements or pieces the
+// pinned one leaves, in the same order, while they fit MaterializeOptions::locked_after_bytes and
+// the host's available memory past the pinned block less kLockedHeadroomBytes. Its pieces lie in
+// the order they are stored, neighbours next to each other.
+PinnedLayout lay_out_pinned(const Reader& reader, const MaterializationPlan& plan,
+                            const MaterializeOptions& options, const DeviceContext& device) {
+    PinnedLayout out = lay_out_pinned_block(reader, plan, options, device);
+    if (!out.fallback || out.ended_by == PinnedBlockEnd::Complete) { return out; }
+    std::vector<PinnedPiece> rest;
+    if (plan.pinned_pieces.empty()) {
+        for (std::size_t i = out.offsets.size(); i < plan.pinned_objects.size(); ++i) {
+            rest.push_back({plan.pinned_objects[i].object, 0, plan.pinned_objects[i].bytes});
+        }
+    } else {
+        rest.assign(plan.pinned_pieces.begin() + std::ptrdiff_t(out.pieces.size()),
+                    plan.pinned_pieces.end());
+    }
+    constexpr std::uint64_t kNone = std::numeric_limits<std::uint64_t>::max();
+    const auto available          = available_host_memory_bytes();
+    const std::uint64_t room =
+        available && *available > out.end && *available - out.end > kLockedHeadroomBytes
+            ? *available - out.end - kLockedHeadroomBytes
+            : 0;
+    const std::uint64_t budget = std::min(room, options.locked_after_bytes.value_or(kNone));
+    std::uint64_t taken = 0;
+    std::size_t count   = 0;
+    for (; count < rest.size(); ++count) {
+        const std::uint64_t bytes = rest[count].bytes + kPieceAlign;
+        if (bytes > budget - taken) { break; }
+        taken += bytes;
+    }
+    rest.resize(count);
+    std::sort(rest.begin(), rest.end(), [](const PinnedPiece& a, const PinnedPiece& b) {
+        return std::pair(a.object.index, a.begin) < std::pair(b.object.index, b.begin);
+    });
+    std::uint64_t cursor = 0;
+    for (std::size_t i = 0; i < rest.size(); ++i) {
+        const bool follows = i > 0 && rest[i - 1].object == rest[i].object &&
+                             rest[i - 1].begin + rest[i - 1].bytes == rest[i].begin;
         const std::uint64_t at =
-            align_up(new_part ? align_up(cursor, kPinPage, "pinned Host offset") : cursor,
-                     placement.alignment, "pinned Host offset");
-        const std::uint64_t end = checked_add(at, placement.bytes, "pinned Host capacity");
-        if (end > limit) {
-            out.ended_by    = pinnable_ends ? PinnedBlockEnd::Pinnable : PinnedBlockEnd::Available;
-            out.limit_bytes = pinnable_ends ? *pinnable : *available;
-            break;
-        }
-        if (placement.bytes > budget - taken) {
-            out.ended_by = PinnedBlockEnd::Cap;
-            break;
-        }
-        if (new_part) {
-            if (cursor > 0) { out.part_ends.push_back(at); }
-            part_start = at;
-            new_part   = false;
-        }
-        out.offsets.push_back(at);
-        taken += placement.bytes;
-        cursor   = end;
-        new_part = cursor - part_start >= kPinPartBytes;
+            follows ? cursor : align_up(cursor, kPieceAlign, "locked Host offset");
+        out.locked.push_back({rest[i], at});
+        cursor = checked_add(at, rest[i].bytes, "locked Host capacity");
     }
-    if (cursor > 0 && (out.part_ends.empty() || out.part_ends.back() < cursor)) {
-        out.part_ends.push_back(cursor);
-    }
-    out.end = cursor;
+    out.locked_end = cursor;
     return out;
 }
 
@@ -818,6 +988,38 @@ bool MaterializedArtifact::pinned(ObjectHandle handle) const noexcept {
     return handle.index < objects_.size() && objects_[handle.index].pinned.has_value();
 }
 
+const std::byte* MaterializedArtifact::pinned_bytes(ObjectHandle handle, std::uint64_t begin,
+                                                    std::uint64_t bytes) const noexcept {
+    if (pinned(handle)) {
+        const WeightParent& parent = *objects_[handle.index].pinned;
+        const std::uint64_t whole  = parent.geometry.bytes;
+        return begin <= whole && bytes <= whole - begin
+                   ? parent.data + begin
+                   : nullptr;
+    }
+    return held_at(held_pieces_, handle, begin, bytes);
+}
+
+const std::byte* MaterializedArtifact::locked_bytes(ObjectHandle handle, std::uint64_t begin,
+                                                    std::uint64_t bytes) const noexcept {
+    return held_at(locked_pieces_, handle, begin, bytes);
+}
+
+const std::byte* MaterializedArtifact::held_at(const std::vector<HeldPiece>& pieces,
+                                               ObjectHandle handle, std::uint64_t begin,
+                                               std::uint64_t bytes) noexcept {
+    const auto after = std::upper_bound(
+        pieces.begin(), pieces.end(), std::pair(handle.index, begin),
+        [](const auto& place, const HeldPiece& held) {
+            return place < std::pair(held.piece.object.index, held.piece.begin);
+        });
+    if (after == pieces.begin()) { return nullptr; }
+    const auto& [piece, data] = *std::prev(after);
+    const bool held = piece.object.index == handle.index && begin - piece.begin <= piece.bytes &&
+                      bytes <= piece.bytes - (begin - piece.begin);
+    return held ? data + (begin - piece.begin) : nullptr;
+}
+
 const WeightParent& MaterializedArtifact::mapped_parent(ObjectHandle handle) const {
     if (handle.index >= objects_.size() || !objects_[handle.index].mapped) {
         throw ArtifactError("object has no mapped Host weight backing");
@@ -838,6 +1040,15 @@ const void* MaterializedArtifact::pinned_device_alias(const void* data, std::siz
     return pinned_->device_alias(static_cast<std::size_t>(addr - base), bytes);
 }
 
+const std::byte* MaterializedArtifact::pinned_registration(const void* data) const {
+    const std::byte* const base = pinned_ ? pinned_->data() : nullptr;
+    const auto* const at        = static_cast<const std::byte*>(data);
+    if (!base || std::less<>{}(at, base) || !std::less<>{}(at, base + pinned_->size())) {
+        return nullptr;
+    }
+    return base + pinned_->registration_begin(static_cast<std::size_t>(at - base));
+}
+
 namespace {
 
 // A device's weights did not get their memory. When the device has less free memory than they
@@ -849,10 +1060,10 @@ namespace {
         (void)cudaGetLastError();
         throw;
     }
-    throw ArtifactError("the weights need " + std::to_string(needed >> 20) + " MiB on device " +
-                        std::to_string(device) + ", which has " + std::to_string(free >> 20) +
-                        " MiB free (" + error.what() + ")" +
-                        (hint.empty() ? std::string() : "; " + hint));
+    throw DeviceWeightShortage("the weights need " + std::to_string(needed >> 20) +
+                               " MiB on device " + std::to_string(device) + ", which has " +
+                               std::to_string(free >> 20) + " MiB free (" + error.what() + ")" +
+                               (hint.empty() ? std::string() : "; " + hint));
 }
 
 } // namespace
@@ -866,19 +1077,44 @@ MaterializedArtifact materialize(const Reader& reader, MaterializationPlan&& pla
     }
     const StartupObserver no_observer;
     const auto& observer = startup_observer ? *startup_observer : no_observer;
+    // The weights stay zero: the device arenas are cleared and the pinned and mapped blocks keep
+    // the zero pages the system gave them. Host objects are read, as code on the host may check
+    // them.
+    const bool zeroed    = reader.weights() == WeightValues::Zero;
     std::uint64_t total  = 0;
-    for (const auto& placement : plan.device_objects) {
-        total = checked_add(total, placement.bytes, "device payload bytes");
+    if (!zeroed) {
+        for (const auto& placement : plan.device_objects) {
+            total = checked_add(total, placement.bytes, "device payload bytes");
+        }
     }
     // The objects kept on the host (the pinned block's, and Host objects nobody has read yet) are
     // read first and count toward the same progress.
     std::uint64_t host_total = 0;
-    const PinnedLayout pinned_layout = lay_out_pinned(reader, plan, options, device);
-    for (std::size_t i = 0; i < pinned_layout.offsets.size(); ++i) {
-        host_total = checked_add(host_total, plan.pinned_objects[i].bytes, "pinned payload bytes");
+    PinnedLayout pinned_layout = lay_out_pinned(reader, plan, options, device);
+    // A locked block the host cannot commit leaves its pieces in the files.
+    std::unique_ptr<HostPages> locked;
+    if (pinned_layout.locked_end > 0) {
+        try {
+            locked = std::make_unique<HostPages>(static_cast<std::size_t>(pinned_layout.locked_end));
+        } catch (const std::exception&) {
+            pinned_layout.locked.clear();
+            pinned_layout.locked_end = 0;
+        }
     }
-    for (const auto& placement : plan.mapped_objects) {
-        host_total = checked_add(host_total, placement.bytes, "mapped payload bytes");
+    if (!zeroed) {
+        for (const auto& held : pinned_layout.locked) {
+            host_total = checked_add(host_total, held.piece.bytes, "locked payload bytes");
+        }
+        for (std::size_t i = 0; i < pinned_layout.offsets.size(); ++i) {
+            host_total =
+                checked_add(host_total, plan.pinned_objects[i].bytes, "pinned payload bytes");
+        }
+        for (const auto& held : pinned_layout.pieces) {
+            host_total = checked_add(host_total, held.piece.bytes, "pinned payload bytes");
+        }
+        for (const auto& placement : plan.mapped_objects) {
+            host_total = checked_add(host_total, placement.bytes, "mapped payload bytes");
+        }
     }
     for (const auto& placement : plan.host_objects) {
         if (placement.data.empty()) {
@@ -946,6 +1182,11 @@ MaterializedArtifact materialize(const Reader& reader, MaterializationPlan&& pla
         out.stats_.device_capacity_by_rank.push_back(capacity);
     }
     std::vector<HostReadTarget> host_reads;
+    // A block's bytes where they were read; zeroed ones hold no divisor, which then comes from the
+    // file.
+    const auto read_bytes_of = [&](std::span<const std::byte> block) {
+        return zeroed ? std::span<const std::byte>{} : block;
+    };
     // The pinned and the mapped block are laid out alike: ascending, aligned, non-overlapping
     // placements of whole stored objects, read straight into the block.
     const auto host_block = [&](std::span<const PinnedPlacement> placements,
@@ -968,6 +1209,7 @@ MaterializedArtifact materialize(const Reader& reader, MaterializationPlan&& pla
             }
             placed[placement.object.index] = true;
             previous_end                   = placement.offset + placement.bytes;
+            if (zeroed) { continue; }
             host_reads.push_back({reader.directory().tensor(placement.object).offset,
                                   placement.bytes, pages->data() + placement.offset});
         }
@@ -978,11 +1220,25 @@ MaterializedArtifact materialize(const Reader& reader, MaterializationPlan&& pla
             throw ArtifactError("pinned Host backing exceeds size_t");
         }
         out.pinned_ = std::make_unique<HostPages>(static_cast<std::size_t>(pinned_layout.end));
-        for (std::size_t i = 0; i < pinned_layout.offsets.size(); ++i) {
+        const std::size_t whole = zeroed ? 0 : pinned_layout.offsets.size();
+        for (std::size_t i = 0; i < whole; ++i) {
             const auto& placement = plan.pinned_objects[i];
             host_reads.push_back({reader.directory().tensor(placement.object).offset,
                                   placement.bytes, out.pinned_->data() + pinned_layout.offsets[i]});
         }
+        for (const auto& [piece, offset] : pinned_layout.pieces) {
+            if (zeroed) { break; }
+            host_reads.push_back(
+                {checked_add(reader.directory().tensor(piece.object).offset, piece.begin,
+                             "pinned piece offset"),
+                 piece.bytes, out.pinned_->data() + offset});
+        }
+    }
+    for (const auto& [piece, offset] : pinned_layout.locked) {
+        if (zeroed) { break; }
+        host_reads.push_back({checked_add(reader.directory().tensor(piece.object).offset,
+                                          piece.begin, "locked piece offset"),
+                              piece.bytes, locked->data() + offset});
     }
     if (!plan.mapped_objects.empty()) {
         out.mapped_ = host_block(plan.mapped_objects, plan.mapped_capacity_bytes, "mapped");
@@ -1013,8 +1269,8 @@ MaterializedArtifact materialize(const Reader& reader, MaterializationPlan&& pla
             const auto& geometry = reader.geometry(placement.object);
             const std::span<std::byte> destination(out.mapped_->data() + placement.offset,
                                                    static_cast<std::size_t>(placement.bytes));
-            const auto divisor =
-                read_divisor(reader, placement.object, geometry, destination, out.stats_);
+            const auto divisor = read_divisor(reader, placement.object, geometry,
+                                              read_bytes_of(destination), out.stats_);
             out.objects_.at(placement.object.index).mapped =
                 WeightParent{geometry, static_cast<const std::byte*>(alias) + placement.offset,
                              divisor};
@@ -1056,13 +1312,28 @@ MaterializedArtifact materialize(const Reader& reader, MaterializationPlan&& pla
         const auto& geometry = reader.geometry(placement.object);
         const std::span<std::byte> destination(out.pinned_->data() + pinned_layout.offsets[i],
                                                static_cast<std::size_t>(placement.bytes));
-        const auto divisor = read_divisor(reader, placement.object, geometry, destination, out.stats_);
+        const auto divisor = read_divisor(reader, placement.object, geometry,
+                                          read_bytes_of(destination), out.stats_);
         // CPU expert products and host-block consumers require the original CPU address.
         out.objects_.at(placement.object.index).pinned =
             WeightParent{geometry, destination.data(), divisor};
         ++out.stats_.pinned_object_count;
     }
+    // Pieces stand in for whole objects, which count as left in the files less what they hold.
+    for (const auto& [piece, offset] : pinned_layout.pieces) {
+        if (offset + piece.bytes > pinned) { break; }
+        out.held_pieces_.push_back({piece, out.pinned_->data() + offset});
+        out.stats_.files_bytes -= piece.bytes;
+    }
     out.stats_.pinned_bytes = checked_add(out.stats_.pinned_bytes, pinned, "pinned Host bytes");
+    if (locked) {
+        out.stats_.locked_pageable = !locked->lock();
+        for (const auto& [piece, offset] : pinned_layout.locked) {
+            out.locked_pieces_.push_back({piece, locked->data() + offset});
+            out.stats_.locked_bytes += piece.bytes;
+        }
+        out.locked_ = std::move(locked);
+    }
     for (auto& placement : plan.host_objects) {
         auto& storage = out.objects_.at(placement.object.index);
         if (!storage.host_data.empty()) { throw ArtifactError("duplicate Host placement"); }
@@ -1131,9 +1402,10 @@ MaterializedArtifact materialize(const Reader& reader, MaterializationPlan&& pla
         object.device = WeightParent{geometry, static_cast<const std::byte*>(storage.data),
                                      divisor, stored_geometry.format};
     }
-    const UploadTotals upload = upload_device_objects(reader, plan.device_objects,
-                                                      out.arena_bases(), device, observer, phase,
-                                                      host_total, total);
+    const UploadTotals upload =
+        zeroed ? clear_device_objects(plan, out.arena_bases(), device, phase, host_total)
+               : upload_device_objects(reader, plan.device_objects, out.arena_bases(), device,
+                                       observer, phase, host_total, total);
     out.stats_.read_bytes = checked_add(out.stats_.read_bytes, upload.read_bytes, "read bytes");
     out.stats_.h2d_bytes  = upload.h2d_bytes;
     out.stats_.peak_staging_bytes =

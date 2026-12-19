@@ -218,10 +218,14 @@ SessionSlotRecord save_slot_record(Impl& impl, std::uint32_t slot, std::string_v
     // The session's images in the store: its checkpoint (the anchor) and its end.
     impl.retire(slot);
     const std::vector<ContextMediaMark> media = session_slots::media_of(held);
-    (void)impl.store.put(held.fed, media, PrefixReusePath::PrivateEndpoint, executor.position(slot),
-                         [&](std::span<std::byte* const> pages, std::size_t page_bytes) {
-                             return executor.save_image(slot, nullptr, pages, page_bytes);
-                         });
+    impl.store.trim(impl.lineages[slot], executor.take_image_floor(slot));
+    (void)impl.store.put(
+        held.fed, media, PrefixReusePath::PrivateEndpoint, executor.position(slot),
+        impl.lineages[slot],
+        [&](std::span<std::byte* const> pages, std::size_t page_bytes, std::size_t first) {
+            return executor.save_image(slot, nullptr, pages, page_bytes, first);
+        },
+        ImageAdmission::Required);
     SessionSlotRecord out;
     const auto& anchor = held.anchor;
     if (!anchor.empty() && anchor.size() < held.fed.size() &&
@@ -231,8 +235,7 @@ SessionSlotRecord save_slot_record(Impl& impl, std::uint32_t slot, std::string_v
             out.bytes = impl.store.record(anchor, anchor_media);
         }
     }
-    const std::vector<std::uint8_t> end = impl.store.record(held.fed, media);
-    out.bytes.insert(out.bytes.end(), end.begin(), end.end());
+    out.bytes.append(impl.store.record(held.fed, media));
     out.tokens         = static_cast<std::uint32_t>(held.fed.size());
     out.session_digest = session_digest(held.fed);
     return out;
@@ -277,6 +280,22 @@ std::uint32_t erase_slot_session(Impl& impl, std::uint32_t slot, std::string_vie
     impl.clear_session(slot);
     publish_slot_states(impl);
     return tokens;
+}
+
+// Forgets every earlier prompt: the sequences' sessions and the store's images, their files too; on
+// the worker.
+template <class Impl>
+void clear_context_cache(Impl& impl) {
+    const auto count = static_cast<std::uint32_t>(impl.slots.size());
+    for (std::uint32_t slot = 0; slot < count; ++slot) {
+        if (impl.slots[slot].request) {
+            throw RequestError(RequestErrorKind::Overloaded,
+                               "the context cache is in use by a running request");
+        }
+    }
+    for (std::uint32_t slot = 0; slot < count; ++slot) { impl.clear_session(slot); }
+    impl.store.drop_if([](const auto&) { return true; });
+    publish_slot_states(impl);
 }
 
 } // namespace ninfer::runtime

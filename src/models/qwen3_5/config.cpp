@@ -1,4 +1,5 @@
 #include "models/qwen3_5/config.h"
+#include "models/expert_routing.h"
 
 #include "artifact/schema.h"
 #include "models/qwen3_5/draft_config.h"
@@ -16,12 +17,6 @@ namespace {
 using artifact::ArtifactError;
 using artifact::Json;
 using artifact::require_members;
-
-// The official Qwen3.5/3.8 vocabulary's rows. A condensed one (a GGUF pruned to fewer tokens and
-// numbered anew) has fewer: its drafts come from MTP or context lookup, because the DFlash, DFlash2
-// and DSpine drafters predict the official ids (DFlash2's candidate codebooks and DSpine's sender
-// table have these rows, and their sparse acceptance takes the official 248077 tokens).
-constexpr std::uint32_t kOfficialVocabularyRows = 248320;
 
 std::uint32_t integer(const Json& value, std::string_view label, bool positive = true) {
     const auto n = artifact::require_u64(value, label, positive);
@@ -373,7 +368,7 @@ DraftConfig draft(const Json& value, const DraftTarget& target, bool dflash2) {
         require_members(config,
                         {"target_layer_ids", "mask_token_id", "conv_kernel_size", "conv_group_size",
                          "selector_rank", "selector_top_k"},
-                        {}, "DFlash2 config");
+                        {"causal", "target_feature"}, "DFlash2 config");
     } else {
         require_members(config, {"target_layer_ids", "mask_token_id"}, {}, "DFlash config");
     }
@@ -397,6 +392,25 @@ DraftConfig draft(const Json& value, const DraftTarget& target, bool dflash2) {
         DFlash2Config extra{
             dimension(config, "conv_kernel_size"), dimension(config, "conv_group_size"),
             dimension(config, "selector_rank"), dimension(config, "selector_top_k")};
+        if (config.contains("causal")) {
+            if (!config.at("causal").is_boolean() || !config.at("causal").get<bool>()) {
+                throw ArtifactError("DFlash2 causal must be true when present");
+            }
+            if (out.full_layer_count() != 0) {
+                throw ArtifactError("a causal DFlash2 drafter has sliding-window layers only");
+            }
+            extra.causal = true;
+        }
+        if (config.contains("target_feature")) {
+            const auto& feature = config.at("target_feature");
+            if (!feature.is_string() || (feature.get<std::string>() != "stream_mean" &&
+                                         feature.get<std::string>() != "attention_read")) {
+                throw ArtifactError("DFlash2 target_feature must be stream_mean or attention_read");
+            }
+            if (feature.get<std::string>() == "attention_read") {
+                extra.feature = DFlash2Config::Feature::AttentionRead;
+            }
+        }
         if (target.hidden_size % extra.conv_group_size) {
             throw ArtifactError("DFlash2 conv group does not divide hidden width");
         }
@@ -517,6 +531,15 @@ Config parse_config(const artifact::Directory& directory, const LoadOptions& opt
         Config out;
         out.mtp  = options.speculative == SpeculativeBackend::Mtp;
         out.text = text(directory.component("text").config, out.mtp);
+        if (auto* moe = std::get_if<MoeConfig>(&out.text.ffn)) {
+            if (options.expert_token_alpha && moe->num_experts_per_tok != 8) {
+                throw ArtifactError("--expert-token-alpha requires eight trained routes on Qwen3.5 MoE");
+            }
+            override_experts_per_token(moe->num_experts_per_tok, moe->num_experts,
+                                       options.experts_per_token);
+        } else if (options.experts_per_token) {
+            throw ArtifactError("--experts-per-token requires a model with routed experts");
+        }
         if (directory.components.contains("loop")) {
             apply_loop(out.text, companion(directory, "loop").config, options.loop_depth);
         } else if (!options.loop_depth.defaulted()) {
@@ -559,6 +582,12 @@ Config parse_config(const artifact::Directory& directory, const LoadOptions& opt
                               {out.text.hidden_size, out.text.vocab_size,
                                out.text.stored_layers()},
                               options.speculative == SpeculativeBackend::DFlash2);
+            if (out.draft->dflash2 &&
+                out.draft->dflash2->feature != DFlash2Config::Feature::StreamMean) {
+                throw ArtifactError("a Qwen3.5 target's DFlash2 drafter taps the residual "
+                                    "(target_feature stream_mean): it has no hyper-connection "
+                                    "streams to read");
+            }
         }
         if (options.speculative == SpeculativeBackend::DSpine) {
             const auto drafter = dspine::read_config(options.draft_model);

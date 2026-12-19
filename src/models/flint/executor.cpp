@@ -5,6 +5,7 @@
 #include "core/device_wait.h"
 #include "core/expert_parallel.h"
 #include "core/growable_region.h"
+#include "core/image_blocks.h"
 #include "core/pdl_scope.h"
 #include "core/pinned_memory.h"
 #include "core/qtype.h"
@@ -14,6 +15,8 @@
 #include "models/flint/cpu_experts.h"
 #include "models/divided_head.h"
 #include "models/dspine/runtime.h"
+#include "models/sealed_sequences.h"
+#include "models/weight_read_ahead.h"
 #include "models/flint/kernels.h"
 #include "ops/kv_cache/row128_rotate.h"
 #include "ninfer/ops/batch_rows.h"
@@ -139,14 +142,17 @@ struct LayerPlan {
     std::vector<int> expert_held_count;
     // The F16 K and V caches: [sequences][kv heads][slots][D]. A quantized run's full block
     // (kv_format.h) stores its rows' codes and scales instead, K then V, each [sequences][kv
-    // heads][slots][bytes of a row], seen by the kernels through k_plane and v_plane.
+    // heads][slots][bytes of a row], seen by the kernels through k_plane and v_plane. A sealed
+    // run's keeps its pages in k_codes and v_codes, a row a sequence, beside its edge store
+    // (models/sealed_sequences.h).
     KvArea k, v;
     KvArea k_codes, k_scales, v_codes, v_scales;
     KvPlaneView k_plane, v_plane;
+    DeviceBuffer edges;
     int slots = 0, ring = 0;
     std::int64_t seq_stride = 0, head_stride = 0; // elements of a cache (and of its staging)
-    // A sliding block's checkpoint of every sequence's rings (snapshot()), allocated with the
-    // cache: K, then V.
+    // The checkpoint of every sequence's rings, or of its edge store in a sealed full block
+    // (snapshot()), allocated with the cache: K, then V.
     std::vector<DeviceBuffer> checkpoint;
 };
 
@@ -171,6 +177,8 @@ struct Executor::Impl {
     // a ring of prefill_ring slots that every sequence's chunks share, one block at a time
     // (staging_k/v), while each sequence keeps only its last `ring` (the window) positions.
     int prefill_ring = 0;
+    // The most drafts a verification takes per sequence: the drafter's or a context lookup's.
+    std::uint32_t verify_drafts = 0;
     DeviceBuffer staging_k, staging_v;
     KvArea mask_full; // a prompt chunk's full-attention mask, [rows][full_slots]
     // The full blocks' KV storage. A quantized one's prompt chunk attends over F16 rows: one
@@ -180,6 +188,10 @@ struct Executor::Impl {
     KvFormat kv;
     KvArea full_stage_k, full_stage_v;
     DeviceBuffer d_identity; // 0, 1, ...: a decode call's row r takes staging slot r
+    // A sealed run's full blocks (kv.sealed()): their calls, and 0, kv_heads, 2 kv_heads, ...: the
+    // slots that lay a call's staged keys and values out row by row.
+    models::SealedSequences sealed;
+    DeviceBuffer d_row_slots;
     // Beside an elastic expert cache, the full blocks' caches (a row per sequence and KV head) and
     // the prompt chunk's mask grow as far as the sequences reach: the expert cache gives memory
     // back when they need it and takes it again when a sequence is reset.
@@ -213,9 +225,11 @@ struct Executor::Impl {
     struct ExpertPeer {
         cudaStream_t stream = nullptr;
         std::unique_ptr<WorkspaceArena> workspace;
+        DeviceBuffer grouped; // as Impl::grouped
     };
 
     std::vector<ExpertPeer> expert_peers; // by rank; rank 0's is unused
+    DeviceBuffer grouped; // the decode kernels' state (gguf::MoeGroupedCall) on rank 0
     std::unique_ptr<ExpertParallelExchange> expert_exchange;
     DeviceBuffer expert_pack; // a call's packed input, on rank 0
     // The head divided over the ranks for calls of up to kMaxVectorColumns columns
@@ -230,6 +244,7 @@ struct Executor::Impl {
     // The position at which each sequence's rings last came from a prompt, a checkpoint or an
     // image: they hold the window before it and what the sequence wrote since (rewind()).
     std::vector<std::uint32_t> ring_floor;
+    ImageFloors image_floors;
     // Device staging: tokens, positions, sequences for up to max(prefill_chunk, sequences) rows. A
     // branch pass's rows: d_slots, the position whose cache slot each takes; d_starts, its branch's
     // first row.
@@ -242,7 +257,8 @@ struct Executor::Impl {
     // (ops/moe_expert_prefetch.h): the block before writes the block's router input guessed from
     // its output (FfnCombineArgs::guess_x); on guess_stream the block's router scores it, and once
     // the block's QKV product is done its guess_budget best experts are read beside its attention.
-    // 0: off (host or disk experts, expert parallelism, or an L2 that holds fewer than two).
+    // 0: off (host or disk experts, expert parallelism, an L2 that holds fewer than two, or the
+    // weight read-ahead below, which takes its place).
     int guess_budget = 0;
     cudaStream_t guess_stream = nullptr;
     cudaEvent_t guess_fork = nullptr, guess_done = nullptr;
@@ -251,6 +267,10 @@ struct Executor::Impl {
     // block's FFN norm while block_tail writes its guess.
     bool guess_pending       = false;
     const float* guess_scale = nullptr;
+    // A decode call of up to its columns() rows reads each block's weights into the L2 cache ahead
+    // of the kernels that take them (models/weight_read_ahead.h). Null with host or disk experts,
+    // with expert parallelism, and on a device whose L2 cache is too small for it.
+    std::unique_ptr<models::WeightReadAhead> ahead;
     std::unique_ptr<PinnedHostBuffer> h_staging;
     // Recorded after the staging copies: the next stage() rewrites the pinned buffer only once
     // the previous copies have read it (a prompt chunk that keeps no logits is not synchronized).
@@ -260,7 +280,8 @@ struct Executor::Impl {
     std::size_t workspace_bytes = 0;
     std::uint64_t kv_bytes      = 0;
     int decode_splits_full = 1, decode_splits_sliding = 1;
-    // Decode graphs by row count, verification graphs by 16 + rows.
+    // Decode graphs by row count, verification graphs by 16 + rows; a sealed run's of several
+    // sequences, whose rows are calls of their own, by 32 + rows.
     std::map<std::uint32_t, GraphEntry> graphs;
     std::vector<std::uint32_t> verify_widths; // rows per sequence of the last verify()
     // The DSpine drafter's ring, table and features (ExecutorOptions::dspine): every pass stores
@@ -276,9 +297,11 @@ struct Executor::Impl {
             throw std::invalid_argument("Flint runs on one device, or divides its experts over "
                                         "several");
         }
-        if (options.draft_tokens > std::uint32_t(gguf::kMaxVectorColumns) - 1) {
+        if (options.draft_tokens > std::uint32_t(gguf::kMaxVectorColumns) - 1 ||
+            options.lookup_tokens > std::uint32_t(gguf::kMaxVectorColumns) - 1) {
             throw std::invalid_argument("flint executor: at most 7 drafts a round");
         }
+        verify_drafts = std::max(options.draft_tokens, options.lookup_tokens);
         stream = device.stream;
         kv     = kv_format(options.kv_cache);
         // Beside an automatic cache of host or disk experts, the full-attention caches grow with
@@ -302,11 +325,12 @@ struct Executor::Impl {
         }
         // A verification writes a round's drafts past the window before keeping only some: the
         // ring holds them without overwriting a key the window still needs.
-        ring         = int(round_up(config.sliding_window + options.draft_tokens, 256));
+        ring         = int(round_up(config.sliding_window + verify_drafts, 256));
         prefill_ring = int(round_up(config.sliding_window + options.prefill_chunk, 256));
         global_slots = int(round_up(options.max_context + 1, 256));
         positions.assign(options.sequences, 0);
         ring_floor.assign(options.sequences, 0);
+        image_floors.assign(options.sequences);
         const auto& w = model.weights();
         embedding     = native_weight(model.weight(w.token_embedding).view);
         head          = matrix(model, {w.output_head});
@@ -331,6 +355,9 @@ struct Executor::Impl {
         }
         const int sequences = int(options.sequences);
         const std::size_t row_f16 = std::size_t(head_dim) * sizeof(__half);
+        if (kv.sealed()) {
+            sealed = models::SealedSequences(kv.storage, geometry(), sequences, global_slots);
+        }
         {
             // The caches are sized up front for every sequence's whole context: refuse with the
             // numbers rather than fail inside an allocation. Counted here: what grows with the
@@ -340,12 +367,16 @@ struct Executor::Impl {
             const std::size_t f16_row = 2 * row_f16, full_row = full_row_bytes();
             for (std::uint32_t i = 0; i < config.num_hidden_layers; ++i) {
                 const std::size_t heads = std::size_t(kv_heads) * std::size_t(sequences);
-                needed += config.full_attention[i]
-                              ? std::size_t(global_slots) * full_row * heads
-                              : (options.checkpoints ? 2 : 1) * std::size_t(ring) * f16_row * heads;
+                const std::size_t copies = options.checkpoints ? 2 : 1;
+                needed += config.full_attention[i] ? std::size_t(global_slots) * full_row * heads
+                                                   : copies * std::size_t(ring) * f16_row * heads;
+                if (config.full_attention[i] && kv.sealed()) {
+                    needed += copies * models::SealedSequences::edge_bytes(geometry()) *
+                              std::size_t(sequences);
+                }
             }
-            needed += std::size_t(prefill_ring) * 2 * kv_heads * row_f16 +
-                      std::size_t(options.prefill_chunk) * global_slots * 2;
+            needed += std::size_t(prefill_ring) * 2 * kv_heads * row_f16;
+            if (!kv.sealed()) { needed += std::size_t(options.prefill_chunk) * global_slots * 2; }
             if (kv.quantized()) { needed += std::size_t(global_slots) * kv_heads * f16_row; }
             if (options.dspine) {
                 needed += dspine::Runtime::planned_bytes(*model.dspine(), DType::FP32,
@@ -510,6 +541,16 @@ struct Executor::Impl {
                 };
                 p.k_plane = plane(p.k_codes, p.k_scales, kv.key, kv.rotated_keys);
                 p.v_plane = plane(p.v_codes, p.v_scales, kv.value, false);
+            } else if (p.full && kv.sealed()) {
+                for (const bool values : {false, true}) {
+                    KvArea& area = values ? p.v_codes : p.k_codes;
+                    area         = KvArea(std::size_t(sequences), 1, sealed.sequence_bytes(values),
+                                          sealed.position_bytes(values), grows, device_id);
+                    kv_bytes += area.bytes;
+                }
+                p.edges = DeviceBuffer(sealed.edge_bytes() * std::size_t(sequences));
+                p.edges.fill(0);
+                kv_bytes += p.edges.bytes;
             } else {
                 for (KvArea* area : {&p.k, &p.v}) {
                     *area = KvArea(std::size_t(sequences), kv_heads,
@@ -518,11 +559,11 @@ struct Executor::Impl {
                     kv_bytes += area->bytes;
                 }
             }
-            if (!p.full && options.checkpoints) {
+            if (options.checkpoints) {
                 // Sized up front with the cache, so a configuration that cannot hold them is refused
                 // at startup instead of failing a request's first checkpoint.
-                for (int c = 0; c < 2; ++c) {
-                    p.checkpoint.emplace_back(std::size_t(p.seq_stride) * sizeof(__half) * sequences);
+                for (const auto& ring : ring_buffers(p, 0)) {
+                    p.checkpoint.emplace_back(ring.second * std::size_t(sequences));
                     kv_bytes += p.checkpoint.back().bytes;
                 }
             }
@@ -535,8 +576,10 @@ struct Executor::Impl {
             staging_k.fill(0);
             staging_v.fill(0);
             kv_bytes += 2 * staging;
-            mask_full = KvArea(1, 1, std::size_t(options.prefill_chunk) * global_slots * 2,
-                               std::size_t(options.prefill_chunk) * 2, growing, device_id);
+            if (!kv.sealed()) {
+                mask_full = KvArea(1, 1, std::size_t(options.prefill_chunk) * global_slots * 2,
+                                   std::size_t(options.prefill_chunk) * 2, growing, device_id);
+            }
             if (kv.quantized()) {
                 for (KvArea* area : {&full_stage_k, &full_stage_v}) {
                     *area = KvArea(1, kv_heads, std::size_t(global_slots) * row_f16, row_f16,
@@ -547,6 +590,15 @@ struct Executor::Impl {
             std::iota(identity.begin(), identity.end(), 0);
             d_identity = DeviceBuffer(identity.size() * 4);
             d_identity.copy_from_host(identity.data(), identity.size() * 4);
+            if (kv.sealed()) {
+                std::vector<std::int32_t> slots(
+                    std::max<std::size_t>(options.prefill_chunk, ops::kMaximumDecodeRows));
+                for (std::size_t i = 0; i < slots.size(); ++i) {
+                    slots[i] = std::int32_t(i) * kv_heads;
+                }
+                d_row_slots = DeviceBuffer(slots.size() * 4);
+                d_row_slots.copy_from_host(slots.data(), slots.size() * 4);
+            }
         }
         const int sms = device.multiprocessor_count();
         // Upper bounds: a step uses as many as its keys fill (a tile of 16 each), so the sliding
@@ -562,6 +614,7 @@ struct Executor::Impl {
         d_starts    = DeviceBuffer(rows * 4);
         route_done             = DeviceBuffer(4);
         route_done.fill();
+        grouped     = grouped_state();
         h_staging   = std::make_unique<PinnedHostBuffer>(kStagingRegions * rows * 4);
         CUDA_CHECK(cudaStreamCreateWithFlags(&branch_stream, cudaStreamNonBlocking));
         CUDA_CHECK(cudaEventCreateWithFlags(&branch_fork, cudaEventDisableTiming));
@@ -571,7 +624,7 @@ struct Executor::Impl {
         for (LayerPlan& p : layers) {
             for (KvArea* area : full_areas(p)) { sequence_areas.push_back(area); }
         }
-        chunk_areas.push_back(&mask_full);
+        if (!kv.sealed()) { chunk_areas.push_back(&mask_full); }
         if (kv.quantized()) {
             chunk_areas.push_back(&full_stage_k);
             chunk_areas.push_back(&full_stage_v);
@@ -602,6 +655,7 @@ struct Executor::Impl {
         workspace = std::make_unique<WorkspaceArena>(workspace_bytes);
         if (options.dspine) { make_spine(); }
         allocate_expert_peers();
+        plan_ahead();
         plan_guess();
         if (!model.expert_banks().empty()) { plan_delivery(); }
     }
@@ -626,6 +680,7 @@ struct Executor::Impl {
         const ops::detail::GgufShape shape{head.qtype, head.n, head.k};
         o.head_bytes = ops::detail::gguf_project_workspace_bytes(
             {&shape, 1}, 1, static_cast<std::int32_t>(o.draft_tokens * o.draft_rows));
+        o.cuda_graphs = options.cuda_graphs;
         return o;
     }
 
@@ -878,15 +933,25 @@ struct Executor::Impl {
 
     // Bytes of one (sequence, KV head)'s position in a full block: K and V.
     [[nodiscard]] std::size_t full_row_bytes() const {
+        if (kv.sealed()) {
+            return (models::SealedSequences::position_bytes(kv.storage, geometry(), false) +
+                    models::SealedSequences::position_bytes(kv.storage, geometry(), true)) /
+                   std::size_t(kv_heads);
+        }
         if (!kv.quantized()) { return 2 * std::size_t(head_dim) * sizeof(__half); }
         return std::size_t(kv_code_bytes(kv.key) + kv_scale_bytes(kv.key) +
                            kv_code_bytes(kv.value) + kv_scale_bytes(kv.value));
     }
 
-    // A full block's areas, by position: the F16 caches or the quantized planes; none for a
-    // sliding block.
+    [[nodiscard]] ops::AttentionHeadGeometry geometry() const {
+        return {.head_dim = head_dim, .query_heads = query_heads, .kv_heads = kv_heads};
+    }
+
+    // A full block's areas, by position: the F16 caches, the quantized planes or the sealed pages;
+    // none for a sliding block.
     [[nodiscard]] std::vector<KvArea*> full_areas(LayerPlan& p) const {
         if (!p.full) { return {}; }
+        if (kv.sealed()) { return {&p.k_codes, &p.v_codes}; }
         if (!kv.quantized()) { return {&p.k, &p.v}; }
         return {&p.k_codes, &p.k_scales, &p.v_codes, &p.v_scales};
     }
@@ -915,6 +980,73 @@ struct Executor::Impl {
             store.heads           = kv_heads;
             store.dst             = plane;
             kernels::kv_store(store, stream);
+        }
+    }
+
+    struct PassPiece; // below
+
+    // ---- Sealed full blocks
+    // -----------------------------------------------------------------------
+
+    [[nodiscard]] static models::SealedSequences::Layer sealed_layer(const LayerPlan& p) {
+        return {.keys   = static_cast<std::uint8_t*>(p.k_codes.p),
+                .values = static_cast<std::uint8_t*>(p.v_codes.p),
+                .edges  = static_cast<std::uint8_t*>(p.edges.p)};
+    }
+
+    // Seals the pages that `sequence`'s rows [first, end) completed, once a decode step or a
+    // verification's kept rows are the sequence's.
+    void seal_rows(std::uint32_t sequence, std::uint32_t first, std::uint32_t end) {
+        if (!kv.sealed() || first / kPagedKVPageSize == end / kPagedKVPageSize) { return; }
+        std::vector<models::SealedSequences::Layer> full;
+        for (const LayerPlan& p : layers) {
+            if (p.full) { full.push_back(sealed_layer(p)); }
+        }
+        sealed.seal(full, sequence, first, end, stream);
+    }
+
+    // A call of `rows` rows over a sealed full block: queries [rows][query heads][D] in FP32 and
+    // the staged keys and values [rows][KV heads][D] in F16.
+    [[nodiscard]] models::SealedSequences::Call sealed_call(const LayerPlan& p, float* q, __half* k,
+                                                            __half* v, int width, int batch) const {
+        models::SealedSequences::Call call;
+        call.queries     = Tensor(q, DType::FP32, {head_dim, query_heads, width, batch});
+        call.keys        = Tensor(k, DType::FP16, {head_dim, kv_heads, width, batch});
+        call.values      = Tensor(v, DType::FP16, {head_dim, kv_heads, width, batch});
+        call.width       = width;
+        call.batch       = batch;
+        call.scale       = 1.0f / std::sqrt(float(head_dim));
+        call.terms.sinks = p.sinks;
+        return call;
+    }
+
+    // A prompt piece's rows over its sequence's sealed cache: the rows it keeps in one call, then
+    // each branch's in its own, which continues the sequence from them. `out` is null in a pass
+    // that stores its rows alone.
+    void sealed_piece(const LayerPlan& p, const PassPiece& pc, float* q, __half* k, __half* v,
+                      const std::int32_t* d_pos, std::span<const std::uint32_t> branches,
+                      std::uint32_t shared, __nv_bfloat16* out) {
+        const auto run = [&](int row, int width, bool branch) {
+            if (width == 0) { return; }
+            auto call      = sealed_call(p, q + std::int64_t(row) * query_heads * head_dim,
+                                         k + std::int64_t(row) * kv_heads * head_dim,
+                                         v + std::int64_t(row) * kv_heads * head_dim, width, 1);
+            call.positions = d_pos + row;
+            call.sequences = static_cast<const std::int32_t*>(d_identity.p) + pc.sequence;
+            call.branch    = branch;
+            call.out = out == nullptr ? nullptr : out + std::int64_t(row) * query_heads * head_dim;
+            const auto layer = sealed_layer(p);
+            sealed.attend(layer, call, *workspace, stream);
+            if (!branch && width <= kPagedKVPageSize) {
+                const std::uint32_t first = pc.first + std::uint32_t(row);
+                sealed.seal({&layer, 1}, pc.sequence, first, first + std::uint32_t(width), stream);
+            }
+        };
+        int row = branches.empty() ? pc.t : int(shared);
+        run(0, row, false);
+        for (const std::uint32_t width : branches) {
+            run(row, int(width), true);
+            row += int(width);
         }
     }
 
@@ -1076,7 +1208,7 @@ struct Executor::Impl {
     // ops::kMaximumDecodeRows), a verification of up to kMaxVectorColumns.
     [[nodiscard]] int decode_rows() const {
         return std::max<int>(std::min<int>(int(options.sequences), ops::kMaximumDecodeRows),
-                             std::min<int>(gguf::kMaxVectorColumns, int(options.draft_tokens) + 1));
+                             std::min<int>(gguf::kMaxVectorColumns, int(verify_drafts) + 1));
     }
 
     std::size_t plan_workspace() const {
@@ -1140,6 +1272,12 @@ struct Executor::Impl {
         }
         if (kv.quantized()) { // a decode call's F16 rows of a quantized full block
             add(std::size_t(decode_rows()) * 2 * kv_heads * head_dim * sizeof(__half));
+        }
+        if (kv.sealed()) { // a pass's staged rows and its attention
+            add(t * 2 * kv_heads * head_dim * sizeof(__half));
+            add(std::max(sealed.workspace_bytes(1, int(t)),
+                         sealed.workspace_bytes(decode_rows(), 1)));
+            add(std::size_t(decode_rows()) * q_floats * 2);
         }
         const std::size_t decode = kernels::decode_attention_workspace_floats(
             decode_rows(), query_heads, head_dim, std::max(decode_splits_full, decode_splits_sliding)) * 4;
@@ -1208,6 +1346,7 @@ struct Executor::Impl {
             RankBinding bind(device, r);
             CUDA_CHECK(cudaStreamCreateWithFlags(&expert_peers[r].stream, cudaStreamNonBlocking));
             expert_peers[r].workspace = std::make_unique<WorkspaceArena>(expert_part_bytes(t));
+            expert_peers[r].grouped   = grouped_state();
         }
         divide_head();
     }
@@ -1256,6 +1395,19 @@ struct Executor::Impl {
             act, on);
     }
 
+    // Whether a call of t tokens runs block p's experts through the decode kernels.
+    [[nodiscard]] bool grouped_experts(const LayerPlan& p, int t) const {
+        return gguf::moe_grouped_supported(p.gate_up_type, p.down_type, hidden,
+                                           int(config.moe_intermediate_size), t,
+                                           int(config.top_k_experts), gguf::GateActivation::Silu);
+    }
+    [[nodiscard]] DeviceBuffer grouped_state() const {
+        DeviceBuffer state(gguf::moe_grouped_state_bytes(int(config.top_k_experts),
+                                                         int(config.moe_intermediate_size)));
+        state.fill();
+        return state;
+    }
+
     // One rank's part of a MoE call of block `p`: the call's pairs routed to the experts the rank
     // holds (rank `rank` of LayerPlan::expert_held), through its `tables`, weighted into the
     // 2^-32 fixed-point sum `fixed` ([T][H]). Up to 8 tokens read the call's q8_1 activation
@@ -1265,8 +1417,8 @@ struct Executor::Impl {
     // experts each rank holds.
     void expert_part(const LayerPlan& p, std::size_t rank, const void* const* tables,
                      const void* act, const __nv_bfloat16* x, const std::int32_t* ids,
-                     float* weights, int t,
-                     unsigned long long* fixed, WorkspaceArena& space, cudaStream_t on) {
+                     float* weights, int t, unsigned long long* fixed, void* state,
+                     WorkspaceArena& space, cudaStream_t on) {
         auto scope  = space.scope();
         const int e = int(config.num_experts), k = int(config.top_k_experts);
         const int width = int(config.moe_intermediate_size);
@@ -1300,17 +1452,29 @@ struct Executor::Impl {
             gguf::MoeOutput out;
             out.weighted = fixed;
             out.weights  = weights;
-            gguf::moe_vector_swiglu(p.gate_up_type, gate, up, routing, max_active, k, act, t,
-                                    middle, chunk, on);
+            const bool guard   = gguf::vector_activation_f16_sums(p.down_type);
+            const bool decode  = grouped_experts(p, t);
+            const gguf::MoeGroupedCall call{p.gate_up_type, p.down_type, gate, up, down, routing,
+                                            t, k, act, middle, act2, state, weights, fixed};
+            if (decode) {
+                gguf::moe_grouped_up(call, !guard, on);
+            } else {
+                gguf::moe_vector_swiglu(p.gate_up_type, gate, up, routing, max_active, k, act, t,
+                                        middle, chunk, on);
+            }
             // Every pair's middle is quantized; another rank's pairs are never read.
-            if (gguf::vector_activation_f16_sums(p.down_type)) {
+            if (guard) {
                 const kernels::Q8Rows middle_q{
                     static_cast<std::int8_t*>(act2),
                     reinterpret_cast<half2*>(static_cast<std::byte*>(act2) +
                                              gguf::vector_activation_scales_offset(width, pairs))};
                 kernels::quantize_pairs(middle, pairs, width, weights, middle_q, on);
-            } else {
+            } else if (!decode) {
                 gguf::quantize_vector_activation(middle, width, pairs, nullptr, act2, on);
+            }
+            if (decode) {
+                gguf::moe_grouped_down(call, on);
+                return;
             }
             gguf::moe_vector_product(p.down_type, down, routing, max_active, 1, k, act2, pairs, out,
                                      chunk, on);
@@ -1359,13 +1523,13 @@ struct Executor::Impl {
             expert_part(p, r, static_cast<const void* const*>(p.peer_tables[r].p), input, reinterpret_cast<const __nv_bfloat16*>(input),
                         reinterpret_cast<const std::int32_t*>(input + layout.ids),
                         reinterpret_cast<float*>(input + layout.weights), t,
-                        static_cast<unsigned long long*>(expert_exchange->part(r)), *peer.workspace,
-                        peer.stream);
+                        static_cast<unsigned long long*>(expert_exchange->part(r)), peer.grouped.p,
+                        *peer.workspace, peer.stream);
             expert_exchange->reply(r, part, slot, peer.stream);
         }
         auto* fixed = static_cast<unsigned long long*>(workspace->alloc_bytes(part).data);
         expert_part(p, 0, static_cast<const void* const*>(p.tables.p), act, x,
-                    ids, weights, t, fixed, *workspace, stream);
+                    ids, weights, t, fixed, grouped.p, *workspace, stream);
         shared();
         std::vector<const unsigned long long*> parts;
         for (void* received : expert_exchange->collect(part, slot, stream)) {
@@ -1505,8 +1669,39 @@ struct Executor::Impl {
                               stream);
     }
 
-    void plan_guess() {
+    // The weight read-ahead of narrow decode calls, with device experts on one device.
+    // Flint (UD-Q4_K_XL), one request on an RTX 5090: 429.7 -> 460.2 tok/s without drafts, 446.7 ->
+    // 478.1 with lookup drafts. An RTX 3090's L2 cache admits no launch
+    // (ops::weight_read_ahead_budget).
+    void plan_ahead() {
         if (model.expert_residency() != ExpertResidency::Device || model.expert_parallel()) {
+            return;
+        }
+        ahead = std::make_unique<models::WeightReadAhead>();
+        if (!ahead->active()) { ahead.reset(); }
+    }
+
+    // Block li's launch, at its start: the weights its kernels come to after the QKV product,
+    // in their order, then the next block's QKV rows.
+    void read_weights_ahead(std::size_t li) {
+        const LayerPlan& p = layers[li];
+        models::WeightSpans spans;
+        spans.add(p.output);
+        spans.add(p.gate_up);
+        spans.add(p.down);
+        if (p.moe) { spans.add(p.router, std::int64_t(config.num_experts) * hidden * 4); }
+        if (li + 1 < layers.size()) {
+            for (const Weight& w : layers[li + 1].qkv) { spans.add(w); }
+        }
+        ahead->launch(spans, stream);
+    }
+
+    void plan_guess() {
+        // Not beside the weight read-ahead, whose lanes run in every one-row call: on an RTX 5090
+        // one request without drafts ran 460.7 / 450.8 tok/s with the lanes alone, 449.7 / 441.0
+        // with both, 430.0 / 419.5 with the guess alone and 415.0 / 405.5 with neither.
+        if (ahead != nullptr || model.expert_residency() != ExpertResidency::Device ||
+            model.expert_parallel()) {
             return;
         }
         const int width = int(config.moe_intermediate_size);
@@ -1758,13 +1953,25 @@ struct Executor::Impl {
                 static_cast<std::int8_t*>(act2),
                 reinterpret_cast<half2*>(static_cast<std::byte*>(act2) +
                                          gguf::vector_activation_scales_offset(width, pairs))};
+            const bool decode  = grouped_experts(p, t);
             const auto compute = [&](const gguf::MoeRouting& part) {
-                gguf::moe_vector_swiglu(p.gate_up_type, gate, up, part, max_active, k, act, t,
-                                        middle, chunk, stream);
+                const gguf::MoeGroupedCall grouped_call{
+                    p.gate_up_type, p.down_type, gate, up, down, part, t, k, act, middle, act2,
+                    grouped.p, weights, fixed};
+                if (decode) {
+                    gguf::moe_grouped_up(grouped_call, !guard, stream);
+                } else {
+                    gguf::moe_vector_swiglu(p.gate_up_type, gate, up, part, max_active, k, act, t,
+                                            middle, chunk, stream);
+                }
                 if (guard) {
                     kernels::quantize_pairs(middle, pairs, width, weights, middle_q, stream);
-                } else {
+                } else if (!decode) {
                     gguf::quantize_vector_activation(middle, width, pairs, nullptr, act2, stream);
+                }
+                if (decode) {
+                    gguf::moe_grouped_down(grouped_call, stream);
+                    return;
                 }
                 gguf::moe_vector_product(p.down_type, down, part, max_active, 1, k, act2, pairs,
                                          out, chunk, stream);
@@ -1772,15 +1979,18 @@ struct Executor::Impl {
             if (call) {
                 // Both stages add to the same exact fixed-point sum, zeroed once above, each over
                 // its experts of the call's sorted routes; the shared expert runs between them,
-                // while the missing experts arrive. Quantization reads every pair: the cached stage
-                // finds the other pairs cleared, the missing stage the cached pairs' middles.
+                // while the missing experts arrive. Quantization reads every pair (the decode
+                // kernels' own only a stage's): the cached stage finds the other pairs cleared, the
+                // missing stage the cached pairs' middles.
                 const auto stage = [&](const std::int32_t* set) {
                     gguf::MoeRouting part = routing;
                     part.active_count     = set;
                     part.active           = set + 1;
                     return part;
                 };
-                CUDA_CHECK(cudaMemsetAsync(middle, 0, std::size_t(pairs) * width * 2, stream));
+                if (!decode || guard) {
+                    CUDA_CHECK(cudaMemsetAsync(middle, 0, std::size_t(pairs) * width * 2, stream));
+                }
                 compute(stage(call->cached_experts));
                 shared();
                 delivery->await(stream);
@@ -1883,11 +2093,12 @@ struct Executor::Impl {
         int logit_rows         = 0;
         int full_slots         = 0;
         std::size_t mask_at    = 0;
+        std::uint32_t state_at = 0;
     };
 
     void forward(std::uint32_t sequence, std::span<const std::int32_t> tokens,
                  std::uint32_t logit_rows, std::span<const std::uint32_t> branches = {},
-                 std::uint32_t shared = 0) {
+                 std::uint32_t shared = 0, std::uint32_t state_at = 0) {
         const int t = int(tokens.size());
         if (std::uint32_t(t) > options.prefill_chunk && branches.empty()) {
             forward_span(sequence, tokens, logit_rows);
@@ -1908,7 +2119,8 @@ struct Executor::Impl {
         std::vector<PassPiece> pieces{PassPiece{.sequence   = sequence,
                                                 .first      = positions[sequence],
                                                 .t          = t,
-                                                .logit_rows = int(logit_rows)}};
+                                                .logit_rows = int(logit_rows),
+                                                .state_at   = state_at}};
         pass(pieces, tokens, branches, shared);
     }
 
@@ -1949,8 +2161,9 @@ struct Executor::Impl {
     // arithmetic is pass()'s for that chunk alone, so a span computes the bits its chunks would one
     // after another; the logit rows are the last chunk's.
     void forward_span(std::uint32_t sequence, std::span<const std::int32_t> tokens,
-                      std::uint32_t logit_rows) {
-        const int n = int(tokens.size()), c = int(options.prefill_chunk);
+                      std::uint32_t logit_rows, const ScoreRows& score = {}) {
+        const int n = int(tokens.size());
+        const int c = int(score.chunk(options.prefill_chunk, kMaxLogitRows));
         const int last_t = n - (n - 1) / c * c;
         if (sequence >= options.sequences || std::uint32_t(n) > span_tokens ||
             logit_rows > std::min<std::uint32_t>(std::uint32_t(last_t), kMaxLogitRows)) {
@@ -1967,6 +2180,10 @@ struct Executor::Impl {
             if (!borrowed.p) {
                 // The cache cannot lend the span's rows now: its chunks one after another, which
                 // compute the same bits.
+                if (score.take != nullptr) {
+                    score_chunks(sequence, tokens, score);
+                    return;
+                }
                 for (int row = 0; row < n; row += c) {
                     const int t = std::min(c, n - row);
                     forward(sequence, tokens.subspan(std::size_t(row), std::size_t(t)),
@@ -2019,17 +2236,19 @@ struct Executor::Impl {
                     workspace->alloc_bytes(std::size_t(t) * prefill_ring * 2).data);
                 kernels::build_mask(mask_ring, t, prefill_ring, int(piece.first), prefill_ring,
                                     window, stream, nullptr, 0);
-                kernels::build_mask(mask_full, t, piece.full_slots, int(piece.first), 0, 0, stream,
-                                    nullptr, 0);
+                if (mask_full != nullptr) {
+                    kernels::build_mask(mask_full, t, piece.full_slots, int(piece.first), 0, 0,
+                                        stream, nullptr, 0);
+                }
                 const Windows windows = attention_windows(std::span<const PassPiece>(&piece, 1),
                                                           t, mask_ring, mask_full);
                 Tensor x(rows + std::size_t(row) * hidden, DType::BF16, {hidden, t});
                 Q8Act none;
                 (void)run_block(li, std::span<const PassPiece>(&piece, 1), t,
-                                h + std::size_t(row) * hidden, x, q8 ? tail_q : none, q8,
-                                mask_ring, mask_full, windows, t, d_pos + row,
-                                piece.logit_rows == 0,
-                                false, false, false, 0, 0, 0);
+                                h + std::size_t(row) * hidden, x, q8 ? tail_q : none, q8, mask_ring,
+                                mask_full, windows, t, d_pos + row,
+                                piece.logit_rows == 0 && !score.before(std::size_t(row + t)), false,
+                                {}, false, 0, 0, 0);
             }
         }
         if (logit_rows > 0) {
@@ -2039,9 +2258,49 @@ struct Executor::Impl {
                 head_logits(rows + std::int64_t(n - int(logit_rows)) * hidden, int(logit_rows), 0);
             }
         }
+        for (int row = 0; row < n; row += c) {
+            const int t = std::min(c, n - row);
+            if (!score.before(std::size_t(row + t))) { continue; }
+            if (t <= gguf::kMaxVectorColumns) {
+                head_logits_q8(tail_q, t, t);
+            } else {
+                head_logits(rows + std::int64_t(row) * hidden, t, 0);
+            }
+            score.hand(std::size_t(row), row_logits(std::size_t(t)));
+        }
         give_back(borrowed);
         positions[sequence]  = start + std::uint32_t(n);
         ring_floor[sequence] = start + std::uint32_t(n);
+    }
+
+    // Executor::score.
+    void score(std::uint32_t sequence, std::span<const std::int32_t> tokens, std::size_t first_row,
+               const LogitRows& take) {
+        const ScoreRows rows{.take = &take, .first = first_row};
+        const std::size_t step = span_tokens != 0 ? span_tokens : tokens.size();
+        for (std::size_t at = 0; at < tokens.size(); at += step) {
+            const auto part = tokens.subspan(at, std::min(step, tokens.size() - at));
+            if (span_tokens != 0) {
+                forward_span(sequence, part, 0, rows.from(at));
+            } else {
+                score_chunks(sequence, part, rows.from(at));
+            }
+        }
+    }
+
+    // score() in chunks of one head call's rows.
+    void score_chunks(std::uint32_t sequence, std::span<const std::int32_t> tokens,
+                      const ScoreRows& rows) {
+        models::score_chunks(tokens, std::min(options.prefill_chunk, kMaxLogitRows), rows,
+                             [&](std::span<const std::int32_t> part, std::uint32_t logit_rows) {
+                                 forward(sequence, part, logit_rows);
+                                 return row_logits(part.size());
+                             });
+    }
+
+    // The first `rows` logit rows.
+    [[nodiscard]] Tensor row_logits(std::size_t rows) const {
+        return Tensor(logits_bf16.p, DType::BF16, {vocab, static_cast<std::int32_t>(rows)});
     }
 
     // Block `li` of a prompt pass over the rows of `pieces` (t in all, at h and x, or xq when q8),
@@ -2060,11 +2319,14 @@ struct Executor::Impl {
                               const __half* mask_full) {
         Windows w;
         w.ring = static_cast<int*>(workspace->alloc_bytes(std::size_t(t) * 2 * 4).data);
-        w.full = static_cast<int*>(workspace->alloc_bytes(std::size_t(t) * 2 * 4).data);
+        if (mask_full != nullptr) {
+            w.full = static_cast<int*>(workspace->alloc_bytes(std::size_t(t) * 2 * 4).data);
+        }
         for (const PassPiece& pc : pieces) {
             gguf::flash_attention_windows(head_dim, mask_ring + std::size_t(pc.row) * prefill_ring,
                                           prefill_ring, pc.t, prefill_ring,
                                           w.ring + 2 * std::size_t(pc.row), stream);
+            if (mask_full == nullptr) { continue; }
             gguf::flash_attention_windows(head_dim, mask_full + pc.mask_at, pc.full_slots, pc.t,
                                           pc.full_slots, w.full + 2 * std::size_t(pc.row), stream);
         }
@@ -2072,10 +2334,11 @@ struct Executor::Impl {
     }
 
     bool run_block(std::size_t li, std::span<const PassPiece> pieces, int t, float* h, Tensor& x,
-                   Q8Act& xq, bool q8, __half* mask_ring, __half* mask_full,
-                   const Windows& windows, int widest,
-                   const std::int32_t* d_pos, bool kv_only, bool last_tap, bool branching,
-                   bool several, std::uint32_t shared, int tap_first, int tap_rows) {
+                   Q8Act& xq, bool q8, __half* mask_ring, __half* mask_full, const Windows& windows,
+                   int widest, const std::int32_t* d_pos, bool kv_only, bool last_tap,
+                   std::span<const std::uint32_t> branches, bool several, std::uint32_t shared,
+                   int tap_first, int tap_rows) {
+        const bool branching            = !branches.empty();
         const int q_floats              = query_heads * head_dim;
         const std::int64_t stage_stride = std::int64_t(prefill_ring) * head_dim;
         const LayerPlan& p = layers[li];
@@ -2085,16 +2348,26 @@ struct Executor::Impl {
         project_qkv(q8 ? nullptr : &x, q8 ? &xq : nullptr, p, t, qkv);
         auto* q = static_cast<float*>(workspace->alloc_bytes(std::size_t(t) * q_floats * 4).data);
         const bool quantized = p.full && kv.quantized();
+        const bool seals     = p.full && kv.sealed();
         const bool attends   = !(kv_only && p.full && li + 1 == layers.size() && !last_tap);
         float* attn          = nullptr;
         void* fa_space       = nullptr;
         std::size_t fa_bytes = 0;
-        if (attends) {
+        // A sealed block's staged rows and BF16 output.
+        __half* sealed_rows = nullptr;
+        Tensor attn_bf16;
+        if (seals) {
+            sealed_rows = static_cast<__half*>(
+                workspace->alloc_bytes(std::size_t(t) * 2 * kv_heads * head_dim * sizeof(__half))
+                    .data);
+            if (attends) { attn_bf16 = workspace->alloc(DType::BF16, {q_floats, t}); }
+        } else if (attends) {
             attn = static_cast<float*>(
                 workspace->alloc_bytes(std::size_t(t) * q_floats * 4).data);
             fa_bytes = gguf::flash_attention_workspace_bytes(head_dim, query_heads, kv_heads,
                                                              widest);
-            fa_space = workspace->alloc_bytes(fa_bytes).data;
+            // Pascal's flash attention keeps no stream-k partials: its workspace is empty.
+            if (fa_bytes != 0) { fa_space = workspace->alloc_bytes(fa_bytes).data; }
         }
         for (const PassPiece& pc : pieces) {
             const int first = int(pc.first);
@@ -2122,6 +2395,21 @@ struct Executor::Impl {
                                              : static_cast<const __half*>(p.k.p) + seq_offset;
             const __half* full_v = quantized ? static_cast<const __half*>(full_stage_v.p)
                                              : static_cast<const __half*>(p.v.p) + seq_offset;
+            if (seals) {
+                const std::int64_t kv_floats = std::int64_t(kv_heads) * head_dim;
+                __half* k                    = sealed_rows + std::int64_t(pc.row) * kv_floats;
+                __half* v                    = k + std::int64_t(t) * kv_floats;
+                qa.k_cache                   = k;
+                qa.v_cache                   = v;
+                qa.head_stride               = head_dim;
+                qa.slots                     = static_cast<const std::int32_t*>(d_row_slots.p);
+                kernels::qkv_post(qa, stream);
+                sealed_piece(p, pc, qa.q_out, k, v, d_pos + pc.row, branches, shared,
+                             attends ? static_cast<__nv_bfloat16*>(attn_bf16.data) +
+                                           std::int64_t(pc.row) * q_floats
+                                     : nullptr);
+                continue;
+            }
             kernels::RingCopyArgs keep;
             keep.kv_heads = kv_heads;
             keep.head_dim = head_dim;
@@ -2213,9 +2501,11 @@ struct Executor::Impl {
             }
         }
         if (!attends) { return false; }
-        Tensor attn_bf16 = workspace->alloc(DType::BF16, {q_floats, t});
-        kernels::f32_to_bf16(attn, static_cast<__nv_bfloat16*>(attn_bf16.data),
-                             std::int64_t(t) * q_floats, stream);
+        if (!seals) {
+            attn_bf16 = workspace->alloc(DType::BF16, {q_floats, t});
+            kernels::f32_to_bf16(attn, static_cast<__nv_bfloat16*>(attn_bf16.data),
+                                 std::int64_t(t) * q_floats, stream);
+        }
         project_residual(attn_bf16, p.output, h, t);
         const bool last = li + 1 == layers.size();
         // The final rows in BF16 too when a branch pass or a pass of several pieces gathers
@@ -2241,7 +2531,6 @@ struct Executor::Impl {
                                          [](const PassPiece& pc) { return pc.logit_rows == 0; });
         const bool branching = !branches.empty();
         const bool several   = pieces.size() > 1;
-        const bool last_tap  = spine && spine->tap_of(std::uint32_t(layers.size() - 1)) >= 0;
         for (const PassPiece& pc : pieces) {
             if (pc.first + std::uint32_t(pc.t) > options.max_context) {
                 throw std::invalid_argument("flint forward: context capacity exceeded");
@@ -2291,6 +2580,7 @@ struct Executor::Impl {
             kernels::build_mask(mask_ring + std::size_t(pc.row) * prefill_ring, pc.t, prefill_ring,
                                 int(pc.first), prefill_ring, window, stream, d_branch_starts,
                                 int(shared));
+            if (mask_full == nullptr) { continue; }
             kernels::build_mask(mask_full + pc.mask_at, pc.t, pc.full_slots, int(pc.first), 0, 0,
                                 stream, d_branch_starts, int(shared));
         }
@@ -2303,14 +2593,27 @@ struct Executor::Impl {
         if (q8) { xq = alloc_q8(hidden, t); }
         kernels::rms_norm(h, layers.front().input_norm, hidden, t, eps,
                           q8 ? nullptr : static_cast<__nv_bfloat16*>(x.data), stream, xq.rows);
-        // The drafter's taps of the rows the sequence keeps (a branch pass's shared rows), the
-        // last window of them: no earlier one is visible past the chunk.
+        // The drafter's taps of the rows the sequence keeps (a branch pass's shared rows), those
+        // within its window before `state_at` (or the end of the kept rows): earlier positions
+        // leave the ring before any checkpoint or draft reads them.
         const int kept_rows = branching ? int(shared) : t;
-        const int tap_rows  = spine ? std::min(kept_rows, int(spine->window())) : 0;
-        const int tap_first = kept_rows - tap_rows;
+        const std::int64_t tap_end =
+            pieces.front().state_at == 0
+                ? std::int64_t(pieces.front().first) + kept_rows
+                : std::int64_t(pieces.front().state_at);
+        const int tap_first =
+            !spine
+                ? kept_rows
+                : int(std::clamp<std::int64_t>(
+                      tap_end - std::int64_t(spine->window()) - std::int64_t(pieces.front().first),
+                      0, kept_rows));
+        const int tap_rows  = kept_rows - tap_first;
+        const bool last_tap =
+            spine && tap_rows > 0 && spine->tap_of(std::uint32_t(layers.size() - 1)) >= 0;
         for (std::size_t li = 0; li < layers.size(); ++li) {
-            if (!run_block(li, pieces, t, h, x, xq, q8, mask_ring, mask_full, windows, widest, d_pos,
-                           kv_only, last_tap, branching, several, shared, tap_first, tap_rows)) {
+            if (!run_block(li, pieces, t, h, x, xq, q8, mask_ring, mask_full, windows, widest,
+                           d_pos, kv_only, last_tap, branches, several, shared, tap_first,
+                           tap_rows)) {
                 break;
             }
         }
@@ -2369,10 +2672,46 @@ struct Executor::Impl {
 
     // ---- Decode ---------------------------------------------------------------------------------------
 
+    // A decode call's attention over the F16 caches or the quantized planes.
+    void decode_planes(const LayerPlan& p, const float* q, int b, const kernels::Q8Rows& out_q,
+                       __nv_bfloat16* out) {
+        auto scope       = workspace->scope();
+        const int splits = p.full ? decode_splits_full : decode_splits_sliding;
+        kernels::DecodeAttentionArgs da;
+        da.q           = q;
+        da.k_cache     = static_cast<const __half*>(p.k.p);
+        da.v_cache     = static_cast<const __half*>(p.v.p);
+        da.k_plane     = p.k_plane;
+        da.v_plane     = p.v_plane;
+        da.sinks       = p.sinks;
+        da.seq_stride  = p.seq_stride;
+        da.head_stride = p.head_stride;
+        da.sequences   = static_cast<const std::int32_t*>(d_sequences.p);
+        da.positions   = static_cast<const std::int32_t*>(d_positions.p);
+        da.batch       = b;
+        da.query_heads = query_heads;
+        da.kv_heads    = kv_heads;
+        da.head_dim    = head_dim;
+        da.ring        = p.ring;
+        da.window      = window;
+        da.splits      = splits;
+        da.scale       = 1.0f / std::sqrt(float(head_dim));
+        da.partial =
+            static_cast<float*>(workspace
+                                    ->alloc_bytes(kernels::decode_attention_workspace_floats(
+                                                      b, query_heads, head_dim, splits) *
+                                                  4)
+                                    .data);
+        da.out_q = out_q;
+        da.out   = out;
+        kernels::decode_attention(da, stream);
+    }
+
     // One token per row; tokens, positions and sequences already staged on the device. With
     // `keep` (a decode step) each row's drafter taps go into its sequence's lane; a verification
-    // keeps them for commit().
-    void decode_body(int b, bool keep) {
+    // keeps them for commit(). With `one` the rows are one sequence's consecutive positions, which
+    // a sealed block reads in one pass over its pages.
+    void decode_body(int b, bool keep, bool one = false) {
         prompt_pass = false;
         workspace->reset();
         auto scope = workspace->scope();
@@ -2395,9 +2734,11 @@ struct Executor::Impl {
         // One row guesses each MoE block's experts from the block before (guess()).
         const bool guess_call = guess_budget > 0 && b == 1;
         bool guessed          = false;
+        const bool ahead_call = ahead != nullptr && b <= ahead->columns();
         for (std::size_t li = 0; li < layers.size(); ++li) {
             const LayerPlan& p = layers[li];
             auto layer_scope   = workspace->scope();
+            if (ahead_call) { read_weights_ahead(li); }
             auto* qkv = static_cast<float*>(
                 workspace->alloc_bytes(std::size_t(b) * p.qkv_rows * 4).data);
             project_qkv(q8 ? nullptr : &x, q8 ? &xq : nullptr, p, b, qkv);
@@ -2417,7 +2758,19 @@ struct Executor::Impl {
             qa.q_out       = q;
             qa.sequences   = static_cast<const std::int32_t*>(d_sequences.p);
             const bool quantized = p.full && kv.quantized();
-            if (quantized) {
+            const bool seals     = p.full && kv.sealed();
+            if (seals) {
+                auto* rows = static_cast<__half*>(
+                    workspace
+                        ->alloc_bytes(std::size_t(b) * 2 * kv_heads * head_dim * sizeof(__half))
+                        .data);
+                qa.k_cache     = rows;
+                qa.v_cache     = rows + std::int64_t(b) * kv_heads * head_dim;
+                qa.seq_stride  = 0;
+                qa.head_stride = head_dim;
+                qa.ring        = 0;
+                qa.slots       = static_cast<const std::int32_t*>(d_row_slots.p);
+            } else if (quantized) {
                 // Row r's K and V at slot r of a workspace staging, then into the planes at its
                 // sequence and position.
                 auto* stage    = static_cast<__half*>(workspace->alloc_bytes(
@@ -2444,43 +2797,24 @@ struct Executor::Impl {
                     ops::kv128::rotate_queries(q, std::int64_t(b) * query_heads, stream);
                 }
             }
-            const int splits = p.full ? decode_splits_full : decode_splits_sliding;
-            auto* partial    = static_cast<float*>(
-                workspace->alloc_bytes(kernels::decode_attention_workspace_floats(
-                                           b, query_heads, head_dim, splits) * 4).data);
             Q8Act attn;
             Tensor attn_x;
-            if (q8) {
-                attn = alloc_q8(q_floats, b);
+            if (q8) { attn = alloc_q8(q_floats, b); }
+            if (!q8 || seals) { attn_x = workspace->alloc(DType::BF16, {q_floats, b}); }
+            if (seals) {
+                auto call = sealed_call(p, q, qa.k_cache, qa.v_cache, one ? b : 1, one ? 1 : b);
+                call.positions = static_cast<const std::int32_t*>(d_positions.p);
+                call.sequences = static_cast<const std::int32_t*>(d_sequences.p);
+                call.out       = static_cast<__nv_bfloat16*>(attn_x.data);
+                sealed.attend(sealed_layer(p), call, *workspace, stream);
+                if (q8) {
+                    gguf::quantize_vector_activation(call.out, q_floats, b, nullptr, attn.base,
+                                                     stream);
+                }
             } else {
-                attn_x = workspace->alloc(DType::BF16, {q_floats, b});
+                decode_planes(p, q, b, q8 ? attn.rows : kernels::Q8Rows{},
+                              q8 ? nullptr : static_cast<__nv_bfloat16*>(attn_x.data));
             }
-            kernels::DecodeAttentionArgs da;
-            da.q           = q;
-            da.k_cache     = static_cast<const __half*>(p.k.p);
-            da.v_cache     = static_cast<const __half*>(p.v.p);
-            da.k_plane     = p.k_plane;
-            da.v_plane     = p.v_plane;
-            da.sinks       = p.sinks;
-            da.seq_stride  = p.seq_stride;
-            da.head_stride = p.head_stride;
-            da.sequences   = static_cast<const std::int32_t*>(d_sequences.p);
-            da.positions   = static_cast<const std::int32_t*>(d_positions.p);
-            da.batch       = b;
-            da.query_heads = query_heads;
-            da.kv_heads    = kv_heads;
-            da.head_dim    = head_dim;
-            da.ring        = p.ring;
-            da.window      = window;
-            da.splits      = splits;
-            da.scale       = 1.0f / std::sqrt(float(head_dim));
-            da.partial     = partial;
-            if (q8) {
-                da.out_q = attn.rows;
-            } else {
-                da.out = static_cast<__nv_bfloat16*>(attn_x.data);
-            }
-            kernels::decode_attention(da, stream);
             if (q8) {
                 vector_f32(attn, p.output, b, h, hidden, 0, true);
             } else {
@@ -2498,6 +2832,7 @@ struct Executor::Impl {
             }
             store_tap(li, h, 0, b);
         }
+        if (ahead_call) { ahead->join(stream); }
         if (guessed) {
             // The last read-ahead joins the main stream (a captured graph ends joined).
             CUDA_CHECK(cudaEventRecord(guess_done, guess_stream));
@@ -2577,7 +2912,10 @@ struct Executor::Impl {
         } else {
             decode_body(b, true);
         }
-        for (int i = 0; i < b; ++i) { positions[sequences[i]] += 1; }
+        for (int i = 0; i < b; ++i) {
+            const std::uint32_t at = positions[sequences[i]]++;
+            seal_rows(sequences[i], at, at + 1);
+        }
     }
 
     // ---- Speculative rounds ------------------------------------------------------------------------
@@ -2585,7 +2923,7 @@ struct Executor::Impl {
     void verify(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> tokens,
                 std::span<const std::uint32_t> widths = {}) {
         const int n = int(sequences.size());
-        if (options.draft_tokens == 0 || n <= 0 ||
+        if (verify_drafts == 0 || n <= 0 ||
             (widths.empty() && tokens.size() % sequences.size() != 0) ||
             (!widths.empty() && widths.size() != sequences.size())) {
             throw std::invalid_argument("flint verify: invalid call");
@@ -2594,7 +2932,7 @@ struct Executor::Impl {
         if (row_widths.empty()) { row_widths.assign(n, std::uint32_t(tokens.size()) / n); }
         int rows = 0;
         for (const std::uint32_t w : row_widths) {
-            if (w < 1 || w > options.draft_tokens + 1) {
+            if (w < 1 || w > verify_drafts + 1) {
                 throw std::invalid_argument("flint verify: invalid width");
             }
             rows += int(w);
@@ -2621,7 +2959,9 @@ struct Executor::Impl {
             back(sequences[j], positions[sequences[j]] + row_widths[j], false);
         }
         stage(tokens, pos, seq);
-        run_graph(16 + std::uint32_t(rows), [&] { decode_body(rows, false); });
+        const bool one = n == 1;
+        run_graph((one || !kv.sealed() ? 16 : 32) + std::uint32_t(rows),
+                  [&] { decode_body(rows, false, one); });
         verify_widths = std::move(row_widths);
     }
 
@@ -2641,6 +2981,7 @@ struct Executor::Impl {
             if (spine) {
                 spine->commit(spine->lane(s), positions[s], std::uint32_t(column), kept[j], stream);
             }
+            seal_rows(s, positions[s], positions[s] + kept[j]);
             positions[s] += kept[j];
         }
         verify_widths.clear();
@@ -2689,9 +3030,9 @@ struct Executor::Impl {
                 for (const std::uint32_t s : sequences) { positions[s] = 0; }
             }
         }
-        if (options.draft_tokens > 0) {
+        if (verify_drafts > 0) {
             const std::uint32_t s = 0;
-            std::vector<std::int32_t> row(options.draft_tokens + 1, 2);
+            std::vector<std::int32_t> row(verify_drafts + 1, 2);
             for (int pass = 0; pass < 2; ++pass) {
                 verify({&s, 1}, row);
                 const std::uint32_t one = 1;
@@ -2711,12 +3052,19 @@ struct Executor::Impl {
         }
     }
 
-    // A sliding block's ring buffers of one sequence, (start, bytes): K and V.
-    std::array<std::pair<std::uint8_t*, std::size_t>, 2> ring_buffers(const LayerPlan& p,
-                                                                      std::uint32_t sequence) const {
+    // What a block holds of one sequence beside rows by position, (start, bytes) of K and V: a
+    // sliding block's rings or a sealed full block's edge store; nothing for another full block.
+    std::vector<std::pair<std::uint8_t*, std::size_t>> ring_buffers(const LayerPlan& p,
+                                                                    std::uint32_t sequence) const {
+        if (p.full && !kv.sealed()) { return {}; }
+        if (p.full) {
+            const std::size_t bytes = sealed.edge_bytes() / 2;
+            auto* edges             = static_cast<std::uint8_t*>(p.edges.p) + 2 * bytes * sequence;
+            return {{edges, bytes}, {edges + bytes, bytes}};
+        }
         const std::size_t bytes = std::size_t(p.seq_stride) * sizeof(__half);
-        return {{{static_cast<std::uint8_t*>(p.k.p) + sequence * bytes, bytes},
-                 {static_cast<std::uint8_t*>(p.v.p) + sequence * bytes, bytes}}};
+        return {{static_cast<std::uint8_t*>(p.k.p) + sequence * bytes, bytes},
+                {static_cast<std::uint8_t*>(p.v.p) + sequence * bytes, bytes}};
     }
 
     void copy_rings(std::uint32_t sequence, bool save) {
@@ -2726,7 +3074,6 @@ struct Executor::Impl {
             spine->copy_lane(save ? live : kept, save ? kept : live, stream);
         }
         for (const LayerPlan& p : layers) {
-            if (p.full) { continue; }
             const auto rings = ring_buffers(p, sequence);
             for (std::size_t i = 0; i < rings.size(); ++i) {
                 auto* kept = static_cast<std::uint8_t*>(p.checkpoint[i].p) + sequence * rings[i].second;
@@ -2736,22 +3083,34 @@ struct Executor::Impl {
         }
     }
 
-    [[nodiscard]] std::uint64_t image_bytes(std::uint32_t position) const {
+    // The blocks an image at `position` starts with.
+    [[nodiscard]] std::uint32_t image_blocks(std::uint32_t position) const noexcept {
+        return options.image_blocks ? whole_image_blocks(position) : 0;
+    }
+
+    // The full-attention rows of `tokens` positions.
+    [[nodiscard]] std::uint64_t full_bytes(std::uint32_t tokens) const {
         std::uint64_t bytes = 0;
         for (const LayerPlan& p : layers) {
-            if (p.full) {
-                bytes += std::uint64_t(kv_heads) * position * full_row_bytes();
-            } else {
-                for (const auto& ring : ring_buffers(p, 0)) { bytes += ring.second; }
-            }
+            if (p.full) { bytes += std::uint64_t(kv_heads) * tokens * full_row_bytes(); }
+        }
+        return bytes;
+    }
+
+    [[nodiscard]] std::uint64_t image_bytes(std::uint32_t position) const {
+        std::uint64_t bytes = full_bytes(position);
+        for (const LayerPlan& p : layers) {
+            for (const auto& ring : ring_buffers(p, 0)) { bytes += ring.second; }
         }
         return bytes + (spine ? spine->image_bytes(position) : 0);
     }
 
-    // Copies a sequence's image between the device and the host pages: the rings (from or to its
-    // checkpoint with `checkpoint`) and the full-attention rows below `position`.
+    // Copies a sequence's image between the device and the host pages from page `first_page` on:
+    // its blocks, then the rings (from or to its checkpoint with `checkpoint`) and the
+    // full-attention rows past them below `position`.
     void copy_image(std::uint32_t sequence, std::uint32_t position, std::span<std::byte* const> pages,
-                    std::size_t page_bytes, bool save, bool checkpoint) {
+                    std::size_t page_bytes, bool save, bool checkpoint,
+                    std::size_t first_page = 0) {
         if (page_bytes == 0 || pages.size() < (image_bytes(position) + page_bytes - 1) / page_bytes) {
             throw std::invalid_argument("flint image: pages do not hold the image");
         }
@@ -2760,7 +3119,9 @@ struct Executor::Impl {
             while (bytes > 0) {
                 const std::size_t in_page = std::min(bytes, page_bytes - at % page_bytes);
                 std::byte* host           = pages[at / page_bytes] + at % page_bytes;
-                if (save) {
+                if (at / page_bytes < first_page) {
+                    // held already
+                } else if (save) {
                     CUDA_CHECK(cudaMemcpyAsync(host, device, in_page, cudaMemcpyDeviceToHost, stream));
                 } else {
                     CUDA_CHECK(cudaMemcpyAsync(device, host, in_page, cudaMemcpyHostToDevice, stream));
@@ -2770,20 +3131,26 @@ struct Executor::Impl {
                 at += in_page;
             }
         };
-        for (const LayerPlan& p : layers) {
-            if (p.full) {
-                // Each head's positions below `position`, area by area (F16 K and V, or the
-                // planes' codes and scales).
-                for (const KvArea* area : full_areas(p)) {
-                    auto* base = static_cast<std::uint8_t*>(area->p) +
-                                 std::size_t(sequence) * kv_heads * area->row_bytes;
-                    for (int h = 0; h < kv_heads; ++h) {
-                        copy(base + h * area->row_bytes,
-                             std::size_t(position) * area->position_bytes);
-                    }
+        // Each head's positions [begin, end) of a full-attention layer, area by area (F16 K and V,
+        // the planes' codes and scales, or the sealed pages of every head).
+        const auto full = [&](const LayerPlan& p, std::size_t begin, std::size_t end) {
+            for (const KvArea* area : full_areas(p)) {
+                auto* base = static_cast<std::uint8_t*>(area->p) +
+                             std::size_t(sequence) * area->rows * area->row_bytes +
+                             begin * area->position_bytes;
+                for (int h = 0; h < area->rows; ++h) {
+                    copy(base + h * area->row_bytes, (end - begin) * area->position_bytes);
                 }
-                continue;
             }
+        };
+        const std::size_t whole = std::size_t(image_blocks(position)) * kImageBlockTokens;
+        for (std::size_t begin = 0; begin < whole; begin += kImageBlockTokens) {
+            for (const LayerPlan& p : layers) {
+                if (p.full) { full(p, begin, begin + kImageBlockTokens); }
+            }
+        }
+        for (const LayerPlan& p : layers) {
+            if (p.full) { full(p, whole, position); }
             const auto rings = ring_buffers(p, sequence);
             for (std::size_t i = 0; i < rings.size(); ++i) {
                 std::uint8_t* device =
@@ -2796,9 +3163,10 @@ struct Executor::Impl {
     }
 
     SequenceImage save_image(std::uint32_t sequence, const SequenceSnapshot* at,
-                             std::span<std::byte* const> pages, std::size_t page_bytes) {
+                             std::span<std::byte* const> pages, std::size_t page_bytes,
+                             std::size_t first_page) {
         const std::uint32_t position = at != nullptr ? at->position : positions.at(sequence);
-        copy_image(sequence, position, pages, page_bytes, true, at != nullptr);
+        copy_image(sequence, position, pages, page_bytes, true, at != nullptr, first_page);
         return {position};
     }
 
@@ -2810,6 +3178,7 @@ struct Executor::Impl {
         back(sequence, image.position, false);
         copy_image(sequence, image.position, pages, page_bytes, false, false);
         positions.at(sequence)  = image.position;
+        image_floors.loaded(sequence);
         ring_floor.at(sequence) = image.position;
     }
 
@@ -2821,25 +3190,34 @@ struct Executor::Impl {
     void restore(std::uint32_t sequence, const SequenceSnapshot& from) {
         copy_rings(sequence, false);
         positions[sequence]  = from.position;
+        image_floors.lower(sequence, from.position);
         ring_floor[sequence] = from.position;
     }
 
     // A position's window lies in the rings while the sequence has written fewer positions past
     // it than the rings hold beyond the window and a round's drafts, and the rings held the
-    // window before it when they last came whole. The full-attention rows are kept by position.
+    // window before it when they last came whole. The full-attention rows are kept by position; a
+    // sealed cache's edge store holds fewer than the rings.
+    [[nodiscard]] std::int64_t rewind_slack() const {
+        const std::int64_t rings = std::int64_t(ring) - window - std::int64_t(verify_drafts);
+        return kv.sealed() ? std::min<std::int64_t>(
+                                 rings, models::SealedSequences::rewind_reach(verify_drafts))
+                           : rings;
+    }
+
     std::uint32_t rewind_reach(std::uint32_t sequence, std::uint32_t position) const {
         if (position < ring_floor.at(sequence) || position > positions.at(sequence)) { return 0; }
-        const std::int64_t slack = std::int64_t(ring) - window - std::int64_t(options.draft_tokens);
-        return slack > 0 ? std::uint32_t(slack) : 0;
+        return std::uint32_t(std::max<std::int64_t>(0, rewind_slack()));
     }
 
     bool rewind(std::uint32_t sequence, std::uint32_t tokens) {
         const std::uint32_t at = positions.at(sequence);
-        const std::int64_t slack = std::int64_t(ring) - window - std::int64_t(options.draft_tokens);
-        if (tokens > at || at - tokens < ring_floor[sequence] || std::int64_t(tokens) > slack) {
+        if (tokens > at || at - tokens < ring_floor[sequence] ||
+            std::int64_t(tokens) > rewind_slack()) {
             return false;
         }
         positions[sequence] = at - tokens;
+        image_floors.lower(sequence, at - tokens);
         return true;
     }
 };
@@ -2866,8 +3244,17 @@ std::uint64_t Executor::image_bytes(std::uint32_t position) const {
 }
 
 SequenceImage Executor::save_image(std::uint32_t sequence, const SequenceSnapshot* at,
-                                   std::span<std::byte* const> pages, std::size_t page_bytes) {
-    return impl_->save_image(sequence, at, pages, page_bytes);
+                                   std::span<std::byte* const> pages, std::size_t page_bytes,
+                                   std::size_t first_page) {
+    return impl_->save_image(sequence, at, pages, page_bytes, first_page);
+}
+
+std::uint64_t Executor::image_stable_bytes(std::uint32_t position) const {
+    return impl_->full_bytes(impl_->image_blocks(position) * kImageBlockTokens);
+}
+
+std::uint32_t Executor::take_image_floor(std::uint32_t sequence) {
+    return impl_->image_floors.take(sequence);
 }
 
 void Executor::load_image(std::uint32_t sequence, const SequenceImage& image,
@@ -2877,6 +3264,7 @@ void Executor::load_image(std::uint32_t sequence, const SequenceImage& image,
 
 void Executor::reset(std::uint32_t sequence) {
     impl_->positions.at(sequence)  = 0;
+    impl_->image_floors.lower(sequence, 0);
     impl_->ring_floor.at(sequence) = 0;
     impl_->release(sequence);
 }
@@ -2906,8 +3294,8 @@ std::string Executor::expert_cpu_description() const {
 }
 
 void Executor::forward(std::uint32_t sequence, std::span<const std::int32_t> tokens,
-                       std::uint32_t logit_rows) {
-    impl_->forward(sequence, tokens, logit_rows);
+                       std::uint32_t logit_rows, std::uint32_t state_at) {
+    impl_->forward(sequence, tokens, logit_rows, {}, 0, state_at);
 }
 
 void Executor::forward_branches(std::uint32_t sequence, std::span<const std::int32_t> tokens,
@@ -2918,6 +3306,11 @@ void Executor::forward_branches(std::uint32_t sequence, std::span<const std::int
 void Executor::forward_pieces(std::span<const PromptPiece> pieces) { impl_->forward_pieces(pieces); }
 
 bool Executor::shares_prompt_passes() const noexcept { return !impl_->spine; }
+void Executor::score(std::uint32_t sequence, std::span<const std::int32_t> tokens,
+                     std::size_t first_row, const LogitRows& take) {
+    impl_->score(sequence, tokens, first_row, take);
+}
+
 std::uint32_t Executor::prompt_step() const noexcept {
     return impl_->span_tokens != 0 ? impl_->span_tokens : impl_->options.prefill_chunk;
 }
@@ -2948,6 +3341,8 @@ Tensor Executor::logits(std::uint32_t rows) const {
 cudaStream_t Executor::head_stream() const noexcept { return impl_->stream; }
 
 std::uint32_t Executor::draft_tokens() const noexcept { return impl_->options.draft_tokens; }
+
+std::uint32_t Executor::verify_tokens() const noexcept { return impl_->verify_drafts; }
 
 void Executor::verify(std::span<const std::uint32_t> sequences,
                       std::span<const std::int32_t> tokens, std::span<const std::uint32_t> widths) {

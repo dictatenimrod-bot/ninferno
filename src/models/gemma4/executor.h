@@ -21,13 +21,16 @@
 // leaves the output exact.
 
 #include "core/device.h"
+#include "core/device_buffer.h"
 #include "core/expert_disk.h"
 #include "core/tensor.h"
 #include "models/expert_profile.h"
 #include "models/gemma4/kv_format.h"
 #include "models/gemma4/model.h"
+#include "models/score_rows.h"
 #include "ninfer/ops/rope.h"
 #include "ninfer/ops/sampling.h"
+#include "runtime/contract/vision_embedding_cache.h"
 
 #include <cuda_runtime.h>
 
@@ -42,11 +45,14 @@ namespace ninfer::models::gemma4 {
 
 // The device lacks the memory the options need (the caches, or the workspace and CUDA graphs
 // beside them); the message names the amounts.
-struct InsufficientMemory : std::runtime_error {
-    using std::runtime_error::runtime_error;
+struct InsufficientMemory : DeviceMemoryExhausted {
+    using DeviceMemoryExhausted::DeviceMemoryExhausted;
 };
 
 struct ExecutorOptions {
+    // Sequence images start with their whole blocks of positions (core/image_blocks.h), so later
+    // images of a state can share them (--host-cache-sharing).
+    bool image_blocks = false;
     // GGUF NVFP4 routed experts take NVFP4 activations in their matrix products on a device that
     // runs the 120a code (gguf::moe_matrix_fp4); false keeps q8_1 (--nvfp4-w4a16,
     // --nvfp4-w4a8-int).
@@ -58,6 +64,12 @@ struct ExecutorOptions {
     // Drafts a speculative round may propose per sequence (0: no assistant); a verification's rows,
     // the anchors and drafts of all its sequences, are at most 8.
     std::uint32_t draft_tokens = 0;
+    // End the assistant's chain after its first token at or below this probability.
+    float draft_min_p = 0.0F;
+    // Drafts of a context lookup a round may verify per sequence (--lookup-draft-tokens), beside
+    // the drafter's: the verification and the rings take the wider of the two, the drafter keeps
+    // draft_tokens. 0: no lookup.
+    std::uint32_t lookup_tokens = 0;
     // Prompt chunks may carry media (a model loaded with its vision tower): the most patches one
     // media unit (an image or a video frame) has, which also bounds a batch of units the device
     // tower encodes at once. 0: text only.
@@ -99,12 +111,14 @@ struct ExecutorOptions {
 // (grid_w / pooling) x (grid_h / pooling) soft tokens fill the rows from there. The units come as
 // their patches, BF16 [units][grid_h * grid_w][patch features] in host memory, which the device
 // tower encodes, or as soft-token embeddings already computed (the CPU tower), BF16
-// [units][tokens][hidden] in host memory.
+// [units][tokens][hidden] in host memory. `keys` names each unit's soft tokens in the cache
+// forward() takes, which gets those it encodes.
 struct ChunkMedia {
     std::int32_t grid_w = 0, grid_h = 0;
     std::span<const std::uint16_t> patches;
     std::span<const std::uint16_t> embeddings;
     std::vector<std::uint32_t> rows;
+    std::vector<runtime::VisionEmbeddingKey> keys;
 };
 
 // One sequence's prompt tokens in a shared prompt pass (Executor::forward_pieces).
@@ -185,7 +199,14 @@ public:
     // carries no media, its logit rows lie in its last chunk, and each of its chunks computes the
     // bits it would alone.
     void forward(std::uint32_t sequence, std::span<const std::int32_t> tokens,
-                 std::uint32_t logit_rows, std::span<const ChunkMedia> media = {});
+                 std::uint32_t logit_rows, std::span<const ChunkMedia> media = {},
+                 std::uint32_t state_at = 0, runtime::VisionEmbeddingCache* media_cache = nullptr);
+    // Runs `tokens`, of any count the sequence has room for, at its next positions and hands `take`
+    // the logits of the rows from `first_row` on, in order. Where prompt_step() is a span, the
+    // tokens run a span at a time, so that experts kept off the GPU cross the bus once for its
+    // rows; else in chunks of up to kMaxLogitRows.
+    void score(std::uint32_t sequence, std::span<const std::int32_t> tokens, std::size_t first_row,
+               const LogitRows& take);
     // Branches of a text prompt in one pass, each continuing the sequence from its position:
     // branch b runs `lengths[b]` of `tokens` (in branch order, at most prefill_chunk in all, at
     // most kMaxLogitRows branches) at the positions after the sequence's, seeing the sequence's
@@ -218,6 +239,8 @@ public:
     // a commit has left the target's hidden state after its last fed token; with a DSpine drafter,
     // once it holds a position.
     [[nodiscard]] std::uint32_t draft_tokens() const noexcept;
+    // The most drafts a verification takes per sequence: the drafter's or a lookup's, the wider.
+    [[nodiscard]] std::uint32_t verify_tokens() const noexcept;
     [[nodiscard]] bool can_draft(std::uint32_t sequence) const;
     // `steps` (1..draft_tokens) drafts after each sequence's anchor, the token its next position
     // takes: drafts[j * steps + i] is sequence j's i-th draft, the assistant's argmax. With
@@ -225,10 +248,13 @@ public:
     // sequence j is drawn from the assistant's distribution under configs[j] with the key
     // (configs[j].seed, lengths[j] + i + 1, kSamplePurposeDecode), the key of the verification
     // column that draws the target's token at its place; a row at temperature 0 takes the argmax.
+    // With extents, return each row's length through the first token at or below draft_min_p.
+    // Unused columns of that row contain zero.
     void draft(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> anchors,
                std::span<std::int32_t> drafts, std::uint32_t steps,
                std::span<const ops::SamplingConfig> configs = {},
-               std::span<const std::int32_t> lengths    = {});
+               std::span<const std::int32_t> lengths = {},
+               std::span<std::uint32_t> extents = {});
     // The DSpine drafter's proposals (ExecutorOptions::dspine): for each of up to eight `sequences`
     // (distinct), the k (1..draft_tokens) greedy drafts after its anchor, the token its next
     // position takes, and each draft's probability under the drafter's refined law;
@@ -236,9 +262,9 @@ public:
     // the host.
     void draft(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> anchors,
                std::uint32_t k, std::span<std::int32_t> drafts, std::span<float> confidence);
-    // widths[j] tokens of sequence j (its anchor, then its drafts; without widths, tokens.size() /
-    // sequences.size() each) at its next positions, as decode rows: logits one column each,
-    // sequence by sequence. The positions advance only with commit().
+    // widths[j] (1..verify_tokens() + 1) tokens of sequence j (its anchor, then its drafts; without
+    // widths, tokens.size() / sequences.size() each) at its next positions, as decode rows: logits
+    // one column each, sequence by sequence. The positions advance only with commit().
     void verify(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> tokens,
                 std::span<const std::uint32_t> widths = {});
     // Keeps the first kept[j] (1..its width) of sequence j's verified tokens.
@@ -269,8 +295,14 @@ public:
     // Snapshots, restores and image copies are enqueued on the executor's stream, ordered with
     // the work around them, and the host does not wait for them: device work enqueued later sees
     // them done, and pages are only to be rewritten by later image copies.
+    // The pages before `first_page` hold their bytes already.
     SequenceImage save_image(std::uint32_t sequence, const SequenceSnapshot* at,
-                             std::span<std::byte* const> pages, std::size_t page_bytes);
+                             std::span<std::byte* const> pages, std::size_t page_bytes,
+                             std::size_t first_page = 0);
+    // The bytes at an image's start that every later image of the same state repeats (none
+    // without ExecutorOptions::image_blocks), and ImageFloors::take.
+    [[nodiscard]] std::uint64_t image_stable_bytes(std::uint32_t position) const;
+    std::uint32_t take_image_floor(std::uint32_t sequence);
     // Makes the sequence hold the image's state.
     void load_image(std::uint32_t sequence, const SequenceImage& image,
                     std::span<std::byte* const> pages, std::size_t page_bytes);

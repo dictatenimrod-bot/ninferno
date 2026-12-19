@@ -158,6 +158,12 @@ struct ThinkingControlOptions {
     // Effective thinking budget derived from capacity and control requirements.
     // When omitted, defaults to budget.
     std::optional<std::uint32_t> effective_budget;
+    // The output tokens kept for the answer, with a budget or without. Reasoning still open when
+    // only these (at most a third of the request's output, or 64) and the close control are left
+    // closes as a reached budget does. 0 keeps none.
+    std::uint32_t answer_reserve = 0;
+    // What ninfer-cli and ninfer-serve keep by default.
+    static constexpr std::uint32_t kDefaultAnswerReserve = 512;
     // Whether canonical early-close guidance and control tokens can be inserted.
     bool early_close_available = true;
     ReasoningLoopAction loop   = ReasoningLoopAction::Off;
@@ -198,6 +204,13 @@ struct ExecutionOptions {
     // token. Sampling masks every token that would complete a string, in every speculative
     // column. Requires an Engine started with structured_output, whose masks carry the bans.
     std::vector<std::string> bad_words;
+    // Unicode scripts whose letters the generated text never contains (Script property, Unicode
+    // 17): long names or four-letter codes in any case, `Katakana_Or_Hiragana`, or `CJK` for Han,
+    // Hiragana, Katakana, Hangul and Bopomofo; at most 32 entries, never Common, Inherited or
+    // Unknown. Sampling masks every token whose bytes hold a letter of a banned script or end
+    // inside a character that could be one, in every speculative column. Requires an Engine
+    // started with structured_output, whose masks carry the bans.
+    std::vector<std::string> banned_scripts;
     SamplingOverrides sampling;
     // Present on a thinking request: from the token after the model closes its reasoning block,
     // sampling switches to these values, omitted ones taken from the post-thinking preset and an
@@ -439,6 +452,11 @@ struct PromptOptions {
     // Function the caller selected. Its call opener is appended to the generation prompt, so the
     // answer can only continue inside that call. Requires a new assistant turn with thinking off.
     std::string forced_tool_name;
+    // The answer's JSON format as the chat template sees it, OpenAI's `response_format`: None,
+    // JsonObject or JsonSchema. Mistral 5 writes it into its model settings as mistral-common
+    // does; templates without such a field ignore it. ExecutionOptions::structured_output still
+    // enforces the format.
+    StructuredOutputOptions response_format;
     // The generation prompt opens the answer itself, for a read of its first token (a typed
     // decision, a rerank judgement): Inkling 2, whose model writes each block's header itself,
     // gets its text block's header and opener. The other families' prompts already end where the
