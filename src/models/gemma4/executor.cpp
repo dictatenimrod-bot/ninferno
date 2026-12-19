@@ -1385,6 +1385,7 @@ struct Executor::Impl {
         global_slots = int(round_up(options.max_context + 1, 256));
         positions.assign(options.sequences, 0);
         ring_floor.assign(options.sequences, 0);
+        image_floors.assign(options.sequences);
         hold_rows = options.draft_tokens == 0 &&
                             ring - int(config.sliding_window) < int(kHoldRows)
                         ? kHoldRows
