@@ -17,7 +17,7 @@ Upstream-проект и документация: [iamwavecut.github.io/ninfer-
   - `NINFER_STRATA_PREFETCH=1` — статический prefetch экспертов следующего слоя (Strata lookahead) вместо learned wide successor. По умолчанию выключен. A/B-эксперименты на host/disk residency не показали выигрыша на `qwen4`/`tiel`.
   - `NINFER_STRATA_FUSED_GEMM=1` — opt-in прототип fused dequant + FP16 tensor-core SwiGLU для dense `q4_g64` `gate_up` на `sm_70`. По умолчанию выключен. Срабатывает только на dense `q4_g64` MLP-артефактах.
 - **Muse Glimmer 1.5 30B TP2.** Добавлен tensor parallelism на 2 GPU для Muse Glimmer. Пресет: [`configs/muse-glimmer-tp2.ini`](configs/muse-glimmer-tp2.ini) (`tensor-parallel = true`, `tensor-split = 0.5,0.5`, DFlash2 drafter, vision включён). DFlash2 drafter и vision tower работают под TP2.
-- **Фиксы Gemma 4 dense TP.** Исправлена инициализация Gemma 4 dense tensor-parallel executor для `verify_drafts` и `image_floors`; dense TP для Artemis 31B/12B доходит до ready и отвечает на запросы.
+- **Gemma 4 dense TP (только в форке) и фиксы.** Dense tensor parallelism для Gemma 4 (Artemis 31B/12B) — фича форка: upstream ninfer-all отклоняет `--tensor-parallel` для dense Gemma 4. Исправлена инициализация Gemma 4 dense tensor-parallel executor для `verify_drafts` и `image_floors`; dense TP для Artemis 31B/12B доходит до ready и отвечает на запросы.
 - **Sidecar component overlays (без пересборки base-артефакта).** `--component-overlay PATH` (повторяемый флаг, применяется после `--loop-adapter` по порядку) подключает однофайловый `.ninfer` overlay (`metadata.overlay: true`) к base-артефакту без изменения/пересборки base. Компоненты overlay заменяют компоненты base с тем же именем; cross-use (например, `final_hidden` drafter'а из overlay в base `text/output_head`) поддерживаются.
 - **Hot-swap LoRA для output head Qwen4 (реализовано, коммит `7c8169f22`).** Для output-head адаптеров Qwen4 переиспользуются существующие LoRA-флаги (подробности ниже).
 
@@ -189,23 +189,11 @@ Hot-swap LoRA для output head Qwen4 реализован в этом форк
 | Модель / кейс | Сборка | Пресет / сетап | Токены prompt/output | Prefill tok/s | Decode tok/s | MTP/spec accepted | Примечания |
 |---|---|---|---:|---:|---:|---:|---|
 | Artemis-31B Q6K MTP (`artemis-31b-q6k-mtp.ninfer`) | текущий форк (`build-sm70-b`) | `artemis-31b-tp`; 2×V100 TP 0.4/0.6; ctx 40000; rk4v4; spec mtp; draft 3; `NINFER_GEMMA4_MTP_HEADSPLIT=1`; `NINFER_GEMMA4_MTP_HEADSPLIT_FFN=0.47,0.53`; temp 0.8; top_p 0.95; max_tokens 512; `--no-prefix-reuse`; 5 записей `/home/nimrod/Projects/datasets/{gpu2,gpu1}/artemis/train.jsonl` (gpu2 idx 65,128,86; gpu1 idx 18,41), seeds 1001..1005 | 9621/106, 13349/512, 4224/512, 9388/512, 20622/462 | 1304 | 46.6 | 1068/3071 (34.8%) | общий wall 89.1 с (5 кейсов); prefill/decode по кейсам: 1330/78.7, 1320/47.6, 1420/48.1, 1360/43.1, 1240/43.8 |
-| Artemis-31B Q6K MTP (`artemis-31b-q6k-mtp.ninfer`) | pre-merge snapshot ninfer-all (`build-sm70`, `ga5191b412`) | тот же пресет/датасет/кейсы | те же prompt; output 101/491/512/512/512 | 1306 | 46.9 | 1095/3075 (35.6%) | лог: `/data/fast/tmp/real_pc4096.log`; разница в пределах шума прогона |
 | Qwen4-35B-A3B macaq 3-bit (`qwen4-macaq-3bit-vision.ninfer`) | текущий форк (`build-sm70-b`) | `qwen4-pipe2-800k`; 2×V100 stage-layers 20,20; ctx 800000; conc 2; rk4v4; spec mtp draft 1; vision 1; ngram table `/data/fast2/models/qwen4-35b-a3b-ngram-table.ninfer`; prefill-chunk 2048; ngram-draft-tokens 7; default prefix cache; dataset `/home/nimrod/Projects/datasets/gpu1/qwen4/train.jsonl` idx 0,2,4,6,8; temp 0.8; top_p 0.95; max_tokens 512; seeds 2001..2005 | agg 11778/1599; по кейсам 6075/468, 551/36, 1970/203, 1992/512, 1190/380 | 2873 | 135.3 | 653/960 (68.0%) | wall 15.7 с; prefill/decode по кейсам: 3000/129.6, 2140/134.9, 2840/131.7, 3000/140.1, 2590/138.6; лог `/data/fast/tmp/qwen4_ds_new.log` |
-| Qwen4-35B-A3B macaq 3-bit (`qwen4-macaq-3bit-vision.ninfer`) | pre-merge snapshot ninfer-all (`/data/fast/tmp/ninfer-serve-snap`) | тот же пресет/датасет/кейсы | agg 11778/1363; output по кейсам 369/46/218/512/218 | 2586 | 107.2 | 547/812 (67.4%) | wall 17.0 с; prefill/decode по кейсам: 2970/107.1, 2070/115.9, 2340/104.8, 2330/108.6, 2180/105.1; лог `/data/fast/tmp/qwen4_ds_old.log` |
 | Muse Glimmer 1.5 30B NVFP4 (`Muse-Glimmer-1.5-30B-NVFP4-ninferall-v4.ninfer`) | текущий форк (`build-sm70-b`, после `81ff3997e`) | `muse-glimmer-tp2`; 2×V100 TP 0.5/0.5; ctx 400000; rk4v4; spec dflash2 draft 4; vision 1; `NINFER_MUSE_NVFP4_INT8_MAX_TOKENS=32`; prefill-chunk 1024; lookup-ngram 8; nvfp4-w4a8-int; `--no-prefix-reuse`; 5 записей `/home/nimrod/Projects/datasets/{gpu2,gpu1}/artemis/train.jsonl` idx 65,128,18,41,86; temp 0.8; top_p 0.95; max_tokens 512; seeds 1001..1005 | agg 54066/2471; по кейсам 8847/441, 13038/512, 3948/494, 8726/512, 19507/512 | 1706 | 65.5 | 1174/3982 (29.5%) | wall 69.8 с; prefill/decode по кейсам: 1700/79.7, 1710/60.9, 1660/66.3, 1740/67.2, 1700/58.9; лог `/data/fast/tmp/muse_real_final400k.log` |
-| Muse Glimmer 1.5 30B NVFP4 (`Muse-Glimmer-1.5-30B-NVFP4-ninferall-v4.ninfer`) | старый локальный pre-merge Muse TP2 build (`/data/fast/work/v100/ninfer-muse/build-sm70/apps/ninfer-serve`, `...g3fa9fc8e3-dirty`) | тот же датасет/скрипт; ctx 40000 | agg 54066/2471 (те же output по кейсам) | 1704 | 65.5 | 1174/3982 (29.5%) | wall 69.7 с; лог `/data/fast/tmp/muse_real_old40k.log`; baseline не является pre-merge snapshot ninfer-all; отличается ctx (40k vs 400k) |
 | Qwen4-35B-A3B macaq 3-bit + output-head LoRA (`qwen4-ru-fix.gguf`) | текущий форк (`build-sm70-b`) | 2×V100 TP 0.5/0.5; MTP 1 draft; prompt 42; output 64; 4 запроса | 42/64 | n/a | 137.1–148.1 | 29/34 (scale 0/1), 28/62 (scale 10/50 mixed) | `/lora-adapters` видит адаптер; scale 0/1 vs 10/50 меняют вывод; claim о качестве русского не делается |
 
 Старое smoke-значение Artemis 28.5 tok/s было получено на 2 сгенерированных токенах и не является измерением производительности; оно заменено строкой real-dataset выше.
-
-### Qwen4-35B-A3B A/B (merge upstream, 2026-12-19)
-
-3-bit macaq артефакт (`qwen4-macaq-3bit*.ninfer`), 2×V100, 2-stage pipeline, конфиг 800k context, n-gram table включён, MTP 1 draft, thinking template по умолчанию. Prompt/output: 1,282 / 128 токенов и 8,614 / 128 токенов.
-
-| Прогон | Prefill (tok/s) | Decode (tok/s) | Примечания |
-|---|---:|---:|---|
-| До merge upstream (premerge local branch) | 2250 / 3110 | 112.2 / 113.7 | лог: `/data/fast/tmp/q4_ab_old.log` |
-| После merge upstream (`3fa9fc8e3`, тот же конфиг) | 2380 / 4450 | 145.0 / 144.4 | +29% / +27% decode; лог: `/data/fast/tmp/q4_ab_new.log` |
 
 ### Muse Glimmer 1.5 30B NVFP4 TP2 (smoke)
 
@@ -226,16 +214,6 @@ Base: `qwen4-macaq-3bit*.ninfer`. Сетап: 2×V100, `max-context 16384`, `kv 
 | Vision overlay, 2-stage pipeline | 76.8 ms | 384.3 tok/s | 101.5 tok/s | n/a | `/data/fast/tmp/qwen4_overlay_vision.log` |
 | MTP overlay (1 draft), 2-stage pipeline | n/a | 382.9 tok/s | 156.8 tok/s | 7/7 (100%) | `/data/fast/tmp/qwen4_overlay_mtp.log` |
 | DFlash2 overlay (4 drafts), TP 0.5/0.5 | n/a | 406.9 tok/s | 159.3 tok/s | 9/20 (45%) | `/data/fast/tmp/qwen4_overlay_dflash2.log` |
-
-## Сравнение с ninfer-all на поддерживаемых моделях
-
-Локальные тестовые данные V100 (не вендорские claims upstream). Baseline — локальный pre-merge snapshot/build в том же сетапе (не чистый upstream master), если не указано иначе.
-
-| Модель | Baseline | Текущий форк | Примечания |
-|---|---:|---:|---|
-| Artemis-31B Q6K MTP (real dataset, TP2 0.4/0.6, 5 кейсов) | pre-merge snapshot ninfer-all (`build-sm70`, `ga5191b412`): prefill 1306 tok/s; decode 46.9 tok/s; MTP 1095/3075 (35.6%) | prefill 1304 tok/s; decode 46.6 tok/s; MTP 1068/3071 (34.8%) | тот же пресет/датасет/кейсы; разница в пределах шума прогона |
-| Qwen4-35B-A3B macaq 3-bit (real dataset, `qwen4-pipe2-800k`, 5 кейсов) | pre-merge snapshot ninfer-all (`/data/fast/tmp/ninfer-serve-snap`): prefill 2586 tok/s; decode 107.2 tok/s; spec 547/812 (67.4%) | prefill 2873 tok/s; decode 135.3 tok/s; spec 653/960 (68.0%) | тот же пресет/датасет/кейсы; +11% prefill, +26% decode |
-| Muse Glimmer 1.5 30B NVFP4 (real dataset, 5 кейсов) | старый локальный pre-merge Muse TP2 build (`...g3fa9fc8e3-dirty`, ctx 40000): prefill 1704 tok/s; decode 65.5 tok/s; spec 1174/3982 (29.5%) | текущий форк после `81ff3997e` (`muse-glimmer-tp2`, ctx 400000): prefill 1706 tok/s; decode 65.5 tok/s; spec 1174/3982 (29.5%) | baseline не является pre-merge snapshot ninfer-all; тот же датасет/кейсы; отличается ctx (40k vs 400k) |
 
 ## Upstream docs / credits / license
 
