@@ -1379,7 +1379,8 @@ struct Executor::Impl {
                                         "DSpine or DFlash drafter alone and 1 to its block less "
                                         "one drafts a round");
         }
-        ring         = int(round_up(config.sliding_window + options.draft_tokens, 256));
+        verify_drafts = std::max(options.draft_tokens, options.lookup_tokens);
+        ring         = int(round_up(config.sliding_window + verify_drafts, 256));
         prefill_ring = int(round_up(config.sliding_window + options.prefill_chunk, 256));
         global_slots = int(round_up(options.max_context + 1, 256));
         positions.assign(options.sequences, 0);
