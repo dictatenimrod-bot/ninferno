@@ -34,9 +34,10 @@ namespace ninfer::ops {
  *   g[h,t]    = -exp(A_log[h]) * softplus(a[h,t] + dt_bias[h])
  *   beta[h,t] = sigmoid(b[h,t]).
  *
- * `x` is contiguous BF16 [5120,T]; both weights are contiguous BF16 [48,5120]; A_log and
- * dt_bias are contiguous FP32 [48]; g and beta are distinct contiguous FP32 [48,T]. The numerical
- * contract accepts every positive T. The oracle evaluates the logical formula naively in FP64
+ * The registered form takes x contiguous BF16 [5120,T]; both weights contiguous BF16 [48,5120];
+ * A_log and dt_bias contiguous FP32 [48]; g and beta distinct contiguous FP32 [48,T]. A GDN
+ * control of another shape takes the same formula with [hidden,T], [heads,hidden], [heads] and
+ * [heads,T] operands. The numerical contract accepts every positive T. The oracle evaluates the logical formula naively in FP64
  * from the represented inputs. Projection staging, accumulator precision, and any private
  * materialization are implementation choices. The FP32 outputs are promoted and compared directly
  * with that oracle under the Op's named criterion. All inputs and outputs are non-overlapping.
@@ -53,11 +54,14 @@ void gdn_gating_proj(const Tensor& x, const Weight& a_weight, const Weight& b_we
  * Registered contiguous-parent storage forms of gdn_gating_proj:
  *
  * - Qwen3.8-27B: BF16 `ab_weight [96,5120]`, with A in rows [0,48) and B in [48,96);
- * - Qwen3.6-35B-A3B: BF16 `ab_weight [64,2048]`, with A in rows [0,32) and B in [32,64).
+ * - Qwen3.6-35B-A3B: BF16 `ab_weight [64,2048]`, with A in rows [0,32) and B in [32,64);
+ * - Dense Qwen3.5 4B/9B: BF16 `ab_weight [64,2560]` and `[64,4096]` at the same A/B layout.
  *
  * The complete immutable parent is the public weight. Its halves are consumed as zero-copy views
- * and produce FP32 g/beta `[heads,T]` under the same logical formula and oracle. All other effects
- * and non-overlap requirements match the two-weight form.
+ * and produce FP32 g/beta `[heads,T]` under the same logical formula and oracle. The two registered
+ * shapes use the fused BF16 kernels; other `[2*heads,hidden]` shapes project into FP32 and run the
+ * same gate arithmetic through a generic route. All other effects and non-overlap requirements
+ * match the two-weight form.
  */
 void gdn_gating_proj(const Tensor& x, const Weight& ab_weight, const Tensor& A_log,
                      const Tensor& dt_bias, WorkspaceArena& ws, Tensor& g, Tensor& beta,

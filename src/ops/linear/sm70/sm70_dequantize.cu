@@ -207,6 +207,14 @@ __global__ void bf16_kernel(const __nv_bfloat16* __restrict__ w, std::int32_t ro
     out[i] = to_half(__bfloat162float(w[static_cast<std::int64_t>(row0) * k + i]));
 }
 
+// An FP16 plane already holds the product's operand precision: the slab is a copy of its rows.
+__global__ void fp16_kernel(const __half* __restrict__ w, std::int32_t row0, std::int32_t k,
+                            std::int64_t count, __half* __restrict__ out) {
+    const std::int64_t i = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= count) { return; }
+    out[i] = w[static_cast<std::int64_t>(row0) * k + i];
+}
+
 // The E4M3 codes alone (at most 448 in magnitude); the BF16 row scale is the row's RowFactor.
 __global__ void fp8_row_kernel(const std::uint8_t* __restrict__ codes, std::int32_t row0,
                                std::int32_t k, __half* __restrict__ out) {
@@ -291,6 +299,7 @@ bool dequantizable_format(QType format) {
     case QType::Q8_G32_FP16:
     case QType::T2_G128_FP16:
     case QType::BF16:
+    case QType::FP16:
     case QType::FP8_E4M3FN_ROW_BF16:
     case QType::NVFP4:
         return true;
@@ -311,6 +320,7 @@ bool dequantizable(const Weight& w) {
     case QType::Q6_G64_FP16:
         return row_split(w) && w.qhigh != nullptr;
     case QType::BF16:
+    case QType::FP16:
         return w.layout == QuantLayout::Contiguous && w.qdata != nullptr;
     case QType::FP8_E4M3FN_ROW_BF16:
         return w.layout == QuantLayout::RowScale && w.qdata != nullptr && w.scales != nullptr;
@@ -345,6 +355,13 @@ void dequantize_rows(const Weight& w, std::int32_t row0, std::int32_t rows, __ha
         const std::int64_t count = static_cast<std::int64_t>(rows) * w.k;
         bf16_kernel<<<static_cast<unsigned>((count + 255) / 256), 256, 0, stream>>>(
             static_cast<const __nv_bfloat16*>(w.qdata), row0, w.k, count, out);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+    case QType::FP16: {
+        const std::int64_t count = static_cast<std::int64_t>(rows) * w.k;
+        fp16_kernel<<<static_cast<unsigned>((count + 255) / 256), 256, 0, stream>>>(
+            static_cast<const __half*>(w.qdata), row0, w.k, count, out);
         CUDA_CHECK(cudaGetLastError());
         return;
     }

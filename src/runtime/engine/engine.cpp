@@ -191,11 +191,19 @@ EngineOptions with_family_attention(EngineOptions options) {
                                         "from --loop-cd-omega");
         }
     }
+    // Gemma 4's dense tensor plan also accepts --tensor-attention positions. Every other family
+    // with a core of its own keeps the heads-only rule, and --invariant-attention stays exclusive
+    // to the Qwen 3.5 families. A Gemma 4 MoE plan is refused by the dense share validator.
+    const bool gemma4_positions =
+        runtime::is_gemma4_artifact(options.artifact_path) &&
+        options.tensor_attention == TensorAttention::Positions &&
+        !options.invariant_attention;
     if ((options.tensor_attention != TensorAttention::Heads || options.invariant_attention) &&
-        own_family_artifact(options.artifact_path)) {
+        own_family_artifact(options.artifact_path) && !gemma4_positions) {
         throw std::invalid_argument(
             "--tensor-attention and --invariant-attention apply to Qwen3_5ForCausalLM and "
-            "Qwen3_5MoeForCausalLM artifacts");
+            "Qwen3_5MoeForCausalLM artifacts; --tensor-attention positions also applies to dense "
+            "Gemma4ForCausalLM artifacts");
     }
     if (options.tensor_parallel_transport != TensorParallelTransport::Auto &&
         own_family_artifact(options.artifact_path) &&

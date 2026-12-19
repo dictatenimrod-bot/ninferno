@@ -2,8 +2,8 @@
 
 // Implements: include/ninfer/ops/rope.h
 // Fixed matches: BF16 Qwen3.6 Text 24Q/4K and 16Q/2K at D/R=256/64, DFlash 32Q/8K at
-// D/R=128/128, plus packed Vision 16Q/16K at D/R=72/72. One CTA owns one token and shares its
-// rotary coefficients across heads.
+// D/R=128/128, plus packed Vision 16Q/16K at D/R=72/72 (9B) and D/R=64/64 (4B). One CTA owns
+// one token and shares its rotary coefficients across heads.
 
 #include "ops/common/dflash_rope.cuh"
 
@@ -20,6 +20,7 @@ enum class RopeKernelMode : std::int32_t {
     DflashText1D,
     TextMrope,
     Vision2D,
+    Vision2D64,
 };
 
 inline constexpr int kRopeMaxHalf = 128;
@@ -41,11 +42,23 @@ static __device__ __constant__ float kVisionRopeInvFrequency[18] = {
     4.641588834e-04F, 2.782559402e-04F, 1.668100537e-04F,
 };
 
+// The 4B tower's 64-wide heads: 16 pairs per axis at 10000^(-2i/32), the same axial schedule as
+// the 72-wide table above with its own geometry.
+static __device__ __constant__ float kVision64RopeInvFrequency[16] = {
+    1.000000000e+00F, 5.623413324e-01F, 3.162277639e-01F, 1.778279394e-01F,
+    1.000000015e-01F, 5.623413250e-02F, 3.162277490e-02F, 1.778279431e-02F,
+    9.999999776e-03F, 5.623413250e-03F, 3.162277630e-03F, 1.778279431e-03F,
+    1.000000047e-03F, 5.623413017e-04F, 3.162277571e-04F, 1.778279402e-04F,
+};
+
 template <RopeKernelMode Mode>
 __device__ __forceinline__ void fixed_axis_frequency(int pair, int* axis, float* frequency) {
     if constexpr (Mode == RopeKernelMode::Vision2D) {
         *axis      = pair / 18;
         *frequency = kVisionRopeInvFrequency[pair % 18];
+    } else if constexpr (Mode == RopeKernelMode::Vision2D64) {
+        *axis      = pair / 16;
+        *frequency = kVision64RopeInvFrequency[pair % 16];
     } else {
         *axis      = Mode == RopeKernelMode::TextMrope ? pair % 3 : 0;
         *frequency = kTextRopeInvFrequency[pair];
@@ -116,9 +129,11 @@ __global__ void rope_fixed_kernel(const std::int32_t* positions, __nv_bfloat16* 
                                   std::int32_t tokens, std::int64_t q_token_stride,
                                   std::int64_t k_token_stride) {
     constexpr int kHeadDim = Mode == RopeKernelMode::Vision2D       ? 72
+                             : Mode == RopeKernelMode::Vision2D64   ? 64
                              : Mode == RopeKernelMode::DflashText1D ? 128
                                                                     : 256;
     constexpr int kHalf    = Mode == RopeKernelMode::Vision2D       ? 36
+                             : Mode == RopeKernelMode::Vision2D64   ? 32
                              : Mode == RopeKernelMode::DflashText1D ? 64
                                                                     : 32;
     const int token        = static_cast<int>(blockIdx.x);
@@ -218,10 +233,13 @@ __global__ void rope_fixed_split_kernel(const std::int32_t* positions, __nv_bflo
 
 __device__ __forceinline__ void generic_axis_frequency(int axes, int head_dim, int rotary_dim,
                                                        int pair, int* axis, float* exponent) {
-    if (axes == 2 && head_dim == 72 && rotary_dim == 72) {
-        *axis           = pair / 18;
-        const int local = pair % 18;
-        *exponent       = -2.0F * static_cast<float>(local) / 36.0F;
+    if (axes == 2 && head_dim == rotary_dim && (head_dim == 72 || head_dim == 64)) {
+        // Axial Vision: each axis owns half of the rotary pairs, with the schedule over its own
+        // pair index (D=72: 18 pairs at -2i/36; D=64: 16 pairs at -2i/32).
+        const int axis_pairs = head_dim / 4;
+        *axis                = pair / axis_pairs;
+        *exponent = -2.0F * static_cast<float>(pair % axis_pairs) /
+                    static_cast<float>(head_dim / 2);
     } else {
         *axis     = axes == 3 ? pair % 3 : 0;
         *exponent = -2.0F * static_cast<float>(pair) / static_cast<float>(rotary_dim);

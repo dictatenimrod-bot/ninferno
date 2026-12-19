@@ -11,8 +11,9 @@
 namespace ninfer::ops {
 namespace {
 
-constexpr std::int32_t kTextHeadDim = 256;
-constexpr std::int32_t kVisionDim   = 72;
+constexpr std::int32_t kTextHeadDim   = 256;
+constexpr std::int32_t kVisionWideDim  = 72;
+constexpr std::int32_t kVisionNarrowDim = 64;
 
 std::int64_t numel_allow_zero(const Tensor& tensor, const char* label) {
     bool zero      = false;
@@ -80,10 +81,15 @@ void require_positions_storage(const Tensor& positions) {
     }
 }
 
+bool vision_dim(std::int32_t dim) {
+    return dim == kVisionWideDim || dim == kVisionNarrowDim;
+}
+
 void require_model_mode(int axes, int rotary_dim, std::int32_t head_dim) {
     if (axes == 2) {
-        if (head_dim != kVisionDim || rotary_dim != kVisionDim) {
-            throw std::invalid_argument("rope: 2-D Vision mode requires head_dim=rotary_dim=72");
+        if (head_dim != rotary_dim || !vision_dim(head_dim)) {
+            throw std::invalid_argument(
+                "rope: 2-D Vision mode requires head_dim=rotary_dim=64 or 72");
         }
         return;
     }
@@ -131,7 +137,7 @@ void rope(const Tensor& positions, int rotary_dim, float theta, const RopeYarn& 
     (void)numel_allow_zero(k, "k");
     const std::int32_t tokens   = q.ne[2];
     const int axes              = position_axes(positions, tokens);
-    const std::int32_t head_dim = axes == 2 ? kVisionDim : q.ne[0];
+    const std::int32_t head_dim = q.ne[0];
     const std::int32_t q_heads  = q.ne[1];
     const std::int32_t k_heads  = k.ne[1];
     require_model_mode(axes, rotary_dim, head_dim);
@@ -156,7 +162,7 @@ void rope(const Tensor& positions, int rotary_dim, float theta, const RopeYarn& 
     const std::int64_t x_numel  = numel_allow_zero(x, "tensor");
     const std::int32_t tokens   = x.ne[2];
     const int axes              = position_axes(positions, tokens);
-    const std::int32_t head_dim = axes == 2 ? kVisionDim : x.ne[0];
+    const std::int32_t head_dim = x.ne[0];
     const std::int32_t heads    = x.ne[1];
     if (x.dtype == DType::FP32 && (head_dim != kTextHeadDim || rotary_dim != 64 || axes == 2)) {
         throw std::invalid_argument("rope: FP32 covers D256/R64 Text only");

@@ -15,6 +15,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -397,6 +398,44 @@ bool launch_bf16_prefill_mma(Bf16GdnGatingTokenVariant variant, const Tensor& x,
 }
 
 } // namespace
+
+__global__ void bf16_gdn_gating_fp32_control_kernel(const float* __restrict__ a,
+                                                    const float* __restrict__ b,
+                                                    const float* __restrict__ A_log,
+                                                    const float* __restrict__ dt_bias,
+                                                    float* __restrict__ g, float* __restrict__ beta,
+                                                    std::int64_t n, std::int32_t heads) {
+    const std::int64_t i = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n) { return; }
+    const int h     = static_cast<int>(i % heads);
+    const float sp  = softplus(a[i] + dt_bias[h]);
+    g[i]            = -expf(A_log[h]) * sp;
+    beta[i]         = sigmoid(b[i]);
+}
+
+void bf16_gdn_gating_fp32_control_launch(const Tensor& a, const Tensor& b, const Tensor& A_log,
+                                         const Tensor& dt_bias, Tensor& g, Tensor& beta,
+                                         cudaStream_t stream) {
+    const std::int64_t n = g.numel();
+    const auto shape_ok  = [&](const Tensor& t) {
+        return t.ne[0] == g.ne[0] && t.ne[1] == g.ne[1] && t.ne[2] == 1 && t.ne[3] == 1 &&
+               t.is_contiguous();
+    };
+    if (a.dtype != DType::FP32 || b.dtype != DType::FP32 || g.dtype != DType::FP32 ||
+        beta.dtype != DType::FP32 || A_log.dtype != DType::FP32 || dt_bias.dtype != DType::FP32 ||
+        !shape_ok(a) || !shape_ok(b) || !shape_ok(beta) || g.ne[0] <= 0 ||
+        A_log.ne[0] != g.ne[0] || dt_bias.ne[0] != g.ne[0] || A_log.ne[1] != 1 ||
+        dt_bias.ne[1] != 1 || n > std::numeric_limits<int>::max() * 256LL) {
+        throw std::invalid_argument("gdn_gating_proj: invalid generic control operands");
+    }
+    constexpr int kBlock = 256;
+    const int grid       = static_cast<int>((n + kBlock - 1) / kBlock);
+    bf16_gdn_gating_fp32_control_kernel<<<grid, kBlock, 0, stream>>>(
+        static_cast<const float*>(a.data), static_cast<const float*>(b.data),
+        static_cast<const float*>(A_log.data), static_cast<const float*>(dt_bias.data),
+        static_cast<float*>(g.data), static_cast<float*>(beta.data), n, g.ne[0]);
+    CUDA_CHECK(cudaGetLastError());
+}
 
 void bf16_gdn_gating_proj_gemv_launch(const Tensor& x, const Weight& a_weight,
                                       const Weight& b_weight, const Tensor& A_log,

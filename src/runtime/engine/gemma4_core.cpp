@@ -203,21 +203,30 @@ ConstructedGemma4 construct_gemma4(const EngineOptions& options, DeviceContext& 
                                      .expert_host_bytes = options.hybrid_experts.host_bytes};
     if (dspine) { load.dspine = speculative.draft_model; }
     if (dflash) { load.dflash = spec; }
-    // Expert parallelism: the routed experts divided over the devices, everything else on the
-    // first. Without --tensor-split each device takes a share of its speed that fits beside what
-    // it holds.
+    // Expert parallelism (MoE models): the routed experts divided over the devices, everything else
+    // on the first. Dense tensor parallelism (dense models): the attention heads and dense FFN
+    // rows divided over the devices. Without --tensor-split each dense device takes an equal
+    // share; an MoE model's devices take a share of their speed that fits beside what they hold.
     if (options.tensor_parallel) {
-        load.expert_split = options.tensor_split;
-        if (load.expert_split.empty()) {
-            load.expert_split = models::gemma4::default_expert_split(
-                reader, load, rank_free_bytes(device), rank_copy_bandwidth(device));
-        }
-        if (hot) {
-            const auto config = models::gemma4::parse_text_config(
-                reader.directory().component("text").config);
-            const std::vector<std::size_t> widths(config.num_hidden_layers, std::size_t(config.num_experts));
-            load.expert_counts = models::placement_profile(hybrid.routing_profile,
-                                                           reader.artifact_id(), "gemma4", widths);
+        const auto config = models::gemma4::parse_text_config(
+            reader.directory().component("text").config);
+        if (config.moe) {
+            load.expert_split = options.tensor_split;
+            if (load.expert_split.empty()) {
+                load.expert_split = models::gemma4::default_expert_split(
+                    reader, load, rank_free_bytes(device), rank_copy_bandwidth(device));
+            }
+            if (hot) {
+                const std::vector<std::size_t> widths(config.num_hidden_layers,
+                                                      std::size_t(config.num_experts));
+                load.expert_counts = models::placement_profile(hybrid.routing_profile,
+                                                               reader.artifact_id(), "gemma4",
+                                                               widths);
+            }
+        } else {
+            load.tensor_split = options.tensor_split;
+            if (load.tensor_split.empty()) { load.tensor_split.assign(device.size(), 1.0); }
+            load.tensor_attention = options.tensor_attention;
         }
     }
     auto model = models::gemma4::load_model(reader, load, device, &options.startup_observer);

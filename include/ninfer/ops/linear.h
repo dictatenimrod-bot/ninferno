@@ -49,7 +49,9 @@ namespace ninfer::ops {
  * @par Supported execution domain
  * Registered execution uses RowSplit Q4_G64_FP16, Q5_G64_FP16, Q6_G64_FP16, or Q8_G32_FP16 weights
  * with FP16 scales, block-scaled NVFP4 weights, row-scaled FP8_E4M3FN_ROW_BF16 weights, plus
- * registered contiguous BF16 problems. Each format owns a finite registry of exact physical
+ * registered contiguous BF16 problems, plus contiguous FP16 problems (a community GGUF MTP head:
+ * Volta reads the FP16 words directly, other devices round them once to BF16 in Linear's workspace).
+ * Each format owns a finite registry of exact physical
  * weight problems and selects its kernel internally. A RowSplit Q4/Q5/Q6/Q8 problem no registry
  * names, and every one with an FP32 `out`, runs a runtime-shape route over the same templates (any
  * N, K a multiple of 128): a tensor-parallel rank's share of a projection, for instance. The

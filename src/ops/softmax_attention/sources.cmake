@@ -10,6 +10,7 @@ target_sources(ninfer_ops PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/dense/causal_cache/k8v4/small_t_reduce.cu"
   "${CMAKE_CURRENT_LIST_DIR}/dense/causal_cache/merge.cu"
   "${CMAKE_CURRENT_LIST_DIR}/dense/causal_cache/prompt.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/dense/causal_cache/volta_flash_prompt.cu"
   "${CMAKE_CURRENT_LIST_DIR}/dense/causal_cache/int8/prompt_fast_merge.cu"
   "${CMAKE_CURRENT_LIST_DIR}/dense/causal_cache/fp8/prompt.cu"
   "${CMAKE_CURRENT_LIST_DIR}/dense/causal_cache/sm70/prompt.cu"
@@ -92,14 +93,19 @@ if(NINFER_ARCH_TURING OR NINFER_ARCH_AMPERE OR NINFER_ARCH_BLACKWELL)
 else()
   set(_ninfer_small_t_post_volta OFF)
 endif()
-foreach(_ninfer_small_t_geometry IN ITEMS h24 h16)
+foreach(_ninfer_small_t_geometry IN ITEMS h24 h16 h16kv4)
   if(_ninfer_small_t_geometry STREQUAL h24)
     set(_ninfer_small_t_type CausalD256H24Kv4)
     set(_ninfer_small_t_group 6)
     set(_ninfer_small_t_widest 8)
-  else()
+  elseif(_ninfer_small_t_geometry STREQUAL h16)
     set(_ninfer_small_t_type CausalD256H16Kv2)
     set(_ninfer_small_t_group 8)
+    set(_ninfer_small_t_widest 6)
+  else()
+    # Qwen3.5 dense 4B/9B: 16 query heads over 4 KV heads at head_dim 256.
+    set(_ninfer_small_t_type CausalD256H16Kv4)
+    set(_ninfer_small_t_group 4)
     set(_ninfer_small_t_widest 6)
   endif()
   # The prompt kernels of one geometry and block-table form share a unit: the fast INT8-family

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <stdexcept>
 #include <string>
 
 namespace ninfer::models::gemma4 {
@@ -94,6 +95,114 @@ TextConfig parse_text_config(const Json& value) {
         throw ArtifactError("Gemma 4 config: attention geometry outside the implemented kernels");
     }
     return out;
+}
+
+bool assistant_tapped_layer(const TextConfig& config, std::uint32_t layer) {
+    if (layer >= config.num_hidden_layers) { return false; }
+    const bool full = config.full_attention.at(layer);
+    for (std::uint32_t i = layer + 1; i < config.num_hidden_layers; ++i) {
+        if (config.full_attention.at(i) == full) { return false; }
+    }
+    return true;
+}
+
+void validate_tensor_shares(const TextConfig& config, std::span<const TensorShare> shares,
+                            std::span<const std::uint64_t> ffn_ends,
+                            std::span<const std::uint64_t> query_ends) {
+    if (config.moe) {
+        throw std::invalid_argument(
+            "Gemma 4 dense tensor parallelism requires a dense model (without MoE)");
+    }
+    if (shares.size() < 2 || shares.size() > kMaximumTensorRanks) {
+        throw std::invalid_argument("Gemma 4 dense tensor parallelism supports 2 to " +
+                                    std::to_string(kMaximumTensorRanks) + " devices");
+    }
+    if (config.intermediate_size == 0 || config.intermediate_size % 32 != 0 ||
+        config.num_attention_heads == 0 || config.num_key_value_heads == 0 ||
+        config.num_global_key_value_heads == 0) {
+        throw std::invalid_argument("Gemma 4 config: geometry cannot be tensor-parallel");
+    }
+    const auto allowed_ffn = [&](std::uint64_t at) {
+        return std::binary_search(ffn_ends.begin(), ffn_ends.end(), at);
+    };
+    const auto allowed_query = [&](std::uint64_t at) {
+        return std::binary_search(query_ends.begin(), query_ends.end(), at);
+    };
+    const bool positions = shares.front().attention_positions;
+    std::uint32_t ffn = 0, query = 0;
+    bool attending = true;
+    const std::uint32_t group_sliding = config.num_attention_heads / config.num_key_value_heads;
+    const std::uint32_t group_full =
+        config.num_attention_heads / config.num_global_key_value_heads;
+    for (std::size_t rank = 0; rank < shares.size(); ++rank) {
+        const TensorShare& share = shares[rank];
+        if (share.attention_positions != positions) {
+            throw std::invalid_argument("a tensor-parallel plan mixes attention modes");
+        }
+        if (share.ffn_begin != ffn || share.ffn_end <= share.ffn_begin ||
+            share.ffn_end > config.intermediate_size || share.ffn_begin % 32 != 0 ||
+            share.ffn_end % 32 != 0) {
+            throw std::invalid_argument(
+                "a tensor-parallel share's FFN rows are not contiguous whole 32-row steps");
+        }
+        if (rank + 1 < shares.size() && !allowed_ffn(share.ffn_end)) {
+            throw std::invalid_argument(
+                "a tensor-parallel FFN cut is not aligned with the stored runs");
+        }
+        ffn = share.ffn_end;
+        if (positions) {
+            if (share.query_head_begin != query ||
+                share.query_head_end <= share.query_head_begin ||
+                share.query_head_end > config.num_attention_heads) {
+                throw std::invalid_argument(
+                    "a position-split share's query heads are not contiguous whole heads");
+            }
+            if (rank + 1 < shares.size() && !allowed_query(share.query_head_end)) {
+                throw std::invalid_argument(
+                    "a tensor-parallel query-head cut is not aligned with the stored runs");
+            }
+            query = share.query_head_end;
+            continue;
+        }
+        if (!attending) {
+            if (share.query_head_begin != config.num_attention_heads ||
+                share.query_head_end != config.num_attention_heads) {
+                throw std::invalid_argument(
+                    "a rank after the attention ranks holds no attention heads");
+            }
+            continue;
+        }
+        if (share.query_head_begin != query) {
+            throw std::invalid_argument("a tensor-parallel share's query heads are not contiguous");
+        }
+        if (share.query_head_end == share.query_head_begin) {
+            if (query != config.num_attention_heads) {
+                throw std::invalid_argument("a rank before all query heads are held holds no "
+                                            "attention");
+            }
+            attending = false;
+            continue;
+        }
+        if (share.query_head_end > config.num_attention_heads ||
+            share.query_head_begin % group_sliding != 0 ||
+            share.query_head_end % group_sliding != 0 ||
+            share.query_head_begin % group_full != 0 || share.query_head_end % group_full != 0) {
+            throw std::invalid_argument(
+                "a tensor-parallel share's attention heads must be whole KV-head groups");
+        }
+        if (rank + 1 < shares.size() && share.query_head_end < config.num_attention_heads &&
+            !allowed_query(share.query_head_end)) {
+            throw std::invalid_argument(
+                "a tensor-parallel query-head cut is not aligned with the stored runs");
+        }
+        query = share.query_head_end;
+    }
+    if (ffn != config.intermediate_size) {
+        throw std::invalid_argument("a tensor-parallel plan does not cover every FFN row");
+    }
+    if (query != config.num_attention_heads) {
+        throw std::invalid_argument("a tensor-parallel plan does not cover every query head");
+    }
 }
 
 AssistantConfig parse_assistant_config(const Json& value, const TextConfig& target) {

@@ -285,8 +285,10 @@ ProjectionWeights prepare_gdn_input_proj_weights(const WeightInput& query, const
 
 ProjectionWeights prepare_gdn_gating_proj_weights(const WeightInput& a, const WeightInput& b) {
     const auto& shape = matrix(a);
-    require(shape == matrix(b) && (shape == std::vector<std::uint64_t>{48, 5120} ||
-                                   shape == std::vector<std::uint64_t>{32, 2048}),
+    // Every Qwen3.5 size stores a GDN control as [value_heads, hidden]: 27B binds 48x5120,
+    // 35B-A3B 32x2048, dense 4B/9B 32x2560 and 32x4096. Only the first two have fused BF16
+    // kernels; the other sizes take the generic Linear + FP32 gate path in the Op wrapper.
+    require(shape == matrix(b) && shape.size() == 2 && shape[0] > 0 && shape[1] > 0,
             "GDN control: unsupported A/B geometry");
     const std::array inputs{a, b};
     if (contiguous(concatenate_rows(inputs))) {
@@ -294,7 +296,11 @@ ProjectionWeights prepare_gdn_gating_proj_weights(const WeightInput& a, const We
         require(result.weight.qtype == QType::BF16, "GDN control requires BF16 weights");
         return result;
     }
-    require(shape[0] == 48, "GDN control: this geometry requires a combined parent");
+    // The fused 32-head kernel needs one contiguous parent; the generic path does not.
+    const bool registered = (shape[0] == 48 && shape[1] == 5120) ||
+                            (shape[0] == 32 && shape[1] == 2048);
+    require(!registered || shape[0] == 48,
+            "GDN control: this geometry requires a combined parent");
     const auto first  = prepare_linear_weight(a);
     const auto second = prepare_linear_weight(b);
     require(first.weight.qtype == QType::BF16 && second.weight.qtype == QType::BF16,

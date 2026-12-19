@@ -367,6 +367,34 @@ struct Bf16Decoder {
     }
 };
 
+// A contiguous FP16 plane (the MTP drafter of a community Qwen3.5 GGUF): its words are already the
+// product's operand precision, so only the P8 permutation is applied.
+struct F16Decoder {
+    static constexpr int kChunk       = 64;
+    static constexpr int kUnroll      = 1;
+    static constexpr int kScaleGroups = 0;
+    const __half* weights            = nullptr;
+    std::int32_t k                   = 0;
+
+    struct Raw {
+        uint4 v[8];
+    };
+
+    __device__ __forceinline__ Raw load(std::int32_t row, int chunk) const {
+        const uint4* p = reinterpret_cast<const uint4*>(
+            weights + static_cast<std::int64_t>(row) * k + chunk * kSmallChunk);
+        Raw raw;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) { raw.v[i] = __ldg(p + i); }
+        return raw;
+    }
+
+    __device__ __forceinline__ void decode(const Raw& raw, int g, Fragments& a) const {
+        const uint4 v = raw.v[g];
+        p8_from_natural(v.x, v.y, v.z, v.w, a);
+    }
+};
+
 // E4M3 to FP16 times 2^-8 in both lanes: the code's seven low bits shifted to FP16's exponent and
 // mantissa fields, the sign moved to bit 15 (exact for every finite code, subnormals included). The
 // factor 256 joins the row's RowFactor.

@@ -29,6 +29,9 @@ using ExpertOwners = std::vector<std::vector<std::vector<std::uint32_t>>>;
 // split_shares gives them). Without `counts`: experts [ends[r], ends[r + 1]). With a routing
 // profile's counts (counts[layer][expert], one row per layer): each layer's experts ranked by count,
 // the higher id after on a tie, dealt in rank order, so rank 0 holds the layer's most routed.
+// P35 (volta-optimizations.md, INNOVATIONS.md:150): NINFER_EXPERT_PLACEMENT, when set, replaces the
+// caller's ends with an explicit "0,e1,...,experts" list, so a card's runtime free_bytes can no
+// longer move the split between cold starts. Unset: the caller's ends are used byte for byte.
 [[nodiscard]] ExpertOwners place_experts(std::uint32_t experts, std::size_t layers,
                                          std::span<const std::uint64_t> ends,
                                          std::span<const std::vector<std::uint64_t>> counts);

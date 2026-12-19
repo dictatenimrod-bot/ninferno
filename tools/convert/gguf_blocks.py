@@ -32,6 +32,7 @@ context lookup; DFlash and DFlash2 drafters are trained on the official ids.
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass
 from typing import Callable
 
 import numpy as np
@@ -41,7 +42,7 @@ from tools.artifact.formats import GGUF_FORMATS_BY_TYPE
 
 from .methods import cast_direct, grouped_absmax, import_encoded
 from .official_recipes import Q4, Q5, Q6, Q8
-from .sources.gguf import TYPE_BF16, TYPE_PTQ1_0, GGUFFile, decode_ptq1_0
+from .sources.gguf import TYPE_BF16, TYPE_F16, TYPE_F32, TYPE_PTQ1_0, GGUFFile, decode_ptq1_0
 from .sources.logical import EncodedRows, LogicalSource, array_source
 from .ternary import (
     ATTENTION_HEAD_DIM,
@@ -932,9 +933,472 @@ def qwen3_8_27b_gguf(model, recipe, sources):
         _group_same_format(recipe, [p + "mlp/gate", p + "mlp/up"], formats)
 
 
-RECIPES = {"qwen3_8_27b_gguf": qwen3_8_27b_gguf}
+# -------------------------------------------------------------------------------------------------
+# A second, size-agnostic recipe. Everything above (including qwen3_8_27b_gguf and its helpers)
+# stays as it was: this path derives its geometry from the GGUF header and can serve any dense
+# Qwen3.5 shape. A 27B GGUF with the registered geometry produces the same tensor expectations.
+# -------------------------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class DenseGeometry:
+    hidden: int
+    layers: int
+    mtp_layer: int | None
+    intermediate: int
+    heads: int
+    kv_heads: int
+    head_dim: int
+    key_heads: int
+    value_heads: int
+    gdn_head_dim: int
+    taps: int
+    full: tuple[bool, ...]
+    tied_head: bool
+
+    @property
+    def query_rows(self) -> int:
+        return self.heads * self.head_dim
+
+    @property
+    def kv_rows(self) -> int:
+        return self.kv_heads * self.head_dim
+
+    @property
+    def key_dim(self) -> int:
+        return self.key_heads * self.gdn_head_dim
+
+    @property
+    def value_dim(self) -> int:
+        return self.value_heads * self.gdn_head_dim
+
+    @property
+    def channels(self) -> int:
+        return 2 * self.key_dim + self.value_dim
+
+    @classmethod
+    def from_gguf(cls, gguf: GGUFFile) -> "DenseGeometry":
+        """Read every dimension from the GGUF's own header; never assume a model size."""
+
+        kv = gguf.kv
+        if kv.get("general.architecture") != "qwen35":
+            raise ValueError(f"{gguf.path}: general.architecture = {kv.get('general.architecture')!r}, expected 'qwen35'")
+        if any(key.startswith("prism.hadamard.") for key in kv):
+            raise ValueError(f"{gguf.path}: a Hadamard-rotated PrismML GGUF converts with bonsai2_27b_ternary")
+
+        def positive(key: str) -> int:
+            value = kv.get("qwen35." + key)
+            if type(value) is not int or value <= 0:
+                raise ValueError(f"{gguf.path}: qwen35.{key} = {value!r}, expected a positive integer")
+            return value
+
+        blocks = positive("block_count")
+        nextn = kv.get("qwen35.nextn_predict_layers", 0)
+        if type(nextn) is not int or nextn not in (0, 1):
+            raise ValueError(f"{gguf.path}: qwen35.nextn_predict_layers = {nextn!r}, expected 0 or 1")
+        mtp = nextn == 1
+        layers = blocks - int(mtp)
+        if layers <= 0:
+            raise ValueError(f"{gguf.path}: {blocks} blocks leave no text layers")
+        mtp_layer = layers if mtp else None
+        head = f"blk.{mtp_layer}.nextn.eh_proj.weight" if mtp else None
+        if (head in gguf.tensors) != mtp:
+            raise ValueError(f"{gguf.path}: nextn_predict_layers disagrees with the GGUF's MTP head")
+
+        interval = positive("full_attention_interval")
+        full = tuple((i + 1) % interval == 0 for i in range(layers))
+        recurrent = kv.get("qwen35.attention.recurrent_layers")
+        if recurrent is not None:
+            if not isinstance(recurrent, list) or len(recurrent) not in (layers, blocks):
+                raise ValueError(f"{gguf.path}: attention.recurrent_layers must describe {layers} (or {blocks}) blocks")
+            full = tuple(not bool(recurrent[i]) for i in range(layers))
+        if any(a != ((i + 1) % interval == 0) for i, a in enumerate(full)):
+            raise ValueError(f"{gguf.path}: attention.recurrent_layers disagrees with full_attention_interval {interval}")
+
+        head_dim = positive("attention.key_length")
+        if positive("attention.value_length") != head_dim:
+            raise ValueError(f"{gguf.path}: attention key and value lengths differ")
+        value_heads = positive("ssm.time_step_rank")
+        gdn_head_dim = positive("ssm.state_size")
+        if positive("ssm.inner_size") != value_heads * gdn_head_dim:
+            raise ValueError(f"{gguf.path}: ssm.inner_size disagrees with time_step_rank x state_size")
+        tied_head = "output.weight" not in gguf.tensors
+        return cls(
+            hidden=positive("embedding_length"),
+            layers=layers,
+            mtp_layer=mtp_layer,
+            intermediate=positive("feed_forward_length"),
+            heads=positive("attention.head_count"),
+            kv_heads=positive("attention.head_count_kv"),
+            head_dim=head_dim,
+            key_heads=positive("ssm.group_count"),
+            value_heads=value_heads,
+            gdn_head_dim=gdn_head_dim,
+            taps=positive("ssm.conv_kernel"),
+            full=full,
+            tied_head=tied_head,
+        )
+
+    def check_config(self, config: dict) -> None:
+        """The GGUF and the checkpoint's config must describe the same network."""
+
+        if "num_experts" in config:
+            raise ValueError("the dense GGUF recipe requires a Dense Qwen3.5 config")
+        raw = config.get("text_config", config)
+        expected = {
+            "hidden_size": self.hidden,
+            "num_hidden_layers": self.layers,
+            "intermediate_size": self.intermediate,
+            "num_attention_heads": self.heads,
+            "num_key_value_heads": self.kv_heads,
+            "head_dim": self.head_dim,
+            "linear_num_key_heads": self.key_heads,
+            "linear_num_value_heads": self.value_heads,
+            "linear_key_head_dim": self.gdn_head_dim,
+            "linear_value_head_dim": self.gdn_head_dim,
+            "linear_conv_kernel_dim": self.taps,
+        }
+        for key, value in expected.items():
+            if raw.get(key) != value:
+                raise ValueError(f"the model config has {key} = {raw.get(key)!r}, the GGUF {value!r}")
+        tiers = raw.get("layer_types")
+        if tiers is not None:
+            kinds = tuple(kind == "full_attention" for kind in tiers) if (
+                isinstance(tiers, list)
+                and len(tiers) == self.layers
+                and all(kind in ("full_attention", "linear_attention") for kind in tiers)
+            ) else None
+            if kinds != self.full:
+                raise ValueError("the model config's layer_types disagree with the GGUF's attention layers")
+        tied = raw.get("tie_word_embeddings", config.get("tie_word_embeddings", False))
+        if tied != self.tied_head:
+            raise ValueError(f"the model config declares tie_word_embeddings={tied}, the GGUF's output head {'is tied' if self.tied_head else 'is separate'}")
+
+
+# MTP heads in ordinary community GGUFs are F16 matrices, not the 27B release's Q4_0 blocks.
+MTP_MATRIX_TYPES = ("blocks", "F16", "BF16", "F32")
+GDN_CONTROL_TYPES = ("BF16", "blocks")
+
+
+def _dense_layer_tensors(prefix: str, g: DenseGeometry, *, mtp: bool = False) -> dict[str, tuple[tuple[int, ...], str | tuple[str, ...]]]:
+    matrix = MTP_MATRIX_TYPES if mtp else "blocks"
+    return {
+        prefix + "attn_norm.weight": ((g.hidden,), "F32"),
+        prefix + "post_attention_norm.weight": ((g.hidden,), "F32"),
+        prefix + "ffn_gate.weight": ((g.intermediate, g.hidden), matrix),
+        prefix + "ffn_up.weight": ((g.intermediate, g.hidden), matrix),
+        prefix + "ffn_down.weight": ((g.hidden, g.intermediate), matrix),
+    }
+
+
+def _dense_attention_tensors(prefix: str, g: DenseGeometry, *, mtp: bool = False) -> dict[str, tuple[tuple[int, ...], str | tuple[str, ...]]]:
+    matrix = MTP_MATRIX_TYPES if mtp else "blocks"
+    return {
+        prefix + "attn_q.weight": ((2 * g.query_rows, g.hidden), matrix),
+        prefix + "attn_k.weight": ((g.kv_rows, g.hidden), matrix),
+        prefix + "attn_v.weight": ((g.kv_rows, g.hidden), matrix),
+        prefix + "attn_output.weight": ((g.hidden, g.query_rows), matrix),
+        prefix + "attn_q_norm.weight": ((g.head_dim,), "F32"),
+        prefix + "attn_k_norm.weight": ((g.head_dim,), "F32"),
+    }
+
+
+def expected_tensors_dense(g: DenseGeometry, vocabulary: int) -> dict[str, tuple[tuple[int, ...], str | tuple[str, ...]]]:
+    """Row-major shapes and accepted ggml kinds of a dense Qwen3.5 GGUF of geometry `g`."""
+
+    out = {
+        "token_embd.weight": ((vocabulary, g.hidden), "blocks"),
+        "output_norm.weight": ((g.hidden,), "F32"),
+    }
+    if not g.tied_head:
+        out["output.weight"] = ((vocabulary, g.hidden), HEAD_TYPES)
+    for layer in range(g.layers):
+        prefix = f"blk.{layer}."
+        out |= _dense_layer_tensors(prefix, g)
+        if g.full[layer]:
+            out |= _dense_attention_tensors(prefix, g)
+            continue
+        out |= {
+            prefix + "attn_qkv.weight": ((g.channels, g.hidden), "blocks"),
+            prefix + "attn_gate.weight": ((g.value_dim, g.hidden), "blocks"),
+            prefix + "ssm_out.weight": ((g.hidden, g.value_dim), "blocks"),
+            prefix + "ssm_alpha.weight": ((g.value_heads, g.hidden), GDN_CONTROL_TYPES),
+            prefix + "ssm_beta.weight": ((g.value_heads, g.hidden), GDN_CONTROL_TYPES),
+            prefix + "ssm_a": ((g.value_heads,), "F32"),
+            prefix + "ssm_dt.bias": ((g.value_heads,), "F32"),
+            prefix + "ssm_conv1d.weight": ((g.channels, g.taps), "F32"),
+            prefix + "ssm_norm.weight": ((g.gdn_head_dim,), "F32"),
+        }
+    if g.mtp_layer is not None:
+        prefix = f"blk.{g.mtp_layer}."
+        out |= _dense_layer_tensors(prefix, g, mtp=True) | _dense_attention_tensors(prefix, g, mtp=True)
+        out |= {
+            prefix + "nextn.eh_proj.weight": ((g.hidden, 2 * g.hidden), MTP_MATRIX_TYPES),
+            prefix + "nextn.enorm.weight": ((g.hidden,), "F32"),
+            prefix + "nextn.hnorm.weight": ((g.hidden,), "F32"),
+            prefix + "nextn.shared_head_norm.weight": ((g.hidden,), "F32"),
+        }
+    return out
+
+
+def validate_dense(gguf: GGUFFile, g: DenseGeometry) -> None:
+    """Accept only a dense Qwen3.5 GGUF whose every tensor matches its own header."""
+
+    expected = expected_tensors_dense(g, stored_vocabulary(gguf))
+    if set(gguf.tensors) != set(expected):
+        missing = sorted(set(expected) - set(gguf.tensors))[:5]
+        extra = sorted(set(gguf.tensors) - set(expected))[:5]
+        raise ValueError(f"{gguf.path}: tensor set mismatch (missing {missing}, extra {extra})")
+    for name, (shape, kind) in expected.items():
+        info = gguf.tensors[name]
+        kinds = (kind,) if isinstance(kind, str) else kind
+        accepted = info.type_name in kinds or (
+            "blocks" in kinds and info.type_id in GGUF_FORMATS_BY_TYPE
+        )
+        if info.shape != shape:
+            raise ValueError(f"{gguf.path}: {name} is {info.type_name} {info.shape}, expected {shape}")
+        if not accepted:
+            raise ValueError(f"{gguf.path}: {name} is {info.type_name} (ggml type {info.type_id}), expected {' or '.join(kinds)}")
+    end = max(info.offset + info.nbytes for info in gguf.tensors.values())
+    if gguf.data_bytes_available < end:
+        raise ValueError(f"{gguf.path}: the data section is truncated")
+
+
+def _direct_rows_source(values: np.ndarray, shape: tuple[int, ...], select: RowMap, label: str, dtype: torch.dtype) -> LogicalSource:
+    """A direct-format matrix whose rows are permuted (head-interleaved MTP query/gate)."""
+
+    data = torch.from_numpy(np.ascontiguousarray(values)).to(dtype)
+    k = shape[1]
+
+    def read(begin: int, end: int) -> torch.Tensor:
+        first, last = begin // k, -(-end // k)
+        index = torch.as_tensor(select(first, last), dtype=torch.long)
+        rows = data[index].reshape(-1)
+        return rows[begin - first * k : end - first * k]
+
+    return LogicalSource(shape, label, read)
+
+
+def _mtp_matrix_source(gguf: GGUFFile, tensor: str, shape: tuple[int, int], select: RowMap) -> tuple[LogicalSource, str | None]:
+    """An MTP matrix: stored ggml blocks as encoded rows, or F16/BF16/F32 words exactly.
+
+    Returns its source and the direct-format override, which is None for stored blocks.
+    """
+
+    info = gguf.info(tensor)
+    if info.type_id in GGUF_FORMATS_BY_TYPE:
+        return block_source(gguf, tensor, shape, select), None
+    if info.type_id not in (TYPE_F16, TYPE_BF16, TYPE_F32):
+        raise ValueError(f"{gguf.path}: {tensor} is {info.type_name}, expected ggml blocks or F16/BF16/F32")
+    dtype = torch.float16 if info.type_id == TYPE_F16 else torch.bfloat16
+    direct = "fp16" if info.type_id == TYPE_F16 else "bf16"
+    return _direct_rows_source(gguf.read_direct(tensor), shape, select, tensor, dtype), direct
+
+
+def gdn_control_dense(gguf: GGUFFile, tensor: str, g: DenseGeometry) -> LogicalSource:
+    """A GDN A/B control as its BF16 operand, value heads back in the grouped order.
+
+    Community Q4_K_M releases store these controls in ggml blocks rather than BF16 or Q8_0:
+    dequantize those (with the `gguf` package) at conversion time, then round once to BF16.
+    """
+
+    info = gguf.info(tensor)
+    if info.type_id == TYPE_BF16:
+        values = gguf.read_bf16_words(tensor).view(np.int16)
+        words = untile(values, 1, g.key_heads, g.value_heads)
+        return array_source(torch.from_numpy(np.ascontiguousarray(words)).view(torch.bfloat16), tensor)
+    if info.type_id not in GGUF_FORMATS_BY_TYPE:
+        raise ValueError(f"{gguf.path}: {tensor} is {info.type_name}, expected BF16 or a ggml block type")
+    values = _dequantize(gguf, tensor, 0, g.value_heads).numpy()
+    values = untile(values, 1, g.key_heads, g.value_heads)
+    return array_source(torch.from_numpy(np.ascontiguousarray(values)).to(torch.bfloat16), tensor)
+
+
+def _dense_layer(gguf: GGUFFile, prefix: str, p: str, g: DenseGeometry, *, mtp: bool) -> tuple[dict[str, LogicalSource], dict[str, LogicalSource], dict[str, str]]:
+    encoded: dict[str, LogicalSource] = {}
+    direct: dict[str, LogicalSource] = {}
+    formats: dict[str, str] = {}
+    for role, tensor, shape in (
+        ("mlp/gate", "ffn_gate.weight", (g.intermediate, g.hidden)),
+        ("mlp/up", "ffn_up.weight", (g.intermediate, g.hidden)),
+        ("mlp/down", "ffn_down.weight", (g.hidden, g.intermediate)),
+    ):
+        source, direct_format = (
+            _mtp_matrix_source(gguf, prefix + tensor, shape, rows())
+            if mtp else (block_source(gguf, prefix + tensor, shape, rows()), None)
+        )
+        (direct if direct_format else encoded)[p + role] = source
+        if direct_format:
+            formats[p + role] = direct_format
+    direct |= {
+        p + "input_norm": _norm(gguf, prefix + "attn_norm.weight", True),
+        p + "post_attention_norm": _norm(gguf, prefix + "post_attention_norm.weight", True),
+    }
+    return encoded, direct, formats
+
+
+def _dense_attention(gguf: GGUFFile, prefix: str, a: str, g: DenseGeometry, *, mtp: bool) -> tuple[dict[str, LogicalSource], dict[str, LogicalSource], dict[str, str]]:
+    encoded: dict[str, LogicalSource] = {}
+    direct: dict[str, LogicalSource] = {}
+    formats: dict[str, str] = {}
+    q_shape, kv_shape = (g.query_rows, g.hidden), (g.kv_rows, g.hidden)
+    for role, tensor, shape, select in (
+        ("query", "attn_q.weight", q_shape, attention_rows(False, g.head_dim)),
+        ("gate", "attn_q.weight", q_shape, attention_rows(True, g.head_dim)),
+        ("key", "attn_k.weight", kv_shape, rows()),
+        ("value", "attn_v.weight", kv_shape, rows()),
+        ("output", "attn_output.weight", (g.hidden, g.query_rows), rows()),
+    ):
+        source, direct_format = (
+            _mtp_matrix_source(gguf, prefix + tensor, shape, select)
+            if mtp else (block_source(gguf, prefix + tensor, shape, select), None)
+        )
+        (direct if direct_format else encoded)[a + role] = source
+        if direct_format:
+            formats[a + role] = direct_format
+    direct |= {
+        a + "query_norm": _norm(gguf, prefix + "attn_q_norm.weight", True),
+        a + "key_norm": _norm(gguf, prefix + "attn_k_norm.weight", True),
+    }
+    return encoded, direct, formats
+
+
+def text_sources_dense(gguf: GGUFFile, g: DenseGeometry, *, mtp: bool, vocabulary: int) -> tuple[dict[str, LogicalSource], dict[str, LogicalSource], dict[str, str]]:
+    """Sources for every parameter of a size-agnostic dense Qwen3.5 GGUF.
+
+    The third result records direct-format overrides: the community MTP head is F16, not BF16.
+    """
+
+    encoded = {
+        "text/token_embedding": block_source(
+            gguf, "token_embd.weight", (padded_rows(vocabulary), g.hidden), rows(), stored_rows=vocabulary
+        ),
+    }
+    direct = {"text/final_norm": _norm(gguf, "output_norm.weight", True)}
+    formats: dict[str, str] = {}
+    if not g.tied_head:
+        head, stored_blocks = head_source(gguf)
+        (encoded if stored_blocks else direct)["text/output_head"] = head
+
+    for layer in range(g.layers):
+        prefix, p = f"blk.{layer}.", f"text/layers/{layer}/"
+        e, d, f = _dense_layer(gguf, prefix, p, g, mtp=False)
+        encoded |= e
+        direct |= d
+        formats |= f
+        if g.full[layer]:
+            e, d, f = _dense_attention(gguf, prefix, p + "attention/", g, mtp=False)
+            encoded |= e
+            direct |= d
+            formats |= f
+            continue
+        n = p + "gdn/"
+        qkv = prefix + "attn_qkv.weight"
+        encoded[n + "query"] = block_source(gguf, qkv, (g.key_dim, g.hidden), rows())
+        encoded[n + "key"] = block_source(gguf, qkv, (g.key_dim, g.hidden), rows(g.key_dim))
+        encoded[n + "value"] = block_source(
+            gguf, qkv, (g.value_dim, g.hidden), untiled_rows(2 * g.key_dim, g.key_heads, g.value_heads, g.gdn_head_dim)
+        )
+        encoded[n + "z"] = block_source(
+            gguf, prefix + "attn_gate.weight", (g.value_dim, g.hidden), untiled_rows(0, g.key_heads, g.value_heads, g.gdn_head_dim)
+        )
+        encoded[n + "output"] = block_source(
+            gguf, prefix + "ssm_out.weight", (g.hidden, g.value_dim), rows(),
+            tiled_input_columns(g.key_heads, g.value_heads, g.gdn_head_dim),
+        )
+        for role, tensor in (("a_projection", "ssm_alpha.weight"), ("b_projection", "ssm_beta.weight")):
+            direct[n + role] = gdn_control_dense(gguf, prefix + tensor, g)
+        ssm_a = untile(gguf.read_direct(prefix + "ssm_a"), 1, g.key_heads, g.value_heads).astype(np.float64)
+        if not np.all(ssm_a < 0):
+            raise ValueError(f"{gguf.path}: {prefix}ssm_a must be strictly negative (-exp(A_log))")
+        direct[n + "a_log"] = _direct(np.log(-ssm_a).astype(np.float32), torch.float32, prefix + "ssm_a")
+        direct[n + "dt_bias"] = _direct(
+            untile(gguf.read_direct(prefix + "ssm_dt.bias"), 1, g.key_heads, g.value_heads),
+            torch.float32, prefix + "ssm_dt.bias",
+        )
+        taps = gguf.read_direct(prefix + "ssm_conv1d.weight")
+        channels = np.concatenate([
+            taps[: 2 * g.key_dim],
+            untile(taps[2 * g.key_dim :], g.gdn_head_dim, g.key_heads, g.value_heads),
+        ])
+        direct[n + "convolution"] = _direct(channels.T, torch.bfloat16, prefix + "ssm_conv1d.weight")
+        direct[n + "norm"] = _norm(gguf, prefix + "ssm_norm.weight", False)
+
+    if mtp:
+        prefix, p = f"blk.{g.mtp_layer}.", "mtp/layers/0/"
+        e, d, f = _dense_layer(gguf, prefix, p, g, mtp=True)
+        encoded |= e
+        direct |= d
+        formats |= f
+        e, d, f = _dense_attention(gguf, prefix, p + "attention/", g, mtp=True)
+        encoded |= e
+        direct |= d
+        formats |= f
+        tensor = prefix + "nextn.eh_proj.weight"
+        source, direct_format = _mtp_matrix_source(gguf, tensor, (g.hidden, 2 * g.hidden), rows())
+        (direct if direct_format else encoded)["mtp/input_projection"] = source
+        if direct_format:
+            formats["mtp/input_projection"] = direct_format
+        for role, tensor in (
+            ("embedding_norm", "nextn.enorm.weight"),
+            ("hidden_norm", "nextn.hnorm.weight"),
+            ("final_norm", "nextn.shared_head_norm.weight"),
+        ):
+            direct["mtp/" + role] = _norm(gguf, prefix + tensor, True)
+    return encoded, direct, formats
+
+
+def qwen35_dense_gguf(model, recipe, sources):
+    """A dense Qwen3.5 GGUF of any geometry, stored in the GGUF's own ggml block formats."""
+
+    gguf = sources["gguf"]
+    if not isinstance(gguf, GGUFFile):
+        raise ValueError("--source gguf must name the model's .gguf file")
+    g = DenseGeometry.from_gguf(gguf)
+    g.check_config(model.config)
+    validate_dense(gguf, g)
+    vocabulary = stored_vocabulary(gguf)
+    check_vocabulary(model, gguf, vocabulary)
+    # The MTP head in the GGUF's own last block, unless --source mtp names another one.
+    mtp = "mtp" in model.components and "mtp" not in sources
+    if mtp and g.mtp_layer is None:
+        raise ValueError(f"{gguf.path}: the MTP component needs an -mtp GGUF (blk.{g.layers}.nextn.*)")
+    _companions(model, recipe, sources)
+    if "mtp" in model.components and not mtp:
+        for name, parameter in model.parameters.items():
+            if name.startswith("mtp/") and parameter.projection:
+                recipe.assign(name, format=Q8, method=grouped_absmax)
+    encoded, direct, direct_formats = text_sources_dense(gguf, g, mtp=mtp, vocabulary=vocabulary)
+    formats = {}
+    for name, source in encoded.items():
+        format = source.read_encoded(0, 1).format
+        formats[name] = format
+        recipe.assign(name, format=format, method=import_encoded, source=source, activation_policy="AllowA8")
+    for name, source in direct.items():
+        format = direct_formats.get(name, model.parameters[name].direct_format)
+        formats[name] = format
+        recipe.assign(name, format=format, method=cast_direct, source=source)
+    if g.tied_head:
+        recipe.share("text/output_head", "text/token_embedding")
+    prefixes = [f"text/layers/{layer}/" for layer in range(g.layers)]
+    if mtp:
+        prefixes.append("mtp/layers/0/")
+    for p in prefixes:
+        if p.startswith("text/") and not g.full[int(p.split("/")[2])]:
+            n = p + "gdn/"
+            qkv = [n + "query", n + "key", n + "value"]
+            recipe.group(qkv + [n + "z"] if formats[n + "z"] == formats[n + "query"] else qkv)
+            recipe.separate([n + "a_projection", n + "b_projection"])
+        else:
+            a = p + "attention/"
+            _group_same_format(recipe, [a + "query", a + "key", a + "gate", a + "value"], formats)
+        _group_same_format(recipe, [p + "mlp/gate", p + "mlp/up"], formats)
+
+
+RECIPES = {"qwen3_8_27b_gguf": qwen3_8_27b_gguf, "qwen35_dense_gguf": qwen35_dense_gguf}
 
 __all__ = [
+    "DenseGeometry",
     "EXPECTED_HEADER",
     "RECIPES",
     "assign_vision",
@@ -943,10 +1407,13 @@ __all__ = [
     "block_source",
     "check_vocabulary",
     "expected_tensors",
+    "expected_tensors_dense",
+    "gdn_control_dense",
     "gdn_control_source",
     "has_mtp",
     "head_source",
     "qwen3_8_27b_gguf",
+    "qwen35_dense_gguf",
     "q2_native_source",
     "padded_rows",
     "stored_vocabulary",

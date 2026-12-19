@@ -4,6 +4,7 @@
 
 #include "ops/linear/bf16/bf16_dispatch.h"
 #include "ops/linear/bf16/bf16_vector.h"
+#include "ops/linear/fp16/fp16_dispatch.h"
 #include "ops/linear/fp8/fp8_dispatch.h"
 #include "ops/linear/gguf/gguf_linear.h"
 #include "ops/linear/nvfp4/nvfp4_dispatch.h"
@@ -146,6 +147,12 @@ void dispatch_linear(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy
     case QType::BF16:
         detail::bf16_dispatch(x, w, out, policy, stream);
         return;
+    case QType::FP16:
+        if (workspace == nullptr) {
+            throw std::invalid_argument("linear: an FP16 weight needs the workspace overload");
+        }
+        detail::fp16_dispatch(x, w, out, policy, *workspace, stream);
+        return;
     case QType::NVFP4:
         detail::nvfp4_dispatch(x, w, out, policy, workspace, stream);
         return;
@@ -188,6 +195,8 @@ std::size_t linear_route_workspace_bytes(QType qtype, std::int32_t output_rows,
         (void)detail::select_bf16_launch(output_rows, input_rows, min_tokens, policy);
         (void)detail::select_bf16_launch(output_rows, input_rows, max_tokens, policy);
         return 0;
+    case QType::FP16:
+        return detail::fp16_conversion_bytes(output_rows, input_rows);
     case QType::NVFP4:
         return detail::nvfp4_linear_workspace_capacity_bytes(output_rows, input_rows, policy,
                                                              min_tokens, max_tokens);

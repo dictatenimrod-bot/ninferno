@@ -209,6 +209,8 @@ NINFER_SMALL_T_I8_DISPATCH(CausalD256H24Kv4, CausalAppendInput)
 NINFER_SMALL_T_I8_DISPATCH(CausalD256H24Kv4, CausalCachedInput)
 NINFER_SMALL_T_I8_DISPATCH(CausalD256H16Kv2, CausalAppendInput)
 NINFER_SMALL_T_I8_DISPATCH(CausalD256H16Kv2, CausalCachedInput)
+NINFER_SMALL_T_I8_DISPATCH(CausalD256H16Kv4, CausalAppendInput)
+NINFER_SMALL_T_I8_DISPATCH(CausalD256H16Kv4, CausalCachedInput)
 #undef NINFER_SMALL_T_I8_DISPATCH
 
 } // namespace ninfer::ops::detail

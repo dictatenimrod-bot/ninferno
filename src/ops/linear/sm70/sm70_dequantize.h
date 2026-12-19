@@ -2,7 +2,8 @@
 
 // FP16 rows of a resident weight for the sm_70 wide products (sm70_gemm.h): the represented value
 // of every element, rounded once to FP16 (saturating at +-65504). Covers the row-split integer
-// formats (Q2, Q4, Q5, Q6, Q8 and T2, row-major or panel-permuted), BF16, row-scaled FP8 and NVFP4;
+// formats (Q2, Q4, Q5, Q6, Q8 and T2, row-major or panel-permuted), contiguous BF16 and FP16,
+// row-scaled FP8 and NVFP4;
 // GGUF blocks dequantize through their own bridge (gguf::dequantize_rows).
 
 #include "core/weight.h"

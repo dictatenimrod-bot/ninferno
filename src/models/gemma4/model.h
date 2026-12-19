@@ -15,6 +15,7 @@
 #include "models/qwen3_5/frontend/resources.h"
 #include "models/qwen3_5/model.h"
 #include "models/qwen3_5/weights.h"
+#include "ninfer/model_enums.h"
 #include "ninfer/ops/weight_input.h"
 
 #include <filesystem>
@@ -55,11 +56,23 @@ struct ExpertBanks {
     ExpertDeliveryLayer delivery;
 };
 
+// Dense tensor parallelism: a tensor-parallel rank's share of one layer beyond rank 0: its copies
+// of the layer's norms and scalar, its attention projections (absent on a rank holding no
+// attention), and its dense FFN rows. Rank 0's share is the layer's own fields.
+struct RankLayerWeights {
+    WeightId input_norm, post_attention_norm, ffn_norm, post_ffn_norm, layer_scalar;
+    std::optional<AttentionWeights> attention;
+    WeightId mlp_gate, mlp_up, mlp_down;
+};
+
 struct LayerWeights {
     WeightId input_norm, post_attention_norm, ffn_norm, post_ffn_norm, layer_scalar;
     AttentionWeights attention;
     WeightId mlp_gate, mlp_up, mlp_down;
     std::optional<MoeWeights> moe;
+    // Dense tensor parallelism: ranks 1 to N-1's shares of the layer, in rank order; empty on a
+    // single-device load or an MoE expert-parallel plan.
+    std::vector<RankLayerWeights> rank_shares;
 };
 
 struct TextWeights {
@@ -124,6 +137,13 @@ struct LoadOptions {
     // block, in block order): each block's most routed go to rank 0, the next to rank 1, and so on
     // (models::place_experts). Empty: each rank a run of consecutive experts.
     std::vector<std::vector<std::uint64_t>> expert_counts;
+    // Dense tensor parallelism (`--tensor-parallel` on a dense model): each device rank's relative
+    // share of the attention heads and dense FFN rows; one positive weight per device rank. Empty
+    // leaves the model single-device (an MoE model divides its experts with expert_split instead).
+    std::vector<double> tensor_split;
+    // How the dense plan divides attention (`--tensor-attention`): by KV-head groups or by
+    // positions.
+    TensorAttention tensor_attention = TensorAttention::Heads;
     // Loads the standalone DSpine drafter artifact at this path (--spec dspine --draft-model) on
     // rank 0, the head's device; empty for none. It excludes the assistant.
     std::filesystem::path dspine;
@@ -150,6 +170,12 @@ public:
     [[nodiscard]] const TextWeights& weights() const noexcept { return weights_; }
     [[nodiscard]] ExpertResidency expert_residency() const noexcept { return expert_residency_; }
 
+    // Dense tensor parallelism: whether the dense FFN rows and attention heads are divided over
+    // the ranks, and each rank's share (rank order).
+    [[nodiscard]] bool dense_tensor_parallel() const noexcept { return !tensor_shares_.empty(); }
+    [[nodiscard]] std::span<const TensorShare> tensor_shares() const noexcept {
+        return tensor_shares_;
+    }
     // Expert parallelism: whether the routed experts are divided over the ranks, and the experts
     // (ascending ids) rank `rank` holds of MoE block `block` (blocks in order, from 0).
     [[nodiscard]] bool expert_parallel() const noexcept { return !expert_owners_.empty(); }
@@ -236,6 +262,7 @@ private:
     FrontendResources resources_;
     InstanceInfo info_;
     ExpertResidency expert_residency_ = ExpertResidency::Device;
+    std::vector<TensorShare> tensor_shares_;
     ExpertOwners expert_owners_;
     std::vector<ExpertBanks> expert_banks_;
     std::vector<std::filesystem::path> expert_files_;

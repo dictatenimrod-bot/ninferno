@@ -58,14 +58,20 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <future>
 #include <memory>
 #include <numeric>
 #include <optional>
+#include <atomic>
+#include <exception>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -82,9 +88,9 @@ constexpr std::int32_t kVectorTokens = 8;
 // to their narrower projections and expert calls than the overlap gained.
 constexpr std::int32_t kTensorPieceColumns = 1024;
 // The widest prompt chunk, cut into at most TensorParallelExchange::kPieces pieces.
-constexpr std::uint32_t kMaxChunk = 4096;
-static_assert((kMaxChunk + kTensorPieceColumns - 1) / kTensorPieceColumns <=
-              TensorParallelExchange::kPieces);
+// Above 4096 only a pipeline (non-tensor-parallel) run may go: TensorParallelExchange serves a
+// chunk in kPieces=4 pieces of kTensorPieceColumns, and the executor refuses a wider chunk then.
+constexpr std::uint32_t kMaxChunk = 8192;
 // The family name of Flash-Next's built-in routing profiles (models/expert_profile.h), and of a
 // latent MoE's (Edge0), whose experts route as they were trained for it.
 constexpr std::string_view kExpertProfileFamily = "qwen3.8-flash-next";
@@ -877,6 +883,16 @@ struct RankState {
     cudaEvent_t staged = nullptr;
     cudaEvent_t done   = nullptr;
     cudaEvent_t copied = nullptr; // its stack has been copied in from the previous rank
+    // Micro-batch pipeline: the other slot's boundary events and stack, created only when the
+    // overlap driver is enabled. The first slot keeps using `done`, `copied` and `stack`.
+    cudaEvent_t done_next   = nullptr;
+    cudaEvent_t copied_next = nullptr;
+    DeviceBuffer stack_next;
+    // Per-rank launch state: one rank's thread writes only its own fields while the other rank
+    // is launching, so the head's logit column and a wave's n-gram rows cannot race.
+    std::uint32_t logit_offset        = 0;
+    std::size_t overlap_row_offset    = 0;
+    std::size_t overlap_rows_bytes    = 0;
     cudaEvent_t routes = nullptr; // the last pass's routes reached the host
     // Tensor parallelism: rank 0's work so far, which every other rank's stream waits for at a
     // segment's start (and so joins its capture), and the rank's work, which rank 0's stream waits
@@ -1161,6 +1177,13 @@ struct Executor::Impl {
         std::int32_t first = 0, count = 0, column = 0;
     };
     Capture capture;
+    // Pipeline overlap: the global column the head projects into next, and the ranks' stack
+    // pointers before the driver switches them. Empty/zero outside an overlap pass.
+    std::vector<float*> overlap_primary_stacks;
+    // N-gram rows of the whole pass, read once before the waves (the table takes one batch at a
+    // time); `stage_rows` uploads a wave's slice from here instead of submitting another read.
+    std::vector<std::uint8_t> overlap_rows;
+    bool overlap_rows_ready          = false;
     // Committed positions the ring takes: `count` feature columns from `column`, the first at
     // `position`, into the sequence's lane.
     struct ContextRun {
@@ -1391,7 +1414,13 @@ struct Executor::Impl {
                                           : NgramHashConstants{}) {
         if (options.prefill_chunk == 0 || options.prefill_chunk > kMaxChunk || options.sequences == 0 ||
             options.max_context == 0) {
-            throw std::invalid_argument("qwen4_exp executor: chunk must be in [1, 4096]");
+            throw std::invalid_argument("qwen4_exp executor: chunk must be in [1, 8192]");
+        }
+        // TensorParallelExchange serves one chunk in kPieces pieces of kTensorPieceColumns, so a
+        // tensor-parallel run stays at the pieces' 4096 columns; a pipeline takes the wider chunk.
+        if (tensor() && options.prefill_chunk > 4096) {
+            throw std::invalid_argument(
+                "qwen4_exp executor: tensor parallelism serves --prefill-chunk up to 4096");
         }
         if (options.ngram) {
             table = std::make_unique<NgramTableReader>(options.ngram->layout, options.ngram_read);
@@ -1436,6 +1465,12 @@ struct Executor::Impl {
                                             "under tensor parallelism, not over pipeline stages");
             }
             verify_width = options.draft_tokens + 1;
+            // A copy proposal's row verifies wider than the MTP block's drafts: a copy runs to the
+            // option's width, capped at the fifteen drafts the GDN conv-record workspace serves a
+            // batch of more than one request.
+            if (options.ngram_copy_tokens != 0) {
+                verify_width = std::max(verify_width, 1U + std::min(options.ngram_copy_tokens, 15U));
+            }
             if (verify_width * speculative_rows() > options.prefill_chunk) {
                 throw std::invalid_argument(
                     "qwen4_exp: the prefill chunk must hold a verification of every speculative "
@@ -1587,6 +1622,8 @@ struct Executor::Impl {
             if (rank.staged != nullptr) { cudaEventDestroy(rank.staged); }
             if (rank.done != nullptr) { cudaEventDestroy(rank.done); }
             if (rank.copied != nullptr) { cudaEventDestroy(rank.copied); }
+            if (rank.done_next != nullptr) { cudaEventDestroy(rank.done_next); }
+            if (rank.copied_next != nullptr) { cudaEventDestroy(rank.copied_next); }
             if (rank.routes != nullptr) { cudaEventDestroy(rank.routes); }
             if (rank.fork != nullptr) { cudaEventDestroy(rank.fork); }
             if (rank.join != nullptr) { cudaEventDestroy(rank.join); }
@@ -2663,6 +2700,26 @@ struct Executor::Impl {
         }
     }
 
+    // NINFER_VISION_PARALLEL (opt-in): two Vision encodes, each with its own stream, event and
+    // scratch, so one prompt's tower overlaps another prompt's text pass. A sequence's merged
+    // embeddings live in its slot's region of vision_embeddings, and MediaRun.source already
+    // carries that region's base, so the embedding readers need no change.
+    struct VisionEncodeSlot {
+        DeviceBuffer backing;
+        cudaStream_t stream = nullptr;
+        cudaEvent_t done    = nullptr;
+        std::unique_ptr<qwen3_5::execution::VisionContext> context;
+        std::int32_t owner  = -1; // sequence whose region this is, -1 when unused
+    };
+    struct VisionParallel {
+        static constexpr std::size_t kSlots = 2;
+        std::vector<VisionEncodeSlot> slots;
+        std::vector<std::int32_t> region;  // sequence -> slot/region, -1 when none
+        std::vector<std::uint8_t> pending; // sequence -> an encode is queued on its slot
+        std::size_t next = 0;
+    };
+    std::unique_ptr<VisionParallel> vision_parallel;
+
     void allocate_vision() {
         const auto& vision = model.vision_config();
         if (!vision) { return; }
@@ -2677,12 +2734,36 @@ struct Executor::Impl {
             throw std::invalid_argument("qwen4_exp: the Vision merger's width differs from the "
                                         "text model's");
         }
-        vision_backing    = DeviceBuffer(vision_plan.capacity_bytes);
-        vision_embeddings = DeviceBuffer(std::size_t(config.hidden_size) *
+        const char* parallel_env = std::getenv("NINFER_VISION_PARALLEL");
+        const bool parallel =
+            parallel_env != nullptr && parallel_env[0] == '1' && parallel_env[1] == '\0';
+        if (!parallel) { vision_backing = DeviceBuffer(vision_plan.capacity_bytes); }
+        vision_embeddings = DeviceBuffer((parallel ? VisionParallel::kSlots : 1) *
+                                         std::size_t(config.hidden_size) *
                                          options.vision_max_merged_tokens * 2);
+        if (parallel) {
+            vision_parallel            = std::make_unique<VisionParallel>();
+            vision_parallel->region.assign(options.sequences, -1);
+            vision_parallel->pending.assign(options.sequences, 0);
+            vision_parallel->slots.resize(VisionParallel::kSlots);
+            // Each slot gets a disjoint region of the same buffer; the readers index it through
+            // MediaRun.source, which set_media offsets by the sequence's region.
+            for (VisionEncodeSlot& slot : vision_parallel->slots) {
+                slot.backing = DeviceBuffer(vision_plan.capacity_bytes);
+                CUDA_CHECK(cudaStreamCreateWithFlags(&slot.stream, cudaStreamNonBlocking));
+                CUDA_CHECK(cudaEventCreateWithFlags(&slot.done, cudaEventDisableTiming));
+                slot.context = std::make_unique<qwen3_5::execution::VisionContext>(
+                    device, *vision, *vision_parameters, slot.stream);
+            }
+        }
         vision_context    = std::make_unique<qwen3_5::execution::VisionContext>(
             device, *vision, *vision_parameters, ranks[0].stream);
         memory.ranks[0].workspace_bytes += vision_backing.bytes + vision_embeddings.bytes;
+        if (vision_parallel) {
+            for (const VisionEncodeSlot& slot : vision_parallel->slots) {
+                memory.ranks[0].workspace_bytes += slot.backing.bytes;
+            }
+        }
         for (std::size_t r = 1; tensor() && r < device.size(); ++r) {
             RankBinding peer(device, r);
             rank_vision_embeddings.emplace_back(vision_embeddings.bytes);
@@ -2710,35 +2791,77 @@ struct Executor::Impl {
         }
         std::vector<std::int32_t> columns(tokens, -1);
         RankBinding bind(device, 0);
-        const DeviceSpan backing{vision_backing.p, vision_backing.bytes};
         const std::size_t h = config.hidden_size;
-        std::size_t column  = 0, encoded = 0;
+        VisionParallel* parallel = vision_parallel.get();
+        VisionEncodeSlot* slot = nullptr;
+        std::size_t base_column = 0;
+        if (parallel != nullptr) {
+            VisionParallel& vp = *parallel;
+            std::int32_t region = vp.region[s];
+            if (region < 0) {
+                for (std::size_t k = 0; k < vp.slots.size(); ++k) {
+                    if (vp.slots[k].owner < 0) { region = static_cast<std::int32_t>(k); break; }
+                }
+                if (region < 0) {
+                    // Both regions are spoken for. The earlier prompt already handed its
+                    // embeddings to its pass, so this side stream can be reused once idle.
+                    region = static_cast<std::int32_t>(vp.next++ % vp.slots.size());
+                    CUDA_CHECK(ninfer::wait_for_event(vp.slots[region].done));
+                    vp.region[vp.slots[region].owner] = -1;
+                }
+                vp.region[s] = region;
+                vp.slots[region].owner = static_cast<std::int32_t>(s);
+            }
+            slot = &vp.slots[region];
+            base_column = std::size_t(region) * options.vision_max_merged_tokens;
+        }
+        const DeviceSpan backing{parallel != nullptr ? slot->backing.p : vision_backing.p,
+                                 parallel != nullptr ? slot->backing.bytes
+                                                     : vision_backing.bytes};
+        // Host-side columns: an item wholly inside the prefix the sequence holds is in its state
+        // already. The region's base makes MediaRun.source address this sequence's embeddings.
+        std::size_t column = 0, encoded = 0;
         for (const MediaItem& item : items) {
             const auto& control = *item.control;
-            // An item wholly inside the prefix the sequence holds is in its state already.
             const auto& scatter = control.scatter_indices;
             if (scatter.empty() || std::uint32_t(scatter.back()) < sequence.position) { continue; }
             if (column + control.merged_count > options.vision_max_merged_tokens) {
                 throw std::invalid_argument("the prompt's media exceed the Vision merged-token "
                                             "limit (--vision-max-merged)");
             }
-            Tensor output = qwen3_5::execution::VisionContext::bind_output(backing, vision_plan,
-                                                                           control.merged_count);
-            vision_context->encode(qwen3_5::execution::VisionItemView{item.patches, &control},
-                                   output, backing, vision_plan);
-            CUDA_CHECK(cudaMemcpyAsync(static_cast<std::byte*>(vision_embeddings.p) +
-                                           column * h * 2,
-                                       output.data, output.bytes(), cudaMemcpyDeviceToDevice,
-                                       ranks[0].stream));
-            for (std::size_t j = 0; j < control.scatter_indices.size(); ++j) {
-                const std::int32_t at = control.scatter_indices[j];
+            for (std::size_t j = 0; j < scatter.size(); ++j) {
+                const std::int32_t at = scatter[j];
                 if (at < 0 || std::size_t(at) >= tokens) {
                     throw std::invalid_argument("qwen4_exp: a media token lies outside the prompt");
                 }
-                columns[std::size_t(at)] = static_cast<std::int32_t>(column + j);
+                columns[std::size_t(at)] = static_cast<std::int32_t>(base_column + column + j);
             }
             column += control.merged_count;
             ++encoded;
+        }
+        // A prompt whose encode was submitted ahead of its pass needs no second encode: its
+        // embeddings are already in its region, and wait_media() orders the pass behind them.
+        const bool need_encode = parallel == nullptr || !parallel->pending[s];
+        if (need_encode) {
+            qwen3_5::execution::VisionContext* context =
+                parallel != nullptr ? slot->context.get() : vision_context.get();
+            const cudaStream_t stream =
+                parallel != nullptr ? slot->stream : ranks[0].stream;
+            std::size_t encoded_column = 0;
+            for (const MediaItem& item : items) {
+                const auto& control = *item.control;
+                const auto& scatter = control.scatter_indices;
+                if (scatter.empty() || std::uint32_t(scatter.back()) < sequence.position) { continue; }
+                Tensor output = qwen3_5::execution::VisionContext::bind_output(
+                    backing, vision_plan, control.merged_count);
+                context->encode(qwen3_5::execution::VisionItemView{item.patches, &control},
+                                output, backing, vision_plan);
+                CUDA_CHECK(cudaMemcpyAsync(static_cast<std::byte*>(vision_embeddings.p) +
+                                               (base_column + encoded_column) * h * 2,
+                                           output.data, output.bytes(), cudaMemcpyDeviceToDevice,
+                                           stream));
+                encoded_column += control.merged_count;
+            }
         }
         // A draft's first cell rotates at the last prompt token's position on one axis, which a
         // media token does not have: a prompt that ends in media does not draft with MTP.
@@ -2746,16 +2869,54 @@ struct Executor::Impl {
         sequence.media_columns = std::move(columns);
         sequence.media_rope    = std::move(rope_positions);
         sequence.rope_delta    = rope_delta;
-        CUDA_CHECK(ninfer::wait_for_stream(ranks[0].stream));
-        // Under tensor parallelism every rank embeds the prompt itself, from its own copy.
-        for (std::size_t r = 1; r <= rank_vision_embeddings.size(); ++r) {
-            RankBinding peer(device, r);
-            CUDA_CHECK(cudaMemcpyPeerAsync(rank_vision_embeddings[r - 1].p, device.rank(r).device,
-                                           vision_embeddings.p, device.rank(0).device,
-                                           column * h * 2, ranks[r].stream));
-            CUDA_CHECK(ninfer::wait_for_stream(ranks[r].stream));
+        if (parallel == nullptr) {
+            CUDA_CHECK(ninfer::wait_for_stream(ranks[0].stream));
+            // Under tensor parallelism every rank embeds the prompt itself, from its own copy.
+            for (std::size_t r = 1; r <= rank_vision_embeddings.size(); ++r) {
+                RankBinding peer(device, r);
+                CUDA_CHECK(cudaMemcpyPeerAsync(rank_vision_embeddings[r - 1].p, device.rank(r).device,
+                                               vision_embeddings.p, device.rank(0).device,
+                                               column * h * 2, ranks[r].stream));
+                CUDA_CHECK(ninfer::wait_for_stream(ranks[r].stream));
+            }
+        } else if (need_encode) {
+            parallel->pending[s] = 1;
+            CUDA_CHECK(cudaEventRecord(slot->done, slot->stream));
+            // The peer copies and this rank's pass wait on the event instead of the host; work
+            // on other sequences' streams keeps running while the tower encodes.
+            for (std::size_t r = 1; r <= rank_vision_embeddings.size(); ++r) {
+                RankBinding peer(device, r);
+                CUDA_CHECK(cudaStreamWaitEvent(ranks[r].stream, slot->done, 0));
+                CUDA_CHECK(cudaMemcpyPeerAsync(
+                    static_cast<std::byte*>(rank_vision_embeddings[r - 1].p) + base_column * h * 2,
+                    device.rank(r).device,
+                    static_cast<std::byte*>(vision_embeddings.p) + base_column * h * 2,
+                    device.rank(0).device, column * h * 2, ranks[r].stream));
+            }
         }
         return encoded;
+    }
+
+    void wait_media(std::uint32_t s) {
+        if (vision_parallel == nullptr) { return; }
+        VisionParallel& vp = *vision_parallel;
+        if (!vp.pending[s]) { return; }
+        const std::int32_t region = vp.region[s];
+        if (region >= 0) {
+            CUDA_CHECK(cudaStreamWaitEvent(ranks[0].stream, vp.slots[region].done, 0));
+        }
+        vp.pending[s] = 0;
+    }
+
+    void reset_media(std::uint32_t s) {
+        if (vision_parallel == nullptr) { return; }
+        VisionParallel& vp = *vision_parallel;
+        const std::int32_t region = vp.region[s];
+        if (region >= 0 && vp.slots[region].owner == static_cast<std::int32_t>(s)) {
+            vp.slots[region].owner = -1;
+        }
+        vp.region[s]   = -1;
+        vp.pending[s]  = 0;
     }
 
     // The planes of the sparse-attention layers' KV storage, in LayerState::kv's order (K, V,
@@ -3046,7 +3207,7 @@ struct Executor::Impl {
         if (table && options.ngram_read.residency != NgramResidency::Ram) {
             draft_prefetch = std::make_unique<NgramDraftPrefetch>(
                 device.rank(head), *table, ngram, config.eos_token_id, config.vocab_size,
-                options.sequences, options.draft_tokens);
+                options.sequences, options.draft_tokens, verify_width);
             ngram_prefetch_tokens = DeviceBuffer(2 * std::uint64_t(options.sequences) *
                                                   verify_width * sizeof(std::int32_t));
         }
@@ -3859,6 +4020,57 @@ struct Executor::Impl {
         CUDA_CHECK(cudaStreamWaitEvent(source.stream, target.copied, 0));
     }
 
+    // The second stack slot and its boundary events exist only for the overlap driver, so a pass
+    // that does not use it keeps its startup allocation and its launches unchanged.
+    void ensure_overlap_slots() {
+        for (auto& rank : ranks) {
+            if (rank.done_next != nullptr) { continue; }
+            RankBinding bind(device, rank.rank);
+            CUDA_CHECK(cudaEventCreateWithFlags(&rank.done_next, cudaEventDisableTiming));
+            CUDA_CHECK(cudaEventCreateWithFlags(&rank.copied_next, cudaEventDisableTiming));
+            rank.stack_next = DeviceBuffer(std::size_t(config.hc_count) *
+                                           std::size_t(config.hidden_size) *
+                                           std::size_t(options.prefill_chunk) * 4);
+        }
+    }
+
+    [[nodiscard]] float* stack_slot(std::size_t rank, std::size_t slot) const {
+        return slot == 0 ? overlap_primary_stacks[rank]
+                         : static_cast<float*>(ranks[rank].stack_next.p);
+    }
+    [[nodiscard]] static cudaEvent_t done_slot(RankState& rank, std::size_t slot) {
+        return slot == 0 ? rank.done : rank.done_next;
+    }
+    [[nodiscard]] static cudaEvent_t copied_slot(RankState& rank, std::size_t slot) {
+        return slot == 0 ? rank.copied : rank.copied_next;
+    }
+
+    // One rank boundary of a micro-batch, in three halves. `release` is queued on the source
+    // stream before it writes the slot again (the copy two micro-batches earlier has read it),
+    // `publish` records the source's work, and `receive` copies the slot on the target stream
+    // before the target's own segment of that micro-batch. Splitting them lets stage0 of the
+    // next micro-batch run while stage1 of this one still runs.
+    void cross_release(std::size_t from, std::size_t to, std::size_t slot) {
+        RankBinding bind(device, from);
+        CUDA_CHECK(cudaStreamWaitEvent(ranks[from].stream, copied_slot(ranks[to], slot), 0));
+    }
+    void cross_publish(std::size_t from, std::size_t slot) {
+        RankBinding bind(device, from);
+        CUDA_CHECK(cudaEventRecord(done_slot(ranks[from], slot), ranks[from].stream));
+    }
+    void cross_receive(std::size_t from, std::size_t to, std::size_t slot, std::int32_t tokens) {
+        RankState& source = ranks[from];
+        RankState& target = ranks[to];
+        RankBinding bind(device, to);
+        CUDA_CHECK(cudaStreamWaitEvent(target.stream, done_slot(source, slot), 0));
+        const std::size_t bytes =
+            std::size_t(config.hc_count) * config.hidden_size * std::size_t(tokens) * 4;
+        CUDA_CHECK(cudaMemcpyPeerAsync(stack_slot(to, slot), device.rank(to).device,
+                                       stack_slot(from, slot), device.rank(from).device, bytes,
+                                       target.stream));
+        CUDA_CHECK(cudaEventRecord(copied_slot(target, slot), target.stream));
+    }
+
     // A pass's Vision work: the runs of consecutive embedding columns its tokens take (each run's
     // destination columns sit in the scatter plane at `offset`), and whether its one part rotates
     // at a media prompt's three-axis positions.
@@ -3891,7 +4103,8 @@ struct Executor::Impl {
     // Stages a pass's inputs. With `read_rows` it also starts reading the tokens' n-gram rows into
     // the rows' staging (stage_rows uploads them); without, the rows' ids stay in row_ids.
     void stage_inputs(std::span<const Part> parts, std::span<const std::int32_t> tokens,
-                      bool read_rows = true) {
+                      bool read_rows = true, std::optional<std::size_t> only_rank = std::nullopt,
+                      bool prepared_rows = false, bool per_rank_launch = false) {
         const auto t            = static_cast<std::int32_t>(tokens.size());
         const std::size_t c     = options.prefill_chunk;
         // Host side first: positions (sequence indices and RoPE positions), the n-gram rows of the
@@ -3903,12 +4116,15 @@ struct Executor::Impl {
         std::vector<std::int32_t> mrope_positions;
         std::size_t row_b       = 0;
         const std::size_t heads = config.ngram_heads();
-        if (table) {
+        if (table && !prepared_rows) {
             row_ids.resize(tokens.size() * heads);
             row_b = options.ngram->layout.row_bytes;
         }
-        media_runs.clear();
-        mrope = false;
+        if (!per_rank_launch) {
+            // These are pass-level fields; rank launch threads must not write them.
+            media_runs.clear();
+            mrope = false;
+        }
         for (const Part& part : parts) {
             const SequenceState& sequence = *part.sequence;
             const auto first = positions.begin() + part.column;
@@ -3921,7 +4137,7 @@ struct Executor::Impl {
                 std::fill_n(lanes.begin() + part.column, part.count,
                             static_cast<std::int32_t>(sequence.slot));
             }
-            if (table) {
+            if (table && !prepared_rows) {
                 // A verification hashes from a copy, which commit() replaces by the context
                 // advanced over the tokens it keeps. Each branch hashes from the origin's context,
                 // which the sequence holds: the last branch advances it, the others a copy. A
@@ -3966,13 +4182,15 @@ struct Executor::Impl {
                 scatter.push_back(i);
             }
         }
-        if (table) {
+        if (table && !prepared_rows) {
             // Rows a failed pass left reading go nowhere now.
             try {
                 table->wait();
             } catch (...) {}
         }
         for (auto& rank : ranks) {
+            // The overlap driver stages one rank at a time, just before that rank's segments.
+            if (only_rank && rank.rank != *only_rank) { continue; }
             RankBinding bind(device, rank.rank);
             // The staging buffer is rewritten only once the previous upload has left it.
             CUDA_CHECK(ninfer::wait_for_event(rank.staged));
@@ -3993,7 +4211,7 @@ struct Executor::Impl {
             }
             if (mrope) { upload(rank.mrope, 16 * c, mrope_positions); }
             if (rank.lanes != nullptr) { upload(rank.lanes, 28 * c, lanes); }
-            if (table && read_rows && rank.rank == rows_rank) {
+            if (table && read_rows && !prepared_rows && rank.rank == rows_rank) {
                 // The rows are read while the layers before the PLE layer run; stage_rows()
                 // uploads them and marks the staging buffer free.
                 table->submit(row_ids, staged_rows(rank, row_ids.size() * row_b));
@@ -4018,6 +4236,20 @@ struct Executor::Impl {
     // a pair of stall events.
     void stage_rows(RankState& rank) {
         const std::size_t bytes = row_ids.size() * options.ngram->layout.row_bytes;
+        if (overlap_rows_ready) {
+            // One table read for the whole pass; this wave only uploads its own slice. No
+            // submit/wait here, so the host never blocks between two rank launches.
+            const std::size_t wave_bytes = rank.overlap_rows_bytes;
+            const std::uint8_t* from = overlap_rows.data() + rank.overlap_row_offset;
+            // Always upload from the rank's pinned staging: cudaMemcpyAsync out of the pageable
+            // vector would block the host and put the two ranks back on one CPU timeline.
+            std::uint8_t* own = staged_rows(rank, wave_bytes).data();
+            std::memcpy(own, from, wave_bytes);
+            CUDA_CHECK(cudaMemcpyAsync(rank.rows, own, wave_bytes, cudaMemcpyHostToDevice,
+                                       rank.stream));
+            CUDA_CHECK(cudaEventRecord(rank.staged, rank.stream));
+            return;
+        }
         RankState& reader       = ranks[rows_rank];
         await_rows(reader);
         std::span<std::uint8_t> rows = staged_rows(reader, bytes);
@@ -5408,7 +5640,10 @@ struct Executor::Impl {
     void run_head(std::span<const Part> parts, RankState& rank, std::int32_t t,
                   std::uint32_t logit_rows) {
         const Tensor head_mixed = head_input(parts, rank, final_mixer, t, logit_rows);
-        Tensor logits(rank.logits, DType::BF16,
+        // In an overlap pass the micro-batch owns only a range of the pass's logit columns.
+        auto* base = static_cast<std::byte*>(rank.logits) +
+                     std::size_t(rank.logit_offset) * std::size_t(config.vocab_size) * 2;
+        Tensor logits(base, DType::BF16,
                       {static_cast<std::int32_t>(config.vocab_size), head_mixed.ne[1]});
         project(head, head_mixed, logits, *rank.workspace, rank.stream);
     }
@@ -6167,6 +6402,247 @@ struct Executor::Impl {
         }
     }
 
+    // NINFER_QWEN4_PIPE_OVERLAP: unset or "0" leaves the pass below untouched; empty or "1"
+    // enables the driver with its default micro-batch; N >= 2 sets the micro-batch size.
+    [[nodiscard]] static std::size_t pipe_overlap_setting() {
+        static const std::size_t setting = [] {
+            const char* value = std::getenv("NINFER_QWEN4_PIPE_OVERLAP");
+            if (value == nullptr) { return std::size_t{0}; }
+            if (*value == '\0') { return std::size_t{1}; }
+            char* end = nullptr;
+            const long parsed = std::strtol(value, &end, 10);
+            if (end == value || parsed < 0) { return std::size_t{0}; }
+            return static_cast<std::size_t>(parsed);
+        }();
+        return setting;
+    }
+
+    // NINFER_QWEN4_PIPE_OVERLAP_DEBUG=1 prints one line per launch and a pass total to stderr.
+    [[nodiscard]] static bool pipe_overlap_debug() {
+        static const bool value = [] {
+            const char* setting = std::getenv("NINFER_QWEN4_PIPE_OVERLAP_DEBUG");
+            return setting != nullptr && std::strcmp(setting, "0") != 0;
+        }();
+        return value;
+    }
+
+    // A batched plain decode is the one pass whose sequences share nothing but a rank's planes:
+    // stage r of one micro-batch can run while stage r+1 of the previous one runs. Every other
+    // pass (a graph, a verification, a prompt, a branch, misses, a drafter's taps, ...) keeps the
+    // single-pass path below, byte for byte.
+    bool overlap_pass(std::span<const Part> parts, std::span<const std::int32_t> tokens,
+                      std::uint32_t logit_rows) {
+        // Host-resident experts need the routes on the host between a layer's routing and its
+        // experts: run_moe() does cudaMemcpyAsync(D2H) + wait_for_stream() per layer
+        // (:5462-5466, :5117-5119), a full sync that pins the CPU to one rank's stage. No
+        // host-side launch order can overlap two ranks through such a call, so those passes
+        // stay on the single-pass path. Device-resident experts have no such wait.
+        if (pipe_overlap_setting() == 0 || tensor() || ranks.size() < 2 || parts.size() < 2 ||
+            logit_rows != tokens.size() || misses || hybrid || drafter || cache || stream ||
+            !prefetches.empty() || pools_lent || prompt_pass || kv_only_pass || warming ||
+            branch_origin != nullptr || branch_capture != nullptr || !media_runs.empty()) {
+            return false;
+        }
+        // One token per sequence in a plain decode, an anchor plus its drafts per sequence in a
+        // verification: either way the parts cover the batch once, in column order.
+        std::size_t column = 0;
+        for (const Part& part : parts) {
+            if (part.offset != 0 || part.count <= 0 ||
+                part.column != static_cast<std::int32_t>(column)) {
+                return false;
+            }
+            column += static_cast<std::size_t>(part.count);
+        }
+        if (column != tokens.size()) { return false; }
+        const std::size_t stages = ranks.size();
+        std::size_t mb           = pipe_overlap_setting();
+        // One stage's worth of sequences per micro-batch: with S stages that gives about S
+        // micro-batches, enough to keep every stage busy, while a larger explicit value trades
+        // fewer fences for a longer fill. Never larger than the batch itself.
+        if (mb <= 1) { mb = (parts.size() + stages - 1) / stages; }
+        mb = std::max<std::size_t>(1, std::min(mb, parts.size()));
+        const std::size_t count = (parts.size() + mb - 1) / mb;
+        ensure_overlap_slots();
+        settle_routes();
+        forget_prefetches();
+        place_pools(static_cast<std::int32_t>(tokens.size()) > kVectorTokens);
+        overlap_primary_stacks.resize(stages);
+        for (std::size_t r = 0; r < stages; ++r) { overlap_primary_stacks[r] = ranks[r].stack; }
+        const auto restore = [&] {
+            for (std::size_t r = 0; r < stages; ++r) { ranks[r].stack = overlap_primary_stacks[r]; }
+            overlap_primary_stacks.clear();
+            overlap_rows_ready = false;
+        };
+        const bool debug   = pipe_overlap_debug();
+        const auto started = std::chrono::steady_clock::now();
+        const auto elapsed = [&] {
+            return std::chrono::duration_cast<std::chrono::microseconds>(
+                       std::chrono::steady_clock::now() - started).count();
+        };
+        try {
+            if (table) {
+                // The table takes one batch at a time. Read every row of the pass before the
+                // waves start, so no stage_inputs/await_rows has to block the host mid-pipeline.
+                const std::size_t heads = config.ngram_heads();
+                const std::size_t row_b = options.ngram->layout.row_bytes;
+                std::vector<std::uint64_t> all_rows(tokens.size() * heads);
+                for (const Part& part : parts) {
+                    NgramContext& context = verifying ? part.sequence->verify_context
+                                                      : part.sequence->context;
+                    ngram_row_ids(ngram,
+                                  tokens.subspan(std::size_t(part.column),
+                                                 std::size_t(part.count)),
+                                  config.eos_token_id, config.vocab_size, context,
+                                  std::span(all_rows).subspan(std::size_t(part.column) * heads,
+                                                              std::size_t(part.count) * heads));
+                }
+                overlap_rows.resize(all_rows.size() * row_b);
+                table->read_rows(all_rows, overlap_rows);
+                rows_waited       = true;
+                overlap_rows_ready = true;
+            }
+            struct Wave {
+                std::vector<Part> local;
+                std::size_t begin   = 0; // first column of the wave in the pass
+                std::size_t columns = 0; // its column count, sum of its parts' widths
+                std::size_t slot    = 0;
+            };
+            std::vector<Wave> waves;
+            waves.reserve(count);
+            // `begin` is a COLUMN offset, not a part index: a verification part covers its
+            // anchor and drafts, so its width is more than one and the planes' column count of
+            // a wave is the sum of its parts' widths. Mixing the two makes q/k/v views overlap.
+            std::size_t column = 0;
+            for (std::size_t i = 0; i < count; ++i) {
+                const std::size_t first = i * mb;
+                const std::size_t last  = std::min(first + mb, parts.size());
+                Wave wave;
+                wave.begin = column;
+                wave.slot  = i & 1;
+                wave.local.assign(parts.begin() + std::ptrdiff_t(first),
+                                  parts.begin() + std::ptrdiff_t(last));
+                for (const Part& part : wave.local) {
+                    column += static_cast<std::size_t>(part.count);
+                }
+                wave.columns = column - wave.begin;
+                for (Part& part : wave.local) {
+                    part.column -= static_cast<std::int32_t>(wave.begin);
+                }
+                waves.push_back(std::move(wave));
+            }
+            // One launch thread per rank. A rank's n-gram slice and head column live on that
+            // rank's state, never in pass-level fields another thread might write.
+            const auto launch_rank = [&](std::size_t i, std::size_t r) {
+                const Wave& wave = waves[i];
+                RankState& rank  = ranks[r];
+                if (overlap_rows_ready) {
+                    const auto heads = config.ngram_heads();
+                    rank.overlap_row_offset =
+                        wave.begin * heads * options.ngram->layout.row_bytes;
+                    rank.overlap_rows_bytes =
+                        wave.columns * heads * options.ngram->layout.row_bytes;
+                }
+                const std::span<const Part> local_parts(wave.local.data(), wave.local.size());
+                const auto local_toks = tokens.subspan(wave.begin, wave.columns);
+                const auto local_t    = static_cast<std::int32_t>(wave.columns);
+                if (r + 1 < stages) { cross_release(r, r + 1, wave.slot); }
+                const auto stage_at   = elapsed();
+                // read_rows=false records rank.staged here: stage_rows(), which otherwise does,
+                // is not part of this path. Pre-read rows need no submit/wait either.
+                stage_inputs(local_parts, local_toks, false, r, overlap_rows_ready, true);
+                const auto stage_done = elapsed();
+                const auto cross_at   = stage_done;
+                if (r > 0) { cross_receive(r - 1, r, wave.slot, local_t); }
+                const auto cross_done = elapsed();
+                if (debug) {
+                    std::fprintf(stderr,
+                                 "OVL w=%zu r=%zu stage t0=%lld t1=%lld cross t0=%lld t1=%lld us\n",
+                                 i, r, static_cast<long long>(stage_at),
+                                 static_cast<long long>(stage_done),
+                                 static_cast<long long>(cross_at),
+                                 static_cast<long long>(cross_done));
+                }
+                rank.stack = stack_slot(r, wave.slot);
+                if (debug) {
+                    std::fprintf(stderr, "OVL w=%zu r=%zu launch t=%lld us\n", i, r,
+                                 static_cast<long long>(cross_done));
+                }
+                std::size_t k = 0;
+                for (const Segment& segment : segments) {
+                    if (segment.rank != r) { continue; }
+                    RankBinding bind(device, r);
+                    if (segment.rows && table) { stage_rows(rank); }
+                    if (segment.head) {
+                        rank.logit_offset = static_cast<std::uint32_t>(wave.begin);
+                    }
+                    run_segment(local_parts, segment, local_t,
+                                static_cast<std::uint32_t>(local_t));
+                    if (debug) {
+                        std::fprintf(stderr, "OVL w=%zu r=%zu seg%zu t=%lld us\n", i, r, k,
+                                     static_cast<long long>(elapsed()));
+                    }
+                    ++k;
+                }
+                if (r + 1 < stages) { cross_publish(r, wave.slot); }
+                if (debug) {
+                    std::fprintf(stderr, "OVL w=%zu r=%zu publish t=%lld us\n", i, r,
+                                 static_cast<long long>(elapsed()));
+                    std::fprintf(stderr, "OVL w=%zu r=%zu finish t=%lld us\n", i, r,
+                                 static_cast<long long>(elapsed()));
+                }
+            };
+            // One launch thread per rank. Cross fences stay device-side, but a rank's receive
+            // must be *enqueued* after the previous rank's publish of the same wave: a one-way
+            // host flag chain of microseconds, not a wait for the device. After that each rank
+            // feeds its own stream independently, so both cards get kernels at the same time.
+            std::vector<std::atomic<unsigned char>> published(stages * count);
+            for (auto& flag : published) { flag.store(0, std::memory_order_relaxed); }
+            std::vector<std::exception_ptr> errors(stages);
+            std::vector<std::thread> threads;
+            threads.reserve(stages);
+            for (std::size_t r = 0; r < stages; ++r) {
+                threads.emplace_back([&, r] {
+                    try {
+                        for (std::size_t i = 0; i < count; ++i) {
+                            if (r > 0) {
+                                while (published[i * stages + (r - 1)].load(
+                                           std::memory_order_acquire) == 0) {
+                                    std::this_thread::yield();
+                                }
+                            }
+                            launch_rank(i, r);
+                            published[i * stages + r].store(1, std::memory_order_release);
+                        }
+                    } catch (...) {
+                        errors[r] = std::current_exception();
+                        for (std::size_t i = 0; i < count; ++i) {
+                            published[i * stages + r].store(1, std::memory_order_release);
+                        }
+                    }
+                });
+            }
+            for (auto& thread : threads) { thread.join(); }
+            for (const auto& error : errors) {
+                if (error) { std::rethrow_exception(error); }
+            }
+            if (debug) {
+                std::fprintf(stderr, "OVL pass waves=%zu total=%lld us\n", count,
+                             static_cast<long long>(elapsed()));
+            }
+        } catch (...) {
+            restore();
+            throw;
+        }
+        restore();
+        // A verification commits its positions later (commit()), as in the single-pass path.
+        if (!verifying) {
+            for (const Part& part : parts) {
+                part.sequence->position += static_cast<std::uint32_t>(part.count);
+            }
+        }
+        return true;
+    }
+
     // One pass over `parts`, whose tokens are `tokens` in column order. A pass of one part, a
     // decode step or a verification of up to kVectorTokens tokens, runs from its shape's graphs.
     void pass(std::span<const Part> parts, std::span<const std::int32_t> tokens,
@@ -6178,6 +6654,7 @@ struct Executor::Impl {
                 throw std::invalid_argument("qwen4_exp forward: the sequence exceeds max_context");
             }
         }
+        if (overlap_pass(parts, tokens, logit_rows)) { return; }
         settle_routes();
         // A copy queued for an earlier pass may predate the cache's last swaps.
         forget_prefetches();
@@ -8102,7 +8579,9 @@ struct Executor::Impl {
                 throw std::invalid_argument("qwen4_exp draft: the sequence's drafter does not "
                                             "follow its tokens");
             }
-            if (sequence->position + verify_width > options.max_context) {
+            // A row here verifies the block's own draft_tokens + 1 columns; a copy proposal's
+            // wider row never reaches draft(), and its round does not widen these rows.
+            if (sequence->position + options.draft_tokens + 1 > options.max_context) {
                 throw std::invalid_argument("qwen4_exp draft: the round passes max_context");
             }
             if (anchors[j] < 0 || std::uint32_t(anchors[j]) >= config.vocab_size) {
@@ -8908,11 +9387,17 @@ std::size_t Executor::set_media(std::uint32_t sequence, std::span<const MediaIte
     return impl_->set_media(sequence, items, std::move(rope_positions), rope_delta);
 }
 
+void Executor::wait_media(std::uint32_t sequence) { impl_->wait_media(sequence); }
+void Executor::reset_media(std::uint32_t sequence) { impl_->reset_media(sequence); }
+bool Executor::vision_parallel() const noexcept { return impl_->vision_parallel != nullptr; }
+
 bool Executor::vision() const noexcept { return impl_->vision_context != nullptr; }
 
 std::uint32_t Executor::draft_tokens() const noexcept {
     return impl_->mtp || impl_->drafter ? impl_->options.draft_tokens : 0;
 }
+
+std::uint32_t Executor::verify_width() const noexcept { return impl_->verify_width; }
 
 bool Executor::can_draft(std::uint32_t sequence) const { return impl_->can_draft(sequence); }
 

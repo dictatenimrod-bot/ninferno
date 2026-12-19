@@ -2,6 +2,7 @@
 
 #include "core/device_launch.h"
 #include "ops/linear_attention/gated_delta_net/chunked/launch.h"
+#include "ops/linear_attention/gated_delta_net/chunked/volta20.cuh"
 #include "ops/linear_attention/gated_delta_net/common.cuh"
 
 #include <cuda_bf16.h>

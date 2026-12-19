@@ -20,7 +20,8 @@ class NgramDraftPrefetch {
 public:
     NgramDraftPrefetch(const RankContext& rank, NgramTableReader& table,
                        const NgramHashConstants& hash, std::int32_t eos,
-                       std::uint32_t vocab, std::size_t sequences, std::size_t steps);
+                       std::uint32_t vocab, std::size_t sequences, std::size_t steps,
+                       std::size_t max_verify_width = 0);
     ~NgramDraftPrefetch();
     NgramDraftPrefetch(const NgramDraftPrefetch&) = delete;
     NgramDraftPrefetch& operator=(const NgramDraftPrefetch&) = delete;
@@ -63,9 +64,14 @@ private:
     std::int32_t eos_;
     std::uint32_t vocab_;
     std::size_t capacity_, batch_ = 0;
+    // Draft layout: interleaved [step0_first(cap)][step0_second(cap)]... for `steps_` draft steps.
+    // Verification layout: [first: cap*verify_slots_][second: cap*verify_slots_] packed by column.
+    // Both share `tokens_`; they never run concurrently (settle/join before switching).
+    std::size_t verify_slots_ = 0; // max verification columns per sequence (>= steps_.size()+1)
     PinnedHostBuffer tokens_;
     std::vector<Step> steps_;
     CudaCompletionEvent done_;
+    CudaCompletionEvent verification_ready_; // used when there are no draft steps
     cudaStream_t stream_ = nullptr;
     std::vector<NgramContext> contexts_;
     std::vector<std::int32_t> verification_prefix_, verification_widths_;

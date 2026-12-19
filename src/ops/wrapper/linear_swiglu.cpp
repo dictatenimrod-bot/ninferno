@@ -44,6 +44,10 @@ namespace detail {
 bool volta_fused_dequant_g64_supported(const Weight& gate_up, std::int32_t tokens) noexcept;
 void volta_fused_dequant_g64_swiglu_launch(const Tensor& x, const Weight& gate_up, Tensor& out,
                                            WorkspaceArena& ws, cudaStream_t stream);
+bool volta_fused_q6k_supported(const Weight& gate, const Weight& up, std::int32_t tokens) noexcept;
+void volta_fused_q6k_swiglu_launch(const Tensor& x, const Weight& gate, const Weight& up,
+                                   Tensor& out, WorkspaceArena& ws, cudaStream_t stream,
+                                   int activation);
 } // namespace detail
 #endif
 
@@ -347,6 +351,16 @@ void linear_swiglu(const Tensor& x, const Weight& gate_weight, const Weight& up_
                    const void* vector_input) {
     validate_policy(policy);
     if (is_gguf(gate_weight.qtype) && is_gguf(up_weight.qtype)) {
+#if defined(NINFER_TIER_VOLTA)
+        // Same opt-in flag as the folded q4 prototype: a two-plane GGUF_Q6_K FFN in one kernel.
+        // Byte-for-byte unchanged when the flag is off or a precondition fails.
+        if (detail::volta_fused_dequant_g64_enabled() && vector_input == nullptr &&
+            x.is_contiguous() && out.is_contiguous() &&
+            detail::volta_fused_q6k_supported(gate_weight, up_weight, x.ne[1])) {
+            detail::volta_fused_q6k_swiglu_launch(x, gate_weight, up_weight, out, ws, stream, 0);
+            return;
+        }
+#endif
         detail::gguf_swiglu(x, gate_weight, &up_weight, out, ws, stream,
                             gguf::GateActivation::Silu, vector_input);
         return;

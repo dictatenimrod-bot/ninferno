@@ -941,7 +941,9 @@ int run() {
         for (const TensorParallelTransport transport :
              {TensorParallelTransport::Host, TensorParallelTransport::PeerRead,
               TensorParallelTransport::PeerWrite}) {
-            for (const std::size_t ranks : {2U, 3U, 4U, 8U}) {
+            // 5 and 6 logical ranks matter for the NVLink server; deal() folds them over 2/4 cards
+            // just like the other ranks, so publish/reduce/complete is checked there too.
+            for (const std::size_t ranks : {2U, 3U, 4U, 5U, 6U, 8U}) {
                 for (const TensorParallelForm form :
                      {TensorParallelForm::Whole, TensorParallelForm::Scatter}) {
                     for (const std::int64_t values :

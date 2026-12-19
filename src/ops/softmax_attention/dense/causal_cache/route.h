@@ -13,13 +13,17 @@ namespace ninfer::ops::detail {
 
 enum class CausalAttentionRoute { SmallT, ChunkedSmallT, Prompt };
 
-std::int32_t causal_attention_split_capacity(std::int32_t q_heads, std::int32_t tokens,
+// `kv_heads` selects the compile-time geometry (and its split scale); a query-head count alone
+// cannot tell the 16/4 profile from 16/2.
+std::int32_t causal_attention_split_capacity(std::int32_t q_heads, std::int32_t kv_heads,
+                                             std::int32_t tokens,
                                              KvCacheStorage cache_storage,
                                              CausalAttentionExecutionEnvelope envelope,
                                              std::int32_t batch_size = 1);
 
-CausalAttentionRoute causal_attention_resolve_route(std::int32_t q_heads, std::int32_t width,
-                                                    std::int32_t batch_size, KvCacheStorage storage,
+CausalAttentionRoute causal_attention_resolve_route(std::int32_t q_heads, std::int32_t kv_heads,
+                                                    std::int32_t width, std::int32_t batch_size,
+                                                    KvCacheStorage storage,
                                                     CausalAttentionExecutionEnvelope envelope);
 
 const char* causal_attention_route_name(CausalAttentionRoute route);

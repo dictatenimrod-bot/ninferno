@@ -27,6 +27,9 @@ struct Q8Rows {
 // x[i] *= s over n values.
 void scale(float* x, std::int64_t n, float s, cudaStream_t stream);
 
+// dst[i] = src[i], as a kernel so it can be captured in a graph (cudaMemcpyPeerAsync cannot).
+void copy_floats(const float* src, float* dst, std::int64_t n, cudaStream_t stream);
+
 // out[t][i] = bf16(x[t][i] * rsqrt(mean_i x[t]^2 + eps) * w[i]); w null: no gamma. With q, the
 // same rows also (or, with out null, only) in q8_1 form.
 void rms_norm(const float* x, const float* w, int hidden, int tokens, float eps,
@@ -149,7 +152,14 @@ void kv_store_rows(const KvRowsArgs& args, cudaStream_t stream);
 // and no other branch's.
 void build_mask(__half* mask, int tokens, int slots, int first, int ring, int window,
                 cudaStream_t stream, const std::int32_t* blocks = nullptr,
-                const std::int32_t* starts = nullptr);
+                const std::int32_t* starts = nullptr, int page_stride = 1, int page_residue = 0);
+
+// Packs a prompt LSE partial for the position-split merge: `values` [rows][heads][D] and
+// `lse` [rows][heads] from gguf::flash_attention into [columns][heads][D + 1], with the
+// normalized values followed by the head's log-sum-exp (the decode partial's merge layout).
+void position_flash_export(const float* values, const float* lse, float* out, int heads,
+                           int head_dim, int rows, int columns, int column_begin,
+                           cudaStream_t stream);
 
 void f32_to_bf16(const float* in, __nv_bfloat16* out, std::int64_t n, cudaStream_t stream);
 
@@ -191,10 +201,27 @@ struct DecodeAttentionArgs {
     float* partial = nullptr;       // workspace: decode_attention_workspace_floats
     __nv_bfloat16* out = nullptr;   // [B][Hq * D], or
     Q8Rows out_q;                   // the same rows in q8_1 form
+    // Position-split attention (--tensor-attention positions): a rank attends only over the keys
+    // at positions p with p % page_stride == page_residue. The cache stays replicated so the
+    // prompt path (ops/linear/gguf's flash_attention) needs no change; only the reads are split.
+    int page_stride = 1, page_residue = 0;
 };
 [[nodiscard]] std::size_t decode_attention_workspace_floats(int batch, int query_heads,
                                                             int head_dim, int splits);
 void decode_attention(const DecodeAttentionArgs& args, cudaStream_t stream);
+
+// Position-split attention's cross-rank partials. One rank's `partial` (the split-K form decode
+// leaves) becomes, per column, [Hq][D] normalized FP32 values then [Hq] log-sum-exps, with
+// lse = m + log(l) in the unscaled score units the merge combines. `merge` takes one partial per
+// rank in rank order and writes BF16 [512][out_heads][columns] for heads
+// [head_begin, head_begin + out_heads). Ranks above kMaximumPositionMergeRanks cannot merge.
+inline constexpr int kMaximumPositionMergeRanks = 8;
+[[nodiscard]] std::size_t position_partial_floats(int heads, int head_dim, int columns);
+void decode_partial_export(const float* partial, float* out, const std::int32_t* positions,
+                           int batch, int heads, int splits, int head_dim, cudaStream_t stream);
+void merge_position_partials(const float* const* partials, int ranks, int heads, int columns,
+                             int head_begin, int out_heads, __nv_bfloat16* out,
+                             cudaStream_t stream);
 
 // The attention output into the residual and the FFN inputs of the result, per token row:
 //   h       += rms_norm(o) * w_post

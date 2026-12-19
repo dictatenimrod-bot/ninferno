@@ -28,13 +28,30 @@ struct CausalAttentionGeometry {
 using CausalD256H24Kv4 = CausalAttentionGeometry<6, 4, 1>;
 using CausalD256H16Kv2 = CausalAttentionGeometry<8, 2, 2>;
 
+// Dense Qwen3.5 4B/9B: 16 query heads over 4 KV heads (group 4), head dimension 256. Volta's
+// split-KV small-T kernels are compiled for it as a third compile-time profile, so decode and
+// verification take the same parallel route as the registered 24/4 and 16/2 geometries. The two
+// registered profiles keep their own instantiations: a query-head count alone cannot tell 16/4
+// from 16/2, so callers that know only the query heads keep using with_causal_query_geometry and
+// callers with both head counts use with_causal_geometry.
+using CausalD256H16Kv4 = CausalAttentionGeometry<4, 4, 1>;
+
+inline constexpr int kCausalGroup4 = CausalD256H16Kv4::GroupSize;
+
+[[nodiscard]] constexpr bool causal_attention_group4_geometry(std::int32_t query_heads,
+                                                              std::int32_t kv_heads) noexcept {
+    return kv_heads > 0 && query_heads > 0 && query_heads % kv_heads == 0 &&
+           query_heads / kv_heads == kCausalGroup4;
+}
+
 // Whether `query_heads` over `kv_heads` is one of those geometries or a run of its KV heads.
 [[nodiscard]] constexpr bool causal_attention_geometry_supported(std::int32_t query_heads,
                                                                  std::int32_t kv_heads) {
     if (kv_heads <= 0 || query_heads % kv_heads != 0) { return false; }
     const std::int32_t group = query_heads / kv_heads;
     return (group == CausalD256H24Kv4::GroupSize && kv_heads <= CausalD256H24Kv4::ModelKVHeads) ||
-           (group == CausalD256H16Kv2::GroupSize && kv_heads <= CausalD256H16Kv2::ModelKVHeads);
+           (group == CausalD256H16Kv2::GroupSize && kv_heads <= CausalD256H16Kv2::ModelKVHeads) ||
+           (group == CausalD256H16Kv4::GroupSize && kv_heads <= CausalD256H16Kv4::ModelKVHeads);
 }
 
 // Calls `f.template operator()<Geometry>()` with the geometry of `query_heads` over `kv_heads`.
@@ -44,14 +61,19 @@ decltype(auto) with_causal_geometry(std::int32_t query_heads, std::int32_t kv_he
     if (!causal_attention_geometry_supported(query_heads, kv_heads)) {
         throw std::invalid_argument("causal attention: unsupported head geometry");
     }
-    if (query_heads / kv_heads == CausalD256H24Kv4::GroupSize) {
+    const std::int32_t group = query_heads / kv_heads;
+    if (group == CausalD256H24Kv4::GroupSize) {
         return f.template operator()<CausalD256H24Kv4>();
+    }
+    if (group == CausalD256H16Kv4::GroupSize) {
+        return f.template operator()<CausalD256H16Kv4>();
     }
     return f.template operator()<CausalD256H16Kv2>();
 }
 
 // The same for a call named by its query heads alone. A call holds whole groups of query heads, and
-// the geometries' counts (6, 12, 18 or 24, and 8 or 16) do not overlap.
+// the geometries' counts (6, 12, 18 or 24, and 8 or 16) do not overlap. The 16/4 geometry shares its
+// query-head count with 16/2, so a group-4 caller must use with_causal_geometry instead.
 template <typename F>
 decltype(auto) with_causal_query_geometry(std::int32_t query_heads, F&& f) {
     const std::int32_t group = query_heads % CausalD256H24Kv4::GroupSize == 0

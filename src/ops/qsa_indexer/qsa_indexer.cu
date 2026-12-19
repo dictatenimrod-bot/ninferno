@@ -25,6 +25,8 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 
@@ -151,6 +153,48 @@ __global__ void qsa_tail_kernel(const __nv_bfloat16* __restrict__ projection,
     const int last      = first_position + tokens - 1;
     const int start     = (last + 1) / kBlock * kBlock; // first position of the incomplete block
     const int d         = threadIdx.x;
+    for (int position = max(start, first_position); position <= last; ++position) {
+        tail[(position % kBlock) * kHeadDim + d] = __bfloat162float(
+            projection[static_cast<std::int64_t>(position - first_position) * kProjection +
+                       kHeads * kHeadDim + d]);
+    }
+}
+
+// Decode's one-token append: the pool and the tail of qsa_indexer_append in a single CTA. A call
+// of one token has exactly one pool block, so the CTA can read the incoming tail into registers
+// before it writes the outgoing tail. The pool's mean, norm, rope and the tail's stores are the
+// original ones in the original order; the only change is that the two launches share a CTA.
+template <bool Yarn>
+__global__ void __launch_bounds__(kHeadDim)
+    qsa_append_decode1_kernel(const __nv_bfloat16* __restrict__ projection,
+                              const int* __restrict__ first, int tokens, DirectWeight key_norm,
+                              float eps, bool unit_offset, float* __restrict__ tail,
+                              int capacity, float* __restrict__ pooled, const QsaRope rope) {
+    __shared__ float row[kHeadDim];
+    __shared__ float reduce[4];
+    const int first_position = *first;
+    const int block          = first_position / kBlock + static_cast<int>(blockIdx.x);
+    const int d              = threadIdx.x;
+    if (block < (first_position + tokens) / kBlock && block < capacity) {
+        float sum = 0.0f;
+#pragma unroll
+        for (int i = 0; i < kBlock; ++i) {
+            const int position = block * kBlock + i;
+            sum += position < first_position
+                       ? tail[(position % kBlock) * kHeadDim + d]
+                       : __bfloat162float(projection[static_cast<std::int64_t>(position -
+                                                                              first_position) *
+                                                          kProjection +
+                                                      kHeads * kHeadDim + d]);
+        }
+        row[d] = sum * 0.25f;
+        __syncthreads();
+        norm_rope_row<Yarn>(row, key_norm, eps, unit_offset, block * kBlock, d, reduce, rope);
+        pooled[static_cast<std::int64_t>(block) * kHeadDim + d] = row[d];
+    }
+    __syncthreads();
+    const int last  = first_position + tokens - 1;
+    const int start = (last + 1) / kBlock * kBlock;
     for (int position = max(start, first_position); position <= last; ++position) {
         tail[(position % kBlock) * kHeadDim + d] = __bfloat162float(
             projection[static_cast<std::int64_t>(position - first_position) * kProjection +
@@ -736,6 +780,17 @@ QsaRope make_rope(const RopeYarn& yarn) {
     return rope;
 }
 
+// NINFER_QWEN4_QSA_DECODE1=1 enables the one-launch append of a single-token decode call. Unset or
+// "0" leaves every call on the original byte-identical two-launch path. The environment is read
+// once, like the model's pipe_overlap_setting.
+bool decode1_append_enabled() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("NINFER_QWEN4_QSA_DECODE1");
+        return value != nullptr && std::strcmp(value, "1") == 0;
+    }();
+    return enabled;
+}
+
 } // namespace
 
 void qsa_indexer_append(const Tensor& projection, const Tensor& first_position,
@@ -751,6 +806,17 @@ void qsa_indexer_append(const Tensor& projection, const Tensor& first_position,
             "tail must be contiguous FP32 [128, 3]");
     const QsaRope rope        = make_rope(yarn);
     const std::int32_t tokens = projection.ne[1];
+    if (decode1_append_enabled() && tokens == 1) {
+        auto* const tail_p = static_cast<float*>(tail.data);
+        auto* const append_kernel =
+            rope.scaled ? qsa_append_decode1_kernel<true> : qsa_append_decode1_kernel<false>;
+        append_kernel<<<1, kHeadDim, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(projection.data), first, tokens,
+            direct_weight(*weights.key_norm), eps, weights.unit_offset, tail_p, pooled.ne[1],
+            static_cast<float*>(pooled.data), rope);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
     // A call of `tokens` positions completes at most tokens / 4 + 1 blocks, wherever it starts.
     auto* const pool_kernel = rope.scaled ? qsa_pool_kernel<true> : qsa_pool_kernel<false>;
     pool_kernel<<<tokens / kBlock + 1, kHeadDim, 0, stream>>>(

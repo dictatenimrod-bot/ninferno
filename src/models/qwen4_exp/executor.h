@@ -86,6 +86,11 @@ struct ExecutorOptions {
     // Drafts per speculative round (1..15), for a model loaded with its MTP block (or with
     // `dflash2`, its DFlash2 drafter); 0 runs without speculation.
     std::uint32_t draft_tokens = 0;
+    // N-gram copy proposals (--ngram-draft-tokens), MTP only: the widest copy a row proposes,
+    // which a verification round takes up to; 0 runs without them. The Engine gates this to its
+    // MTP backend, and the product options keep the width within the 16 columns the GDN
+    // conv-record workspace serves a batch of more than one request.
+    std::uint32_t ngram_copy_tokens = 0;
     // The drafts come from the DFlash2 drafter the model was loaded with (one masked block over
     // a context ring of the target's features) instead of the MTP block.
     bool dflash2 = false;
@@ -322,11 +327,22 @@ public:
     // has run.
     std::size_t set_media(std::uint32_t sequence, std::span<const MediaItem> items,
                           std::vector<std::int32_t> rope_positions, std::int32_t rope_delta);
+    // NINFER_VISION_PARALLEL=1: the tower encodes on side streams, so the sequence's prompt pass
+    // must wait for its own encode just before it runs. A no-op without the opt-in or when the
+    // sequence has no encode pending; clears the pending flag once the wait is queued.
+    void wait_media(std::uint32_t sequence);
+    // Forgets a pending encode after the sequence's state was restored or reset.
+    void reset_media(std::uint32_t sequence);
+    // Whether this executor allocates the side-stream Vision slots (NINFER_VISION_PARALLEL=1).
+    [[nodiscard]] bool vision_parallel() const noexcept;
     [[nodiscard]] bool vision() const noexcept;
 
     // Speculative decoding with the MTP block or the DFlash2 drafter; every call needs an
     // executor with drafts.
     [[nodiscard]] std::uint32_t draft_tokens() const noexcept;
+    // The widest verification a round takes: one column past the widest row's drafts, the MTP
+    // block's or a copy proposal's whichever is wider; 0 without speculation.
+    [[nodiscard]] std::uint32_t verify_width() const noexcept;
     // Whether the sequence's drafter follows its tokens (the MTP block's state, which a prompt
     // that ends in media breaks until the sequence is reset, or the DFlash2 context ring); a
     // sequence drafts only from a position past its first.

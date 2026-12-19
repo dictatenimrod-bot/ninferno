@@ -168,6 +168,49 @@ const Launch& launch_for() {
     return launches[device & 15];
 }
 
+// NInfer: the in-kernel rk4v4 variant of the same tile. Its shared-memory size and occupancy are
+// the ordinary launch's: the dequantizer replaces global F16 loads with register decodes and never
+// changes the MMA/smemble layout.
+struct DequantLaunch {
+    fattn_dequant_kernel_t kernel = nullptr;
+    int threads                  = 0;
+    std::size_t shared           = 0;
+    int nbatch_fa                = 0;
+    int blocks_per_sm            = 0;
+};
+
+template <int D, DeviceTier Tier>
+const DequantLaunch& launch_for_dequant() {
+    constexpr int ncols1 = Shape<D, Tier>::ncols1;
+    constexpr int ncols2 = Shape<D, Tier>::ncols2;
+    constexpr int ncols  = ncols1 * ncols2;
+    static DequantLaunch launches[16];
+    static std::once_flag once[16];
+    int device = 0;
+    check(cudaGetDevice(&device), "device");
+    std::call_once(once[device & 15], [&] {
+        const int cc                  = device_facts().cc;
+        const fattn_mma_config config = ggml_cuda_fattn_mma_get_config(D, D, ncols, cc);
+        const std::size_t shared      = tile_shared_bytes(
+            config, D, ncols1, ncols2, turing_mma_available(cc), cp_async_available(cc));
+        const int nthreads  = config.nthreads;
+        DequantLaunch& out  = launches[device & 15];
+        out.kernel          = flash_attn_ext_f16_dequant<D, D, ncols1, ncols2, false, false, false>;
+        out.threads         = nthreads;
+        out.shared          = shared;
+        out.nbatch_fa       = config.nbatch_fa;
+        check(cudaFuncSetAttribute(reinterpret_cast<const void*>(out.kernel),
+                                   cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                   static_cast<int>(shared)),
+              "dequant flash attention shared memory");
+        int blocks = 0;
+        check(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, out.kernel, nthreads, shared),
+              "dequant flash attention occupancy");
+        out.blocks_per_sm = std::max(blocks, 1);
+    });
+    return launches[device & 15];
+}
+
 struct Grid {
     int blocks     = 0;
     int ntiles_dst = 0;
@@ -212,6 +255,36 @@ std::size_t workspace_for(int query_heads, int kv_heads, int max_tokens) {
     return blocks * ncols * (2 + D / 2) * sizeof(float2) + 256;
 }
 
+// One block per tile: the kernel stores {lse, 0} at [tile][column] of the workspace's meta
+// area when a whole tile belongs to one block. Scatter it to [token][query head] for our callers.
+template <int ncols>
+__global__ void lse_gather_kernel(const float2* __restrict__ meta, float* __restrict__ lse,
+                                  int tokens, int ntiles_x, int z_gqa, int ncols1, int ncols2,
+                                  int query_heads, int gqa) {
+    const int tile = int(blockIdx.x), jc = int(threadIdx.x);
+    const int jt    = tile % ntiles_x;
+    const int group = tile / ntiles_x;
+    const int zt_gqa = group % z_gqa;
+    const int z_KV   = group / z_gqa;
+    const int token  = jt * ncols1 + jc / ncols2;
+    const int head   = z_KV * gqa + zt_gqa * ncols2 + jc % ncols2;
+    if (token >= tokens || head >= query_heads) { return; }
+    lse[std::size_t(token) * query_heads + head] =
+        meta[std::size_t(tile) * ncols + jc].x;
+}
+
+template <int D, DeviceTier Tier>
+std::size_t lse_workspace_for(int query_heads, int kv_heads, int tokens) {
+    constexpr int ncols1 = Shape<D, Tier>::ncols1;
+    constexpr int ncols2 = Shape<D, Tier>::ncols2;
+    const int z_gqa    = query_heads / (kv_heads * ncols2);
+    const int ntiles_x = (tokens + ncols1 - 1) / ncols1;
+    const std::size_t tiles =
+        std::size_t(ntiles_x) * std::size_t(z_gqa) * std::size_t(kv_heads);
+    return std::max(workspace_for<D, Tier>(query_heads, kv_heads, tokens),
+                    tiles * ncols1 * ncols2 * sizeof(float2) + 256);
+}
+
 template <int D, DeviceTier Tier>
 void run(const FlashAttentionArgs& a, void* workspace, std::size_t workspace_bytes,
          cudaStream_t stream) {
@@ -224,12 +297,26 @@ void run(const FlashAttentionArgs& a, void* workspace, std::size_t workspace_byt
     // Query heads per key/value head come in groups of ncols2, one tile column each.
     const int z_gqa      = a.query_heads / (a.kv_heads * ncols2);
     const Launch& launch = launch_for<D, Tier>();
-    const Grid g         = grid_for<D, Tier>(launch, a.tokens, a.kv_heads, z_gqa, a.slots);
+    Grid g               = grid_for<D, Tier>(launch, a.tokens, a.kv_heads, z_gqa, a.slots);
+    const int gqa        = a.query_heads / a.kv_heads;
+    // An LSE export reads the tile's final (max, rowsum) from the first ncols entries of the
+    // workspace: one whole tile per block, so stream-k's split would make it partial. Ordinary
+    // calls (lse == nullptr) keep the stream-k grid and workspace use exactly as before.
+    if (a.lse != nullptr) {
+        g.blocks = g.ntiles_dst;
+        g.fixup  = false;
+    }
     float2* meta         = nullptr;
     if (g.fixup) {
         const std::size_t need = std::size_t(g.blocks) * ncols * (2 + D / 2) * sizeof(float2);
         if (workspace == nullptr || workspace_bytes < need) {
             throw std::invalid_argument("gguf flash attention: workspace too small");
+        }
+        meta = static_cast<float2*>(workspace);
+    } else if (a.lse != nullptr) {
+        const std::size_t need = std::size_t(g.blocks) * ncols * sizeof(float2);
+        if (workspace == nullptr || workspace_bytes < need) {
+            throw std::invalid_argument("gguf flash attention: workspace too small for LSE");
         }
         meta = static_cast<float2*>(workspace);
     }
@@ -239,19 +326,43 @@ void run(const FlashAttentionArgs& a, void* workspace, std::size_t workspace_byt
     const std::int32_t nb03 = static_cast<std::int32_t>(nb01) * a.tokens;
     const std::int32_t nb31 = static_cast<std::int32_t>(a.mask_row_halves * sizeof(half));
     const dim3 block(WARP_SIZE, launch.threads / WARP_SIZE, 1);
-    launch.kernel<<<dim3(g.blocks, 1, 1), block, launch.shared, stream>>>(
-        reinterpret_cast<const char*>(a.q), static_cast<const char*>(a.k),
-        static_cast<const char*>(a.v), static_cast<const char*>(a.mask),
-        reinterpret_cast<const char*>(a.sinks), a.windows, a.out,
-        meta, a.scale, 0.0f, 1.0f, 1.0f, 1u, 0.0f, D, ne01, a.query_heads, 1, nb01, nb02, nb03, D,
-        a.slots, a.kv_heads, 1, static_cast<std::int32_t>(a.row_bytes),
-        static_cast<std::int32_t>(a.head_bytes), a.head_bytes * a.kv_heads,
-        static_cast<std::int32_t>(a.row_bytes), static_cast<std::int32_t>(a.head_bytes),
-        a.head_bytes * a.kv_heads, a.tokens, 1, 1, nb31, nb31 * a.tokens,
-        std::int64_t(nb31) * a.tokens);
+#define NINFER_FATTN_COMMON_ARGS                                                                       \
+    reinterpret_cast<const char*>(a.q), static_cast<const char*>(a.k),                                 \
+    static_cast<const char*>(a.v), static_cast<const char*>(a.mask),                                   \
+    reinterpret_cast<const char*>(a.sinks), a.windows, a.out,                                          \
+    meta, a.scale, 0.0f, 1.0f, 1.0f, 1u, 0.0f, D, ne01, a.query_heads, 1, nb01, nb02, nb03, D,        \
+    a.slots, a.kv_heads, 1, static_cast<std::int32_t>(a.row_bytes),                                    \
+    static_cast<std::int32_t>(a.head_bytes), a.head_bytes * a.kv_heads,                                \
+    static_cast<std::int32_t>(a.row_bytes), static_cast<std::int32_t>(a.head_bytes),                   \
+    a.head_bytes * a.kv_heads, a.tokens, 1, 1, nb31, nb31 * a.tokens,                                  \
+    std::int64_t(nb31) * a.tokens
+    if (a.kv_codes != nullptr) {
+        const DequantLaunch& dl     = launch_for_dequant<D, Tier>();
+        fattn_kv_dequant dq;
+        dq.codes      = static_cast<const std::uint8_t*>(a.kv_codes);
+        dq.scales     = static_cast<const std::uint8_t*>(a.kv_scales);
+        dq.code_row   = a.kv_code_row;
+        dq.code_head  = a.kv_code_head;
+        dq.code_seq   = a.kv_code_seq;
+        dq.scale_row  = a.kv_scale_row;
+        dq.scale_head = a.kv_scale_head;
+        dq.scale_seq  = a.kv_scale_seq;
+        dq.sequence   = a.kv_sequence;
+        dq.k_norm     = a.kv_k_norm;
+        dq.rope       = a.kv_rope;
+        dq.pairs      = a.kv_rope_pairs;
+        dl.kernel<<<dim3(g.blocks, 1, 1), block, dl.shared, stream>>>(NINFER_FATTN_COMMON_ARGS, dq);
+    } else {
+        launch.kernel<<<dim3(g.blocks, 1, 1), block, launch.shared, stream>>>(NINFER_FATTN_COMMON_ARGS);
+    }
+#undef NINFER_FATTN_COMMON_ARGS
     check(cudaGetLastError(), "flash attention launch");
+    if (a.lse != nullptr) {
+        lse_gather_kernel<ncols><<<dim3(g.blocks), dim3(ncols), 0, stream>>>(
+            meta, a.lse, a.tokens, g.ntiles_x, z_gqa, ncols1, ncols2, a.query_heads, gqa);
+        check(cudaGetLastError(), "flash attention LSE gather");
+    }
     if (!g.fixup) { return; }
-    const int gqa = a.query_heads / a.kv_heads;
     if (g.blocks % g.ntiles_dst == 0 && g.blocks > g.ntiles_dst) {
         const int per_tile = g.blocks / g.ntiles_dst;
         const uint3 fd0    = init_fastdiv_values(g.ntiles_x * z_gqa * a.kv_heads);
@@ -350,6 +461,26 @@ std::size_t flash_attention_workspace_bytes(int head_dim, int query_heads, int k
     throw std::invalid_argument("gguf flash attention: head width must be 128, 256 or 512");
 }
 
+std::size_t flash_attention_lse_workspace_bytes(int head_dim, int query_heads, int kv_heads,
+                                                int tokens) {
+    switch (head_dim) {
+    case 128:
+        return with_current_tier([&]<DeviceTier Tier>() {
+            return lse_workspace_for<128, Tier>(query_heads, kv_heads, tokens);
+        });
+    case 256:
+        return with_current_tier([&]<DeviceTier Tier>() {
+            return lse_workspace_for<256, Tier>(query_heads, kv_heads, tokens);
+        });
+    case 512:
+        return with_current_tier([&]<DeviceTier Tier>() {
+            return lse_workspace_for<512, Tier>(query_heads, kv_heads, tokens);
+        });
+    default: break;
+    }
+    throw std::invalid_argument("gguf flash attention: head width must be 128, 256 or 512");
+}
+
 int flash_attention_tile_rows(int head_dim) {
     switch (head_dim) {
     case 128:
@@ -409,23 +540,31 @@ void flash_attention_windows(int head_dim, const void* mask, std::int64_t mask_r
 
 void flash_attention(const FlashAttentionArgs& args, void* workspace, std::size_t workspace_bytes,
                      cudaStream_t stream) {
-    if (args.q == nullptr || args.k == nullptr || args.v == nullptr || args.mask == nullptr ||
-        args.out == nullptr || args.tokens <= 0 || args.kv_heads <= 0 || args.slots <= 0 ||
-        args.slots % FATTN_KQ_STRIDE != 0 || args.mask_row_halves < args.slots ||
-        args.row_bytes % 16 != 0 || args.head_bytes % 16 != 0 ||
-        (args.q_token_stride * sizeof(float)) % 16 != 0 || args.mask_row_halves % 8 != 0) {
+    // NInfer: the in-kernel dequant route is sm70-only. On any other tier silently keep the F16
+    // scratch route (the caller's default), so opting in from a mixed-device config is harmless.
+    FlashAttentionArgs a = args;
+    if (!current_device_volta()) { a.kv_codes = nullptr; a.kv_scales = nullptr; }
+    if (a.q == nullptr || a.k == nullptr || a.v == nullptr || a.mask == nullptr ||
+        a.out == nullptr || a.tokens <= 0 || a.kv_heads <= 0 || a.slots <= 0 ||
+        a.slots % FATTN_KQ_STRIDE != 0 || a.mask_row_halves < a.slots ||
+        a.row_bytes % 16 != 0 || a.head_bytes % 16 != 0 ||
+        (a.q_token_stride * sizeof(float)) % 16 != 0 || a.mask_row_halves % 8 != 0 ||
+        (a.lse != nullptr && a.windows != nullptr) ||
+        (a.kv_codes != nullptr &&
+         (a.kv_scales == nullptr || a.kv_k_norm == nullptr || a.kv_rope == nullptr ||
+          a.kv_rope_pairs <= 0))) {
         throw std::invalid_argument("gguf flash attention: invalid arguments");
     }
-    switch (args.head_dim) {
+    switch (a.head_dim) {
     case 128:
         return with_current_tier(
-            [&]<DeviceTier Tier>() { run<128, Tier>(args, workspace, workspace_bytes, stream); });
+            [&]<DeviceTier Tier>() { run<128, Tier>(a, workspace, workspace_bytes, stream); });
     case 256:
         return with_current_tier(
-            [&]<DeviceTier Tier>() { run<256, Tier>(args, workspace, workspace_bytes, stream); });
+            [&]<DeviceTier Tier>() { run<256, Tier>(a, workspace, workspace_bytes, stream); });
     case 512:
         return with_current_tier(
-            [&]<DeviceTier Tier>() { run<512, Tier>(args, workspace, workspace_bytes, stream); });
+            [&]<DeviceTier Tier>() { run<512, Tier>(a, workspace, workspace_bytes, stream); });
     default: break;
     }
     throw std::invalid_argument("gguf flash attention: head width must be 128, 256 or 512");

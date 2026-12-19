@@ -145,6 +145,15 @@ __global__ void scale_kernel(float* x, std::int64_t n, float s) {
     if (i < n) { x[i] *= s; }
 }
 
+// A device copy, capturable in a graph: cudaMemcpyPeerAsync is rejected during capture. The kernel
+// reads the source across the link, so both pointers need peer access, as the copy engine did.
+__global__ void copy_floats_kernel(const float* __restrict__ src, float* __restrict__ dst,
+                                   std::int64_t n) {
+    ninfer::pdl::arch_enter_glue();
+    const std::int64_t i = std::int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n) { dst[i] = src[i]; }
+}
+
 // The block of a row kernel (rms_norm, attn_residual, ffn_combine): row_threads() launches up to
 // 1,024 threads, as row_quads() takes rows of up to 2,048 float4s, two a thread. The bound keeps
 // each kernel's registers within that block in every build; without it CUDA 13.4's sm_120a
@@ -231,7 +240,8 @@ __global__ void qkv_post_kernel(QkvArgs a) {
 
 __global__ void build_mask_kernel(__half* mask, int tokens, int slots, int first, int ring,
                                   int window, const std::int32_t* __restrict__ blocks,
-                                  const std::int32_t* __restrict__ starts) {
+                                  const std::int32_t* __restrict__ starts, int page_stride,
+                                  int page_residue) {
     ninfer::pdl::arch_enter_glue();
     const int s = blockIdx.x * blockDim.x + threadIdx.x;
     const int t = blockIdx.y;
@@ -262,6 +272,9 @@ __global__ void build_mask_kernel(__half* mask, int tokens, int slots, int first
             }
         }
     }
+    // A position-split rank scores only the pages it owns; a linear full mask's slot is its
+    // position, matching decode_attention_kernel's key_pos % page_stride test.
+    if (visible && page_stride > 1 && s % page_stride != page_residue) { visible = false; }
     mask[std::int64_t(t) * slots + s] = visible ? __float2half(0.0f) : __float2half(-INFINITY);
 }
 
@@ -739,7 +752,12 @@ __launch_bounds__(32 * G, 2) __global__ void decode_attention_wide_kernel(Decode
             part[kk] = dot;
         }
         const float score = key_reduce16(part, lane);
-        const float sc    = lane_key < count ? score : -INFINITY;
+        // Position-split attention: a rank scores only the pages it owns (p % stride == residue);
+        // the other keys still load but contribute zero, as keys past the tile's count do.
+        const int key_pos = tile + lane_key;
+        const bool owned  = a.page_stride <= 1 ||
+                            (key_pos % a.page_stride == a.page_residue);
+        const float sc    = lane_key < count && owned ? score : -INFINITY;
         float m_tile      = sc;
 #pragma unroll
         for (int o = 16; o > 0; o >>= 1) {
@@ -1486,6 +1504,12 @@ void scale(float* x, std::int64_t n, float s, cudaStream_t stream) {
     check_launch("scale");
 }
 
+void copy_floats(const float* src, float* dst, std::int64_t n, cudaStream_t stream) {
+    if (n <= 0) { return; }
+    ninfer::pdl::launch_arch(blocks_for(n, 256), 256, 0, stream, copy_floats_kernel, src, dst, n);
+    check_launch("copy floats");
+}
+
 // A row kernel's float4s per thread: one up to width 4096, two up to 8192.
 int row_quads(int hidden) {
     if (hidden % 4 != 0 || hidden <= 0 || hidden / 4 > 2048) {
@@ -1522,10 +1546,11 @@ void qkv_post(const QkvArgs& args, cudaStream_t stream) {
 }
 
 void build_mask(__half* mask, int tokens, int slots, int first, int ring, int window,
-                cudaStream_t stream, const std::int32_t* blocks, const std::int32_t* starts) {
+                cudaStream_t stream, const std::int32_t* blocks, const std::int32_t* starts,
+                int page_stride, int page_residue) {
     const dim3 grid(blocks_for(slots, 256), tokens, 1);
     ninfer::pdl::launch_arch(grid, 256, 0, stream, build_mask_kernel, mask, tokens, slots, first,
-                             ring, window, blocks, starts);
+                             ring, window, blocks, starts, page_stride, page_residue);
     check_launch("build_mask");
 }
 
@@ -1823,6 +1848,188 @@ void stem_rows(const float* embedding, const __nv_bfloat16* hidden, int rows, in
     if (rows <= 0) { return; }
     ninfer::pdl::launch_arch(rows, 256, 0, stream, stem_rows_kernel, embedding, hidden, width, out);
     check_launch("stem_rows");
+}
+
+namespace {
+
+constexpr int kPositionHeadDim = 512;
+constexpr int kPositionExportThreads = 128;
+
+// One rank's decode partial is [B][Hq][splits] rows of D accumulators, then [B][Hq][splits]
+// (m, l) pairs. The merge form is, per column, [Hq][D] normalized values then [Hq] log-sum-exps.
+__launch_bounds__(kPositionExportThreads) __global__ void position_partial_export_kernel(
+    const float* __restrict__ partial, float* __restrict__ out,
+    const std::int32_t* __restrict__ positions, int heads, int splits, int D) {
+    const int head = blockIdx.x, b = blockIdx.y, t = threadIdx.x;
+    const int columns = gridDim.y;
+    const int rows    = columns * heads * splits;
+    const int first   = (b * heads + head) * splits;
+    // The attention kernel returns early for splits past `active` without writing their partial
+    // rows. Reading those workspace rows would fold uninitialized memory into the LSE.
+    const int active = min(splits, max(1, (positions[b] + 1 + 15) / 16));
+    __shared__ float reduce[kPositionExportThreads];
+
+    float local = -INFINITY;
+    for (int s = t; s < active; s += kPositionExportThreads) {
+        local = fmaxf(local, partial[rows * D + 2 * (first + s)]);
+    }
+    reduce[t] = local;
+    __syncthreads();
+    for (int o = kPositionExportThreads / 2; o > 0; o >>= 1) {
+        if (t < o) { reduce[t] = fmaxf(reduce[t], reduce[t + o]); }
+        __syncthreads();
+    }
+    const float max_m = reduce[0];
+    __syncthreads();
+    float local_l = 0.0f;
+    for (int s = t; s < active; s += kPositionExportThreads) {
+        const float m = partial[rows * D + 2 * (first + s)];
+        if (m > -INFINITY) {
+            local_l += partial[rows * D + 2 * (first + s) + 1] * expf(m - max_m);
+        }
+    }
+    reduce[t] = local_l;
+    __syncthreads();
+    for (int o = kPositionExportThreads / 2; o > 0; o >>= 1) {
+        if (t < o) { reduce[t] += reduce[t + o]; }
+        __syncthreads();
+    }
+    const float l = reduce[0];
+    __syncthreads();
+    // One column's block is [D, heads] normalized values, then [heads] log-sum-exps - the same
+    // layout the merge reads, so rank order and column order agree for every rank.
+    const std::int64_t base = static_cast<std::int64_t>(b) * heads * (D + 1);
+    // A rank with no visible keys has l == 0: its LSE is -inf and its values are zero, never
+    // -inf + log(0) or a division by zero.
+    const bool empty = !(l > 0.0f);
+    if (t == 0) {
+        out[base + static_cast<std::int64_t>(heads) * D + head] =
+            empty ? -INFINITY : max_m + logf(l);
+    }
+    const float inv = empty ? 0.0f : 1.0f / l;
+    const std::int64_t dst = base + static_cast<std::int64_t>(head) * D;
+    for (int j = 0; j < D / kPositionExportThreads; ++j) {
+        const int d = t + j * kPositionExportThreads;
+        float sum = 0.0f;
+        for (int s = 0; s < active; ++s) {
+            const float m = partial[rows * D + 2 * (first + s)];
+            if (m > -INFINITY) { sum += partial[(first + s) * D + d] * expf(m - max_m); }
+        }
+        out[dst + d] = empty ? 0.0f : sum * inv;
+    }
+}
+
+// gguf::flash_attention's normalized [rows][heads][D] values and its [rows][heads] LSE go into
+// the column form position_merge_kernel reads: [Hq][D] values first, then [Hq] LSEs, i.e. head h's
+// values at base + h*D + d and its LSE at base + Hq*D + h (NOT interleaved per head). A head with
+// no visible page is empty (-inf LSE, zero values), which the merge already skips.
+__launch_bounds__(kPositionHeadDim) __global__ void position_flash_export_kernel(
+    const float* __restrict__ values, const float* __restrict__ lse, float* __restrict__ out,
+    int heads, int head_dim, int rows, int column_begin) {
+    const int head = int(blockIdx.x), t = int(blockIdx.y), d = int(threadIdx.x);
+    const bool valid = head < heads && t < rows;
+    const float l = valid ? lse[std::int64_t(t) * heads + head] : -INFINITY;
+    const bool empty = !(l > -INFINITY) || !isfinite(l);
+    const std::int64_t base = std::int64_t(column_begin + t) * heads * (head_dim + 1);
+    if (d == 0 && valid) { out[base + heads * head_dim + head] = empty ? -INFINITY : l; }
+    if (d >= head_dim) { return; }
+    const float v = valid && !empty ? values[(std::int64_t(t) * heads + head) * head_dim + d] : 0.0f;
+    out[base + head * head_dim + d] = isfinite(v) ? v : 0.0f;
+}
+
+struct PositionMergeSources {
+    const float* partial[kMaximumPositionMergeRanks];
+};
+
+// softmax over ranks' log-sum-exps: M = max_r lse_r, w_r = exp(lse_r - M),
+// out = sum_r w_r * value_r / sum_r w_r, in rank order (every rank computes the same bytes).
+__launch_bounds__(kPositionHeadDim) __global__ void position_merge_kernel(
+    PositionMergeSources sources, int ranks, int heads, int columns, int head_begin, int out_heads,
+    __nv_bfloat16* __restrict__ out) {
+    const int share_head = static_cast<int>(blockIdx.x);
+    const int b          = static_cast<int>(blockIdx.y);
+    const int d          = static_cast<int>(threadIdx.x);
+    const int q_head     = head_begin + share_head;
+    const std::int64_t block =
+        static_cast<std::int64_t>(b) * heads * (kPositionHeadDim + 1);
+    const std::int64_t lse_at   = block + static_cast<std::int64_t>(heads) * kPositionHeadDim + q_head;
+    const std::int64_t value_at = block + static_cast<std::int64_t>(q_head) * kPositionHeadDim + d;
+    float maximum = -INFINITY;
+    for (int r = 0; r < ranks; ++r) {
+        const float lse = sources.partial[r][lse_at];
+        if (lse > maximum) { maximum = lse; } // skips -inf and NaN alike
+    }
+    float numerator = 0.0f, denominator = 0.0f;
+    if (maximum > -INFINITY) {
+        for (int r = 0; r < ranks; ++r) {
+            const float lse = sources.partial[r][lse_at];
+            // A rank with no keys (lse -inf), and any non-finite partial, contributes zero;
+            // multiplying its values would be nan * 0 = nan.
+            if (!(lse > -INFINITY)) { continue; }
+            const float value = sources.partial[r][value_at];
+            if (!isfinite(value)) { continue; }
+            const float w = expf(lse - maximum);
+            numerator += w * value;
+            denominator += w;
+        }
+    }
+    const std::int64_t out_at =
+        d + static_cast<std::int64_t>(kPositionHeadDim) *
+                (share_head + static_cast<std::int64_t>(out_heads) * b);
+    out[out_at] = __float2bfloat16(denominator > 0.0f ? numerator / denominator : 0.0f);
+}
+
+} // namespace
+
+std::size_t position_partial_floats(int heads, int head_dim, int columns) {
+    return static_cast<std::size_t>(heads) * (static_cast<std::size_t>(head_dim) + 1) *
+           static_cast<std::size_t>(columns);
+}
+
+void decode_partial_export(const float* partial, float* out, const std::int32_t* positions,
+                           int batch, int heads, int splits, int head_dim, cudaStream_t stream) {
+    if (batch <= 0 || heads <= 0 || splits <= 0 || head_dim <= 0 || positions == nullptr ||
+        head_dim % kPositionExportThreads != 0) {
+        throw std::invalid_argument("gemma4 decode_partial_export: invalid geometry");
+    }
+    ninfer::pdl::launch_arch(dim3(heads, batch, 1), kPositionExportThreads, 0, stream,
+                             position_partial_export_kernel, partial, out, positions, heads, splits,
+                             head_dim);
+    check_launch("decode_partial_export");
+}
+
+void position_flash_export(const float* values, const float* lse, float* out, int heads,
+                           int head_dim, int rows, int columns, int column_begin,
+                           cudaStream_t stream) {
+    if (heads <= 0 || head_dim <= 0 || head_dim > kPositionHeadDim || head_dim % 32 != 0 ||
+        rows <= 0 || columns <= 0 || column_begin < 0 || column_begin + rows > columns ||
+        values == nullptr || lse == nullptr || out == nullptr) {
+        throw std::invalid_argument("gemma4 position_flash_export: invalid geometry");
+    }
+    ninfer::pdl::launch_arch(dim3(heads, rows, 1), kPositionHeadDim, 0, stream,
+                             position_flash_export_kernel, values, lse, out, heads, head_dim, rows,
+                             column_begin);
+    check_launch("position_flash_export");
+}
+
+void merge_position_partials(const float* const* partials, int ranks, int heads, int columns,
+                             int head_begin, int out_heads, __nv_bfloat16* out,
+                             cudaStream_t stream) {
+    if (ranks <= 0 || ranks > kMaximumPositionMergeRanks || heads <= 0 || columns <= 0 ||
+        out_heads <= 0 || head_begin < 0 || head_begin + out_heads > heads) {
+        throw std::invalid_argument("gemma4 merge_position_partials: invalid geometry");
+    }
+    PositionMergeSources sources{};
+    for (int r = 0; r < ranks; ++r) {
+        if (partials[r] == nullptr) {
+            throw std::invalid_argument("gemma4 merge_position_partials: null partial");
+        }
+        sources.partial[r] = partials[r];
+    }
+    ninfer::pdl::launch_arch(dim3(out_heads, columns, 1), kPositionHeadDim, 0, stream,
+                             position_merge_kernel, sources, ranks, heads, columns, head_begin,
+                             out_heads, out);
+    check_launch("merge_position_partials");
 }
 
 } // namespace ninfer::models::gemma4::kernels

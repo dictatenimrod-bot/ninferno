@@ -6,7 +6,10 @@
 
 #include "artifact/schema.h"
 
+#include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <span>
 #include <vector>
 
 namespace ninfer::models::gemma4 {
@@ -48,9 +51,82 @@ struct TextConfig {
     }
 };
 
+// The two blocks whose KV the MTP assistant reads: the last full-attention block and the last
+// sliding-window block. Shared by the plan, the bindings and the executor so all three agree.
+[[nodiscard]] bool assistant_tapped_layer(const TextConfig& config, std::uint32_t layer);
+
+// NINFER_GEMMA4_MTP_HEADSPLIT=1 opts into head-split attention with the assistant, rank 0 keeping
+// every head of the two tapped blocks. Unset or any other value leaves the single-rank plan byte
+// for byte. Read once, like qwen4_exp's pipe_overlap_setting.
+[[nodiscard]] inline bool mtp_headsplit_setting() {
+    static const bool value = [] {
+        const char* setting = std::getenv("NINFER_GEMMA4_MTP_HEADSPLIT");
+        return setting != nullptr && setting[0] == '1' && setting[1] == '\0';
+    }();
+    return value;
+}
+
+// NINFER_GEMMA4_MTP_HEADSPLIT_FFN="a,b" overrides the FFN row weights used with the headsplit
+// setting (default: even). Read once; only consulted when mtp_headsplit_setting() is on.
+[[nodiscard]] inline std::vector<double> mtp_headsplit_ffn_weights() {
+    static const std::vector<double> value = [] {
+        std::vector<double> out;
+        const char* setting = std::getenv("NINFER_GEMMA4_MTP_HEADSPLIT_FFN");
+        if (setting == nullptr) { return out; }
+        const char* p = setting;
+        while (*p != '\0') {
+            char* end = nullptr;
+            const double v = std::strtod(p, &end);
+            if (end == p) { return std::vector<double>{}; }
+            out.push_back(v);
+            p = end;
+            if (*p == ',') { ++p; } else if (*p != '\0') { return std::vector<double>{}; }
+        }
+        return out;
+    }();
+    return value;
+}
+
 // Throws artifact::ArtifactError naming the field that is missing, malformed or outside the
 // implemented geometry.
 [[nodiscard]] TextConfig parse_text_config(const artifact::Json& value);
+
+// Dense tensor parallelism: the largest number of devices a plan divides a dense Gemma 4 model
+// over.
+inline constexpr std::size_t kMaximumTensorRanks = 6;
+
+// The part of every attention layer and dense FFN one rank runs. `query_head_begin` to
+// `query_head_end` is the rank's run of the model's `num_attention_heads` query heads: with
+// `attention_positions` false (heads) the rank holds those heads and the KV heads they read
+// (query_head / group of each layer's head geometry) in every block, a rank after the attending
+// prefix holding no attention (an empty run ending at `num_attention_heads`); with
+// `attention_positions` true every rank projects every query and KV head, holds every KV head of
+// the cache pages p with p % ranks == its rank, attends over those keys, and projects the merged
+// output of its run of query heads. `ffn_begin` to `ffn_end` is the rank's run of the dense FFN's
+// intermediate rows: its rows of gate and up and its input columns of down. The ranks' shares are
+// contiguous, in rank order, and together cover every FFN row and query head.
+struct TensorShare {
+    std::uint32_t query_head_begin = 0;
+    std::uint32_t query_head_end   = 0;
+    std::uint32_t ffn_begin        = 0;
+    std::uint32_t ffn_end          = 0;
+    bool attention_positions       = false;
+    // NINFER_GEMMA4_MTP_HEADSPLIT: rank 0 keeps every head of the assistant-tapped blocks; the
+    // other ranks' shares of those blocks are not published. False leaves the plan untouched.
+    bool mtp_mirror_heads          = false;
+
+    bool operator==(const TensorShare&) const = default;
+};
+
+// Validates `shares` as a complete dense tensor-parallel plan for `config` over
+// 2..kMaximumTensorRanks devices: every rank holds a non-empty run of FFN rows ending on a
+// multiple of 32 and, inside the plan, at `ffn_ends` (the row and column ends the stored matrices
+// allow, common to all layers); the ranks holding heads cover the query heads in whole heads,
+// with every inner end at `query_ends` (whole groups of KV heads in heads mode, whole query heads
+// in positions mode). Throws std::invalid_argument otherwise.
+void validate_tensor_shares(const TextConfig& config, std::span<const TensorShare> shares,
+                            std::span<const std::uint64_t> ffn_ends,
+                            std::span<const std::uint64_t> query_ends);
 
 // The multi-token-prediction assistant (Gemma4AssistantForCausalLM), the artifact's `mtp`
 // component: a dense drafter of its own width whose blocks attend over the target's KV (its

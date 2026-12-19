@@ -10,10 +10,16 @@ namespace ninfer::models::qwen4_exp {
 NgramDraftPrefetch::NgramDraftPrefetch(const RankContext& rank, NgramTableReader& table,
                                      const NgramHashConstants& hash, std::int32_t eos,
                                      std::uint32_t vocab, std::size_t sequences,
-                                     std::size_t steps)
+                                     std::size_t steps, std::size_t max_verify_width)
     : device_(rank.device), table_(table), hash_(hash), eos_(eos), vocab_(vocab),
-      capacity_(sequences), tokens_(2 * sequences * (steps + 1) * sizeof(std::int32_t)), done_(rank) {
-    if (sequences == 0 || steps == 0) {
+      capacity_(sequences),
+      // Verification uses two contiguous blocks of `verify_slots_` columns per sequence; draft uses
+      // `steps` interleaved first/second pairs. A wide copy-verification round may exceed draft
+      // steps, so size for the larger layout (they share the buffer but never run concurrently).
+      verify_slots_(std::max<std::size_t>(steps + 1, max_verify_width)),
+      tokens_(2 * sequences * std::max<std::size_t>(steps, std::max<std::size_t>(steps + 1, max_verify_width)) * sizeof(std::int32_t)),
+      done_(rank), verification_ready_(rank) {
+    if (sequences == 0 || (steps == 0 && verify_slots_ <= 1)) {
         throw std::invalid_argument("n-gram draft prefetch needs sequences and steps");
     }
     steps_.reserve(steps);
@@ -111,7 +117,7 @@ void NgramDraftPrefetch::begin_verification(std::vector<NgramContext> contexts,
                                            std::span<const std::int32_t> widths) {
     std::size_t columns = 0;
     for (const std::int32_t width : widths) {
-        if (width < 1 || std::size_t(width) > steps_.size() + 1) { columns = 0; break; }
+        if (width < 1 || std::size_t(width) > verify_slots_) { columns = 0; break; }
         columns += std::size_t(width);
     }
     if (contexts.empty() || contexts.size() > capacity_ || widths.size() != contexts.size() ||
@@ -132,7 +138,7 @@ void CUDART_CB NgramDraftPrefetch::prefetch_verification(void* data) noexcept {
         const auto count = self.verification_prefix_.size();
         const auto heads = self.hash_.heads();
         const auto* first = static_cast<const std::int32_t*>(self.tokens_.data());
-        const auto* second = first + self.capacity_ * (self.steps_.size() + 1);
+        const auto* second = first + self.capacity_ * self.verify_slots_;
         std::vector<std::uint64_t> prefix_rows(heads);
         std::size_t at = 0;
         for (std::size_t sequence = 0; sequence < self.batch_; ++sequence) {
@@ -154,14 +160,14 @@ void CUDART_CB NgramDraftPrefetch::prefetch_verification(void* data) noexcept {
 
 void NgramDraftPrefetch::enqueue_verification(const std::int32_t* first,
                                               const std::int32_t* second, cudaStream_t compute) {
-    auto& ready = steps_.front().ready;
+    auto& ready = steps_.empty() ? verification_ready_ : steps_.front().ready;
     ready.record(compute);
     ready.wait(stream_);
     const auto count = verification_prefix_.size();
     auto* out = static_cast<std::int32_t*>(tokens_.data());
     CUDA_CHECK(cudaMemcpyAsync(out, first, count * sizeof(std::int32_t),
                                cudaMemcpyDeviceToHost, stream_));
-    CUDA_CHECK(cudaMemcpyAsync(out + capacity_ * (steps_.size() + 1), second,
+    CUDA_CHECK(cudaMemcpyAsync(out + capacity_ * verify_slots_, second,
                                count * sizeof(std::int32_t), cudaMemcpyDeviceToHost, stream_));
     CUDA_CHECK(cudaLaunchHostFunc(stream_, &prefetch_verification, this));
 }

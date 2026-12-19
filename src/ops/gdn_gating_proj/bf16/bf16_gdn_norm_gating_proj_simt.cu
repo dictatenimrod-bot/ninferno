@@ -212,4 +212,25 @@ void bf16_gdn_norm_gating_proj_35_launch(const Tensor& x, const Tensor& norm_wei
     launch_norm_gating_simt<2048, 32, 256>(x, norm_weight, eps, h, a_weight, b_weight, alog, bias,
                                            g, beta, signs, stream, vector_input, transposed);
 }
+
+void bf16_gdn_norm_gating_proj_4b_launch(const Tensor& x, const Tensor& norm_weight, float eps,
+                                         Tensor& h, const Weight& a_weight, const Weight& b_weight,
+                                         const Tensor& alog, const Tensor& bias, Tensor& g,
+                                         Tensor& beta, const Tensor* signs, cudaStream_t stream,
+                                         void* vector_input, bool transposed) {
+    // Dense Qwen3.5 4B: 2560 rows, 32 value heads. Rotate is not offered at this width: the
+    // kernel's hadamard path assumes D is a multiple of 1024, and 2560 is not.
+    launch_norm_gating_simt<2560, 32, 256>(x, norm_weight, eps, h, a_weight, b_weight, alog, bias,
+                                           g, beta, signs, stream, vector_input, transposed);
+}
+
+void bf16_gdn_norm_gating_proj_9b_launch(const Tensor& x, const Tensor& norm_weight, float eps,
+                                         Tensor& h, const Weight& a_weight, const Weight& b_weight,
+                                         const Tensor& alog, const Tensor& bias, Tensor& g,
+                                         Tensor& beta, const Tensor* signs, cudaStream_t stream,
+                                         void* vector_input, bool transposed) {
+    // Dense Qwen3.5 9B: 4096 rows, 32 value heads.
+    launch_norm_gating_simt<4096, 32, 256>(x, norm_weight, eps, h, a_weight, b_weight, alog, bias,
+                                           g, beta, signs, stream, vector_input, transposed);
+}
 } // namespace ninfer::ops::detail

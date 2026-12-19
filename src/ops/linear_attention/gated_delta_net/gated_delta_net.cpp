@@ -6,6 +6,7 @@
 #include "core/layout.h"
 #include "ops/common/device_route.h"
 #include "ops/common/math.h"
+#include "ops/linear_attention/gated_delta_net/chunked/volta20.h"
 #include "ops/linear_attention/gated_delta_net/common.h"
 #include "ops/linear_attention/gated_delta_net/launch.h"
 #include "ops/linear_attention/gated_delta_net/two_stage/launch.h"
@@ -296,6 +297,15 @@ std::size_t gated_delta_net_workspace_capacity_bytes(std::int32_t qk_heads,
         max_tokens < min_tokens) {
         throw std::invalid_argument("gated_delta_net workspace: invalid profile or interval");
     }
+    if (detail::gated_delta_net::chunked::volta20::enabled() && max_tokens >= 64) {
+        WorkspaceLayoutBuilder layout;
+        (void)layout.alloc_bytes(
+            detail::gated_delta_net::chunked::volta20::workspace_bytes(qk_heads, value_heads,
+                                                                       max_tokens));
+        (void)layout.alloc(DType::FP32, {detail::gated_delta_net::kStateDim,
+                                         detail::gated_delta_net::kStateDim, value_heads});
+        return layout.peak_bytes(1);
+    }
     // Either prefill algorithm may serve any width the route admits it for.
     WorkspaceLayoutBuilder chunked;
     (void)allocate_chunked_workspace(chunked, qk_heads, value_heads, max_tokens, normalize_qk);
@@ -338,6 +348,54 @@ void gated_delta_net(const Tensor& q, const Tensor& k, const Tensor& v, const Te
                      const Tensor& ssm_state_in, Tensor& ssm_state_out, Tensor& out,
                      cudaStream_t stream) {
     validate_chunked(q, k, v, g, beta, scale, ssm_state_in, ssm_state_out, out);
+    if (detail::gated_delta_net::chunked::volta20::enabled() && q.ne[2] >= 64) {
+        namespace volta20      = detail::gated_delta_net::chunked::volta20;
+        auto scratch_scope     = ws.scope();
+        const std::int32_t T   = q.ne[2];
+        const std::int32_t aligned = (T / 64) * 64;
+        const std::int32_t tail    = T - aligned;
+        const DeviceSpan backing =
+            ws.alloc_bytes(volta20::workspace_bytes(q.ne[1], v.ne[1], aligned));
+        Tensor state_fp32;
+        const Tensor* state_in = &ssm_state_in;
+        Tensor* state_out      = &ssm_state_out;
+        if (ssm_state_out.dtype == DType::FP16) {
+            state_fp32 = ws.alloc(DType::FP32, {detail::gated_delta_net::kStateDim,
+                                                detail::gated_delta_net::kStateDim, v.ne[1]});
+            detail::gated_delta_net::widen_state_fp16_to_fp32(ssm_state_in, state_fp32, stream);
+            state_in  = &state_fp32;
+            state_out = &state_fp32;
+        }
+        const volta20::Arguments args{
+            static_cast<const __nv_bfloat16*>(q.data),
+            static_cast<const __nv_bfloat16*>(k.data),
+            static_cast<const __nv_bfloat16*>(v.data),
+            static_cast<const float*>(g.data),
+            static_cast<const float*>(beta.data),
+            static_cast<const float*>(state_in->data),
+            static_cast<float*>(state_out->data),
+            static_cast<__nv_bfloat16*>(out.data),
+            q.ne[1],
+            v.ne[1],
+            aligned,
+            scale};
+        volta20::launch(args, normalize_qk, backing.data, backing.bytes, stream);
+        if (tail > 0) {
+            Tensor q_tail    = q.slice(2, aligned, tail);
+            Tensor k_tail    = k.slice(2, aligned, tail);
+            Tensor v_tail    = v.slice(2, aligned, tail);
+            Tensor g_tail    = g.slice(1, aligned, tail);
+            Tensor beta_tail = beta.slice(1, aligned, tail);
+            Tensor out_tail  = out.slice(2, aligned, tail);
+            detail::gated_delta_net::launch_recurrent_inout(
+                q_tail, k_tail, v_tail, g_tail, beta_tail, scale, normalize_qk, *state_out,
+                *state_out, out_tail, stream);
+        }
+        if (ssm_state_out.dtype == DType::FP16) {
+            detail::gated_delta_net::narrow_state_fp32_to_fp16(state_fp32, ssm_state_out, stream);
+        }
+        return;
+    }
     if (two_stage_route(v.ne[1], q.ne[2])) {
         run_two_stage(q, k, v, g, beta, scale, normalize_qk, ws, ssm_state_in, ssm_state_out, out,
                       stream);

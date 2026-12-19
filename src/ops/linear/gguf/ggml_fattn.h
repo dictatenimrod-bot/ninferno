@@ -33,12 +33,30 @@ struct FlashAttentionArgs {
     // FP32 [tokens][query_heads][head_dim].
     float* out  = nullptr;
     float scale = 1.0f;
+    // Optional FP32 [tokens][query_heads]: each head's log-sum-exp of the attended keys
+    // (m + log l of the bridge's online softmax), pairing with `out`'s normalized values.
+    // Null leaves every existing call unchanged. When set, the launch does not use stream-k and
+    // needs a workspace (pass `flash_attention_workspace_bytes`), and `windows` must be null.
+    float* lse = nullptr;
     // Optional FP32 [query_heads]: head h's sink logit joins each of its softmax denominators as
     // exp(sinks[h] - max), a key without a value.
     const float* sinks = nullptr;
     // Optional, from flash_attention_windows of this mask, head width and query rows: each tile
     // of query rows runs only the key blocks of its window, the slots any of its rows sees.
     const int* windows = nullptr;
+
+    // NInfer sm70 opt-in: when kv_codes is set, K and V come straight from the rk4v4 value plane
+    // (Int4G32, full D512 blocks) and are decoded inside the MMA tile loader; K is derived from
+    // those values with k_norm and the RoPE table. No F16 K/V scratch is read or written. Null
+    // leaves the ordinary F16 route unchanged.
+    const void* kv_codes  = nullptr;
+    const void* kv_scales = nullptr;
+    std::int64_t kv_code_row = 0, kv_code_head = 0, kv_code_seq = 0;
+    std::int64_t kv_scale_row = 0, kv_scale_head = 0, kv_scale_seq = 0;
+    int kv_sequence = 0;
+    const float* kv_k_norm = nullptr;
+    const float2* kv_rope  = nullptr;
+    int kv_rope_pairs = 0;
 };
 
 // Query rows per tile of the launch (the granularity of FlashAttentionArgs::windows).
@@ -62,6 +80,11 @@ void flash_attention_windows(int head_dim, const void* mask, std::int64_t mask_r
 // Workspace the launch needs (the stream-k partial results), for any `tokens` up to the given count.
 [[nodiscard]] std::size_t flash_attention_workspace_bytes(int head_dim, int query_heads,
                                                           int kv_heads, int max_tokens);
+
+// Workspace for a call with FlashAttentionArgs::lse set: one LSE pair per tile column, so a
+// long prompt needs more than a single wave's worth of stream-k partials.
+[[nodiscard]] std::size_t flash_attention_lse_workspace_bytes(int head_dim, int query_heads,
+                                                              int kv_heads, int tokens);
 
 void flash_attention(const FlashAttentionArgs& args, void* workspace, std::size_t workspace_bytes,
                      cudaStream_t stream);

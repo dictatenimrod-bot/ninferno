@@ -12,14 +12,17 @@
 #include "core/device_launch.h"
 #include "core/layout.h"
 #include "ops/common/device_tier.h"
+#include "ops/common/math.h"
 #include "ops/common/route_order.cuh"
 
 #include <cublas_v2.h>
 #include <cuda/atomic>
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -342,18 +345,39 @@ cublasHandle_t blas_handle() {
     return handles[device];
 }
 
+// Volta's tensor cores multiply FP16 only, so the BF16 wide route GEMMs would run at their
+// emulated rate there (the hyper-connection path measured 5-8x slower in BF16); the FP16 variant
+// rounds the same operands to FP16. On by default: NINFER_ROUTE_FP16=0 restores the BF16 path.
+bool route_fp16() {
+    static const bool on = [] {
+        const char* v = std::getenv("NINFER_ROUTE_FP16");
+        return v == nullptr || v[0] != '0';
+    }();
+    return on;
+}
+
+// The FP16 operand path's conversion of a BF16 plane.
+__global__ void bf16_to_f16_kernel(const __nv_bfloat16* __restrict__ in, __half* __restrict__ out,
+                                   std::int64_t count) {
+    const std::int64_t i = std::int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= count) { return; }
+    out[i] = __float2half_rn(__bfloat162float(in[i]));
+}
+
 // logits rows [first, first + rows) of every token (column-major, ldc = experts + 1) = W . m for
-// W BF16 [rows][hidden] and m BF16 [tokens][hidden].
-void logits_gemm(cudaStream_t stream, const __nv_bfloat16* w, int rows, const __nv_bfloat16* m,
-                 int tokens, int hidden, float* logits, int ldc) {
+// W [rows][hidden] and m [tokens][hidden], both BF16 or both FP16.
+template <class T = __nv_bfloat16>
+void logits_gemm(cudaStream_t stream, const T* w, int rows, const T* m, int tokens, int hidden,
+                 float* logits, int ldc) {
     const cublasHandle_t handle = blas_handle();
     if (cublasSetStream(handle, stream) != CUBLAS_STATUS_SUCCESS) {
         throw std::runtime_error("moe_route: cublasSetStream failed");
     }
     const float one = 1.0f, zero = 0.0f;
-    if (cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, rows, tokens, hidden, &one, w, CUDA_R_16BF,
-                     hidden, m, CUDA_R_16BF, hidden, &zero, logits, CUDA_R_32F, ldc,
-                     CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP) != CUBLAS_STATUS_SUCCESS) {
+    const cudaDataType_t dt = std::is_same_v<T, __half> ? CUDA_R_16F : CUDA_R_16BF;
+    if (cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, rows, tokens, hidden, &one, w, dt, hidden,
+                     m, dt, hidden, &zero, logits, CUDA_R_32F, ldc, CUBLAS_COMPUTE_32F,
+                     CUBLAS_GEMM_DEFAULT_TENSOR_OP) != CUBLAS_STATUS_SUCCESS) {
         throw std::runtime_error("moe_route: logits GEMM failed");
     }
 }
@@ -378,6 +402,13 @@ std::size_t moe_route_workspace_bytes(std::int32_t tokens, std::int32_t experts)
             "tokens must be positive and experts in [8, 512]");
     WorkspaceLayoutBuilder layout;
     (void)layout.alloc(DType::FP32, {experts + 1, tokens});
+    if (route_fp16()) {
+        // TEMP(NINFER_ROUTE_FP16): the three FP16 operands the wide call rounds per call
+        // (activation, router, shared gate); the widest implemented geometry bounds them.
+        (void)layout.alloc(DType::FP16, {2560, tokens});
+        (void)layout.alloc(DType::FP16, {2560, experts});
+        (void)layout.alloc(DType::FP16, {2560, 1});
+    }
     return layout.peak_bytes(1);
 }
 
@@ -462,8 +493,30 @@ void moe_route(const Tensor& m, const Tensor& router, const Tensor& shared_gate,
                   : gemv.template operator()<float, false>(x);
         } else if (tokens > kColumnChunk) {
             const auto* x = static_cast<const __nv_bfloat16*>(m.data);
-            logits_gemm(stream, r, experts, x, tokens, kHidden, logits_p, experts + 1);
-            logits_gemm(stream, g, 1, x, tokens, kHidden, logits_p + experts, experts + 1);
+            if (route_fp16()) {
+                // TEMP(NINFER_ROUTE_FP16): the same products over FP16 operands.
+                Tensor m16     = workspace.alloc(DType::FP16, {kHidden, tokens});
+                Tensor r16     = workspace.alloc(DType::FP16, {kHidden, experts});
+                Tensor g16     = workspace.alloc(DType::FP16, {kHidden, 1});
+                auto* x16      = static_cast<__half*>(m16.data);
+                auto* router16 = static_cast<__half*>(r16.data);
+                auto* gate16   = static_cast<__half*>(g16.data);
+                const auto convert = [&](const __nv_bfloat16* src, __half* dst,
+                                         std::int64_t count) {
+                    bf16_to_f16_kernel<<<static_cast<unsigned>(div_up(count, std::int64_t{256})),
+                                         256, 0, stream>>>(src, dst, count);
+                };
+                convert(x, x16, std::int64_t(kHidden) * tokens);
+                convert(r, router16, std::int64_t(kHidden) * experts);
+                convert(g, gate16, kHidden);
+                logits_gemm(stream, router16, experts, x16, tokens, kHidden, logits_p,
+                            experts + 1);
+                logits_gemm(stream, gate16, 1, x16, tokens, kHidden, logits_p + experts,
+                            experts + 1);
+            } else {
+                logits_gemm(stream, r, experts, x, tokens, kHidden, logits_p, experts + 1);
+                logits_gemm(stream, g, 1, x, tokens, kHidden, logits_p + experts, experts + 1);
+            }
             if (lowrank.up != nullptr) {
                 const std::int64_t count = std::int64_t(experts) * tokens;
                 moe_route_update_kernel<<<static_cast<unsigned>((count + 255) / 256), 256, 0,

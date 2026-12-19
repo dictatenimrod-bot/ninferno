@@ -32,6 +32,7 @@
 #include "core/qtype.h"
 #include "core/tensor.h"
 #include "core/weight.h"
+#include "ops/common/silu.h"
 #include "ops/common/volta_mma.cuh"
 
 #include <cuda_bf16.h>
@@ -203,6 +204,205 @@ __global__ __launch_bounds__(128, 1) void volta_fused_dequant_g64_kernel(
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// GGUF_Q6_K: two separate dense-FFN planes (gemma4/artemis), K=5376, N=21504 before TP. A Q6_K
+// block holds 256 values in 210 bytes: ql[128] low four bits, qh[64] high two bits, scales[16]
+// int8 (one per 16 values), d (fp16) -- gguf_block_shape(qtype.h:90) and
+// Decoder<GGML_TYPE_Q6_K> (ggml_bridge_vec.cuh:508-552). Value i = (code-32)*d*scales[i/16],
+// code = (ql[i/2] >> 4*(i&1) & 15) | ((qh[i/4] >> 2*(i%4) & 3) << 4). The prototype's bias trick
+// still applies: 1024+code is exact for every six-bit code, so subtracting 1056 (0x64206420)
+// yields code-32 in FP16 with no integer conversion.
+//
+// The parents are separate [N,K] planes: gate and up rows are both n0..n0+7 (no folding). Four
+// token tiles (128 tokens) reuse one decoded B pair; that register reuse is the stand-in for
+// shared staging -- weights are fetched once per 128 token rows rather than once per 32, and no
+// shared memory is touched, so sm_70's 48 KiB/block limit is not a constraint. Activation uses
+// ops/common/silu.h's correctly rounded SiLU / tanh-GELU to match gguf_swiglu's epilogue.
+
+struct VoltaFusedQ6KCfg {
+    static constexpr int kBlockElems = 256;
+    static constexpr int kBlockBytes = 210;
+    static constexpr int kMmaK       = 8;
+    static constexpr int kTokenTiles = 4;  // 4 * 32 = 128 tokens per warp tile
+    static constexpr int kNumAcc     = 2;  // double accumulator chain, as in the q4 prototype
+};
+
+__device__ __forceinline__ half2 volta_q6k_scale(std::uint16_t dbits, int scale) {
+    const bool finite = ((dbits >> 10) & 0x1fu) != 0x1fu;
+    const float s = finite ? __half2float(__ushort_as_half(dbits)) * float(scale) : 0.0f;
+    return __float2half2_rn(s);
+}
+
+// A Q6_K row is (k/256)*210 bytes; 210 and 21*210 = 4410 are even but NOT multiples of four, so
+// casting ql/d pointers to uint32_t/uint16_t faults with cudaErrorMisalignedAddress on odd rows or
+// blocks. Assemble words from bytes: no alignment requirement at all (the fork's own decoder uses
+// the same u32_a2 pairing for this reason, ggml_bridge_vec.cuh:98).
+__device__ __forceinline__ std::uint32_t volta_q6k_load_u32(const std::uint8_t* p) {
+    return std::uint32_t(p[0]) | (std::uint32_t(p[1]) << 8) |
+           (std::uint32_t(p[2]) << 16) | (std::uint32_t(p[3]) << 24);
+}
+__device__ __forceinline__ std::uint16_t volta_q6k_load_u16(const std::uint8_t* p) {
+    return std::uint16_t(std::uint16_t(p[0]) | (std::uint16_t(p[1]) << 8));
+}
+
+// Eight adjacent values starting at a multiple of eight: qlo holds ql[j/2 .. j/2+3] little-endian,
+// qhi holds qh[j/4 .. j/4+1]. s2 is d*scale broadcast; out[0] = k0,k0+1 ... out[3] = k0+6,k0+7.
+__device__ __forceinline__ void volta_q6k_decode_eight(std::uint32_t qlo, std::uint32_t qhi,
+                                                       half2 s2, half2 (&out)[4]) {
+    constexpr std::uint32_t kMagic = 0x64006400u; // fp16 1024 in both halves
+    constexpr std::uint32_t kBias  = 0x64206420u; // fp16 1056 in both halves
+    const std::uint32_t cl =
+          (qlo          & 0xFu) | ((qhi       & 0x3u) << 4)
+        | ((qlo >>  4) & 0xFu) <<  8 | ((qhi >>  2) & 0x3u) << 12
+        | ((qlo >>  8) & 0xFu) << 16 | ((qhi >>  4) & 0x3u) << 20
+        | ((qlo >> 12) & 0xFu) << 24 | ((qhi >>  6) & 0x3u) << 28;
+    const std::uint32_t ch =
+          ((qlo >> 16) & 0xFu)       | ((qhi >>  8) & 0x3u) << 4
+        | ((qlo >> 20) & 0xFu) <<  8 | ((qhi >> 10) & 0x3u) << 12
+        | ((qlo >> 24) & 0xFu) << 16 | ((qhi >> 12) & 0x3u) << 20
+        | ((qlo >> 28) & 0xFu) << 24 | ((qhi >> 14) & 0x3u) << 28;
+    const std::uint32_t biased[4] = {
+        __byte_perm(cl, kMagic, 0x7150), __byte_perm(cl, kMagic, 0x7372),
+        __byte_perm(ch, kMagic, 0x7150), __byte_perm(ch, kMagic, 0x7372)};
+    const half2 bias = *reinterpret_cast<const half2*>(&kBias);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const half2 code = __hsub2(*reinterpret_cast<const half2*>(&biased[i]), bias);
+        out[i] = __hmul2(code, s2);
+    }
+}
+
+// The generic volta_mma_qk takes float (&)[8] and its "+r" reinterpret operands leave the
+// accumulator array in local memory (STACK grows with its size). Passing eight scalars with "+f"
+// keeps every accumulator in a register, which the Q6_K kernel's four chains per tile need.
+__device__ __forceinline__ void volta_q6k_mma(float& d0, float& d1, float& d2, float& d3,
+                                              float& d4, float& d5, float& d6, float& d7,
+                                              const half2 (&a)[4], const half2 (&b)[4]) {
+    const unsigned* A = reinterpret_cast<const unsigned*>(a);
+    const unsigned* B = reinterpret_cast<const unsigned*>(b);
+    asm volatile("mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 "
+                 "{%0, %1, %2, %3, %4, %5, %6, %7}, {%8, %9}, {%10, %11}, "
+                 "{%0, %1, %2, %3, %4, %5, %6, %7};"
+                 : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3),
+                   "+f"(d4), "+f"(d5), "+f"(d6), "+f"(d7)
+                 : "r"(A[0]), "r"(A[1]), "r"(B[0]), "r"(B[1]));
+    asm volatile("mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 "
+                 "{%0, %1, %2, %3, %4, %5, %6, %7}, {%8, %9}, {%10, %11}, "
+                 "{%0, %1, %2, %3, %4, %5, %6, %7};"
+                 : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3),
+                   "+f"(d4), "+f"(d5), "+f"(d6), "+f"(d7)
+                 : "r"(A[2]), "r"(A[3]), "r"(B[2]), "r"(B[3]));
+}
+
+__device__ __forceinline__ void volta_q6k_mma8(float (&d)[8], const half2 (&a)[4],
+                                               const half2 (&b)[4]) {
+    volta_q6k_mma(d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], a, b);
+}
+
+template <int Activation>
+__global__ __launch_bounds__(128, 1) void volta_fused_q6k_kernel(
+    const __half* __restrict__ act, const std::uint8_t* __restrict__ gate,
+    const std::uint8_t* __restrict__ up, __nv_bfloat16* __restrict__ out,
+    int rows, int k, int tokens) {
+    constexpr int kTiles = VoltaFusedQ6KCfg::kTokenTiles;
+    constexpr int kNumAcc = VoltaFusedQ6KCfg::kNumAcc;
+    constexpr int kBlockElems = VoltaFusedQ6KCfg::kBlockElems;
+    constexpr int kBlockBytes = VoltaFusedQ6KCfg::kBlockBytes;
+
+    const int lane   = threadIdx.x & 31;
+    const int warp   = threadIdx.x >> 5;
+    const int t0     = blockIdx.x * 32 * kTiles;
+    const int n0     = blockIdx.y * 32 + warp * 8;
+    const int blocks = k / kBlockElems;
+    const std::int64_t row_bytes = std::int64_t(blocks) * kBlockBytes;
+
+    float acc[kTiles][2][kNumAcc][8];
+#pragma unroll
+    for (int tile = 0; tile < kTiles; ++tile) {
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+#pragma unroll
+            for (int c = 0; c < kNumAcc; ++c) {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) { acc[tile][h][c][i] = 0.0f; }
+            }
+        }
+    }
+    int phase = 0;
+    // Owner-lane gather: consumer lane L needs weight row (L/16)*4 + (L%4) of its 8-row tile.
+    const int producer = ((lane >> 4) * 4) + (lane & 3);
+
+    for (int b = 0; b < blocks; ++b) {
+        for (int t8 = 0; t8 < kBlockElems / VoltaFusedQ6KCfg::kMmaK; ++t8) {
+            half2 bg[4], bu[4];
+            if (lane < 8 && n0 + lane < rows) {
+                const int n = n0 + lane;
+                const std::uint8_t* g = gate + std::int64_t(n) * row_bytes + b * kBlockBytes;
+                const std::uint8_t* u = up + std::int64_t(n) * row_bytes + b * kBlockBytes;
+                const std::uint32_t qlo_g = volta_q6k_load_u32(g + 4 * t8);
+                const std::uint32_t qhi_g = volta_q6k_load_u16(g + 128 + 2 * t8);
+                const std::uint32_t qlo_u = volta_q6k_load_u32(u + 4 * t8);
+                const std::uint32_t qhi_u = volta_q6k_load_u16(u + 128 + 2 * t8);
+                const int sc_g = int(static_cast<std::int8_t>(g[192 + t8 / 2]));
+                const int sc_u = int(static_cast<std::int8_t>(u[192 + t8 / 2]));
+                const std::uint16_t db_g = volta_q6k_load_u16(g + 208);
+                const std::uint16_t db_u = volta_q6k_load_u16(u + 208);
+                volta_q6k_decode_eight(qlo_g, qhi_g, volta_q6k_scale(db_g, sc_g), bg);
+                volta_q6k_decode_eight(qlo_u, qhi_u, volta_q6k_scale(db_u, sc_u), bu);
+            } else {
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    bg[i] = __float2half2_rn(0.0f);
+                    bu[i] = __float2half2_rn(0.0f);
+                }
+            }
+            half2 b_gate[4], b_up[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                b_gate[i] = __shfl_sync(0xffffffffu, bg[i], producer, 32);
+                b_up[i]   = __shfl_sync(0xffffffffu, bu[i], producer, 32);
+            }
+            half2 a[kTiles][4];
+#pragma unroll
+            for (int tile = 0; tile < kTiles; ++tile) {
+                volta_g64_load_a(a[tile], act, t0 + tile * 32 + lane,
+                                 b * kBlockElems + t8 * VoltaFusedQ6KCfg::kMmaK, k, tokens);
+            }
+            // Both accumulator chains are spelled out: a runtime `chain` index forces the whole
+            // accumulator array into local memory, which costs more than the extra ILP buys.
+            if (phase & 1) {
+#pragma unroll
+                for (int tile = 0; tile < kTiles; ++tile) {
+                    volta_q6k_mma8(acc[tile][0][1], a[tile], b_gate);
+                    volta_q6k_mma8(acc[tile][1][1], a[tile], b_up);
+                }
+            } else {
+#pragma unroll
+                for (int tile = 0; tile < kTiles; ++tile) {
+                    volta_q6k_mma8(acc[tile][0][0], a[tile], b_gate);
+                    volta_q6k_mma8(acc[tile][1][0], a[tile], b_up);
+                }
+            }
+            ++phase;
+        }
+    }
+#pragma unroll
+    for (int tile = 0; tile < kTiles; ++tile) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int token = volta_d_get_i(i);
+            const int ncol  = volta_d_get_j(i);
+            if (t0 + tile * 32 + token < tokens && n0 + ncol < rows) {
+                const float gate = acc[tile][0][0][i] + acc[tile][0][1][i];
+                const float up   = acc[tile][1][0][i] + acc[tile][1][1][i];
+                const float gated = Activation == 0 ? portable_silu(gate) : gelu_tanh(gate);
+                out[static_cast<std::size_t>(t0 + tile * 32 + token) * rows + (n0 + ncol)] =
+                    __float2bfloat16_rn(gated * up);
+            }
+        }
+    }
+}
+
 #endif // !defined(__CUDA_ARCH__) || __CUDA_ARCH__ == 700
 
 // Host API (volta_fused_dequant_g64.cu). Signature is a drop-in for the Q4 gate/up prefill GEMM
@@ -215,5 +415,13 @@ __global__ __launch_bounds__(128, 1) void volta_fused_dequant_g64_kernel(
 bool volta_fused_dequant_g64_supported(const Weight& gate_up, std::int32_t tokens) noexcept;
 void volta_fused_dequant_g64_swiglu_launch(const Tensor& x, const Weight& gate_up, Tensor& out,
                                            WorkspaceArena& ws, cudaStream_t stream);
+
+// GGUF_Q6_K two-parent dense-FFN variant. `activation` follows gguf::GateActivation's ints:
+// 0 = SiLU, 1 = tanh-GELU (gemma4). Same NINFER_STRATA_FUSED_GEMM gate, opt-in.
+[[nodiscard]] bool volta_fused_q6k_supported(const Weight& gate, const Weight& up,
+                                             std::int32_t tokens) noexcept;
+void volta_fused_q6k_swiglu_launch(const Tensor& x, const Weight& gate, const Weight& up,
+                                   Tensor& out, WorkspaceArena& ws, cudaStream_t stream,
+                                   int activation);
 
 } // namespace ninfer::ops::detail

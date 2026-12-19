@@ -3,12 +3,54 @@
 #include "core/tensor_split.h"
 
 #include <algorithm>
+#include <charconv>
 #include <cstdio>
+#include <cstdlib>
 #include <numeric>
 #include <set>
 #include <stdexcept>
 
 namespace ninfer::models {
+
+namespace {
+
+// P35 (volta-optimizations.md, INNOVATIONS.md:150): default_expert_split derives the ranks' ends
+// from the runtime's free_bytes, so two cold starts with different card states deal the experts
+// differently and change the order of the union. Pinning them explicitly makes the placement
+// reproducible before a move to a 5-6 card NVLink server. An empty return means the variable is
+// unset: place_experts then keeps today's behaviour byte for byte.
+std::vector<std::uint64_t> placement_from_env(std::uint32_t experts) {
+    const char* value = std::getenv("NINFER_EXPERT_PLACEMENT");
+    if (value == nullptr) { return {}; }
+    const std::string text(value);
+    std::vector<std::uint64_t> ends;
+    for (std::size_t at = 0;;) {
+        const std::size_t comma = text.find(',', at);
+        const std::string_view part(text.data() + at,
+                                    (comma == std::string::npos ? text.size() : comma) - at);
+        std::uint64_t end = 0;
+        const auto [last, error] = std::from_chars(part.data(), part.data() + part.size(), end);
+        if (part.empty() || error != std::errc{} || last != part.data() + part.size()) {
+            throw std::invalid_argument("NINFER_EXPERT_PLACEMENT: expected comma-separated "
+                                        "cumulative expert ends, e.g. 0,21,64,128");
+        }
+        ends.push_back(end);
+        if (comma == std::string::npos) { break; }
+        at = comma + 1;
+    }
+    if (ends.size() < 2 || ends.front() != 0 || ends.back() != experts) {
+        throw std::invalid_argument("NINFER_EXPERT_PLACEMENT: the cumulative ends must start at 0 "
+                                    "and end at " + std::to_string(experts) + " experts");
+    }
+    for (std::size_t r = 0; r + 1 < ends.size(); ++r) {
+        if (ends[r + 1] <= ends[r]) {
+            throw std::invalid_argument("NINFER_EXPERT_PLACEMENT: every rank needs an expert");
+        }
+    }
+    return ends;
+}
+
+} // namespace
 
 std::vector<double> default_expert_split(const artifact::Reader& reader,
                                          const std::function<bool(std::string_view)>& loaded,
@@ -50,6 +92,16 @@ std::vector<double> default_expert_split(const artifact::Reader& reader,
 ExpertOwners place_experts(std::uint32_t experts, std::size_t layers,
                            std::span<const std::uint64_t> ends,
                            std::span<const std::vector<std::uint64_t>> counts) {
+    const std::vector<std::uint64_t> pinned = placement_from_env(experts);
+    if (!pinned.empty()) {
+        if (pinned.size() != ends.size()) {
+            throw std::invalid_argument("NINFER_EXPERT_PLACEMENT: " +
+                                        std::to_string(pinned.size() - 1) +
+                                        " ranks, but the run's split has " +
+                                        std::to_string(ends.size()) + " ends");
+        }
+        ends = pinned;
+    }
     if (ends.size() < 2 || ends.front() != 0 || ends.back() != experts) {
         throw std::invalid_argument("expert placement: the shares do not cover the experts");
     }

@@ -82,4 +82,54 @@ void volta_fused_dequant_g64_swiglu_launch(const Tensor& x, const Weight& gate_u
         reinterpret_cast<__nv_bfloat16*>(out.data), rows, k, tokens);
 }
 
+// GGUF_Q6_K two-parent dense FFN. Prefill only: 128 tokens per warp tile, so short batches would
+// pay for unused token tiles; the established gguf_swiglu route keeps those widths. Narrow gating
+// also keeps byte-for-byte default behaviour when NINFER_STRATA_FUSED_GEMM is unset.
+bool volta_fused_q6k_supported(const Weight& gate, const Weight& up, std::int32_t tokens) noexcept {
+    return gate.qtype == QType::GGUF_Q6_K && up.qtype == QType::GGUF_Q6_K &&
+           gate.layout == QuantLayout::GgufBlocks && up.layout == QuantLayout::GgufBlocks &&
+           gate.qdata != nullptr && up.qdata != nullptr &&
+           gate.input_columns == nullptr && up.input_columns == nullptr &&
+           gate.n == up.n && gate.k == up.k && gate.n > 0 && gate.n % 32 == 0 &&
+           gate.k > 0 && gate.k % 256 == 0 && tokens >= 128;
+}
+
+void volta_fused_q6k_swiglu_launch(const Tensor& x, const Weight& gate, const Weight& up,
+                                   Tensor& out, WorkspaceArena& ws, cudaStream_t stream,
+                                   int activation) {
+    if (!volta_fused_q6k_supported(gate, up, x.ne[1])) {
+        throw std::invalid_argument("volta_fused_q6k: unsupported weight or shape");
+    }
+    if (x.dtype != DType::BF16 || out.dtype != DType::BF16 || x.ne[0] != gate.k ||
+        out.ne[0] != gate.n || out.ne[1] != x.ne[1] || !x.is_contiguous() ||
+        !out.is_contiguous() || (activation != 0 && activation != 1)) {
+        throw std::invalid_argument("volta_fused_q6k: invalid tensor shape/dtype/activation");
+    }
+    const std::int32_t tokens = x.ne[1];
+    const std::int32_t rows   = gate.n;
+    const std::int32_t k      = gate.k;
+    auto scope = ws.scope();
+
+    Tensor act = ws.alloc(DType::FP16, {tokens, k});
+    const std::size_t act_elems = static_cast<std::size_t>(tokens) * k;
+    volta_g64_prep_act<<<static_cast<int>((act_elems + 255u) / 256u), 256, 0, stream>>>(
+        reinterpret_cast<const __nv_bfloat16*>(x.data), reinterpret_cast<__half*>(act.data), k,
+        tokens);
+
+    dim3 grid((tokens + 127) / 128, (rows + 31) / 32);
+    if (activation == 1) {
+        volta_fused_q6k_kernel<1><<<grid, kThreads, 0, stream>>>(
+            reinterpret_cast<const __half*>(act.data),
+            static_cast<const std::uint8_t*>(gate.qdata),
+            static_cast<const std::uint8_t*>(up.qdata),
+            reinterpret_cast<__nv_bfloat16*>(out.data), rows, k, tokens);
+    } else {
+        volta_fused_q6k_kernel<0><<<grid, kThreads, 0, stream>>>(
+            reinterpret_cast<const __half*>(act.data),
+            static_cast<const std::uint8_t*>(gate.qdata),
+            static_cast<const std::uint8_t*>(up.qdata),
+            reinterpret_cast<__nv_bfloat16*>(out.data), rows, k, tokens);
+    }
+}
+
 } // namespace ninfer::ops::detail

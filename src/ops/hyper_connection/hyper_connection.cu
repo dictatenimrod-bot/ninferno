@@ -19,10 +19,15 @@
 
 #include "core/device_launch.h"
 #include "core/layout.h"
+#include "ops/common/device_tier.h"
 #include "ops/common/math.h"
 
 #include <cublas_v2.h>
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
+#include <mma.h>
+
+#include <cstdio>
 
 #include <cstdint>
 #include <stdexcept>
@@ -136,12 +141,12 @@ __device__ __forceinline__ void load_f32x8(const float* p, float (&out)[8]) {
 // G::kNormThreads apart): xn = x * rsqrt(mean x^2 + eps) * gain, and its BF16 rounding when asked
 // for. The fused form first writes the block output to the FP32 stack; the register values have
 // that same rounding and feed the norm without reloading.
-template <class G, bool Write, typename Output = float>
+template <class G, bool Write, typename Output = float, class BOut = __nv_bfloat16>
 __global__ void __launch_bounds__(G::kNormThreads)
     hc_norm_kernel(float* __restrict__ stack, const Output* __restrict__ y,
                    const float* __restrict__ previous_inject, DirectWeight norm, float eps,
                    bool unit_offset, float* __restrict__ normalized,
-                   __nv_bfloat16* __restrict__ normalized_bf16) {
+                   BOut* __restrict__ normalized_bf16) {
     constexpr int kVectors  = G::kNormVectors;
     const int c             = blockIdx.x;
     const int t             = blockIdx.y;
@@ -196,9 +201,15 @@ __global__ void __launch_bounds__(G::kNormThreads)
                         x[v].z * scale * (offset + g1.x), x[v].w * scale * (offset + g1.y));
         reinterpret_cast<float4*>(normalized + base)[at] = xn;
         if (normalized_bf16 != nullptr) {
-            auto* out = reinterpret_cast<__nv_bfloat162*>(normalized_bf16 + base) + 2 * at;
-            out[0]    = __floats2bfloat162_rn(xn.x, xn.y);
-            out[1]    = __floats2bfloat162_rn(xn.z, xn.w);
+            if constexpr (std::is_same_v<BOut, __half>) {
+                auto* out = reinterpret_cast<__half2*>(normalized_bf16 + base) + 2 * at;
+                out[0]    = __floats2half2_rn(xn.x, xn.y);
+                out[1]    = __floats2half2_rn(xn.z, xn.w);
+            } else {
+                auto* out = reinterpret_cast<__nv_bfloat162*>(normalized_bf16 + base) + 2 * at;
+                out[0]    = __floats2bfloat162_rn(xn.x, xn.y);
+                out[1]    = __floats2bfloat162_rn(xn.z, xn.w);
+            }
         }
     }
 }
@@ -621,8 +632,9 @@ __global__ void __launch_bounds__(G::kDownQ8Warps * 32)
 
 // The wide path's BF16 operand of a Q8_0 matrix: a warp per run of 32 blocks, block i's values
 // d * q rounded to BF16 at out[32 i + k], each lane writing its block's 64 bytes.
+template <class Out>
 __global__ void __launch_bounds__(256)
-    hc_dequantize_q8_kernel(const std::uint8_t* __restrict__ q8, __nv_bfloat16* __restrict__ out,
+    hc_dequantize_q8_kernel(const std::uint8_t* __restrict__ q8, Out* __restrict__ out,
                             std::int64_t runs) {
     __shared__ __align__(16) std::uint8_t staged[8][kQ8RunBytes];
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
@@ -634,11 +646,16 @@ __global__ void __launch_bounds__(256)
     decode_q8(staged[warp] + lane * kQ8Bytes, w);
     auto* o = reinterpret_cast<uint4*>(out + (run * 32 + lane) * kQ8Values);
 #pragma unroll
+    using Pair = std::conditional_t<std::is_same_v<Out, __half>, __half2, __nv_bfloat162>;
     for (int i = 0; i < kQ8Values / 8; ++i) {
-        __nv_bfloat162 pairs[4];
+        Pair pairs[4];
 #pragma unroll
         for (int e = 0; e < 4; ++e) {
-            pairs[e] = __floats2bfloat162_rn(w[8 * i + 2 * e], w[8 * i + 2 * e + 1]);
+            if constexpr (std::is_same_v<Out, __half>) {
+                pairs[e] = __floats2half2_rn(w[8 * i + 2 * e], w[8 * i + 2 * e + 1]);
+            } else {
+                pairs[e] = __floats2bfloat162_rn(w[8 * i + 2 * e], w[8 * i + 2 * e + 1]);
+            }
         }
         o[i] = *reinterpret_cast<const uint4*>(pairs);
     }
@@ -682,15 +699,30 @@ void narrow_products(const NarrowRead& a, cudaStream_t stream) {
     CUDA_CHECK(cudaGetLastError());
 }
 
-// The wide path's activation of the down product, v FP32 [tokens][lowrank]: silu(v / n) in BF16,
-// the up product's operand.
+// The wide path's activation of the down product, v FP32 [tokens][lowrank]: silu(v / n) in the
+// operand type, the up product's operand.
+template <class Out>
 __global__ void __launch_bounds__(256)
-    hc_low_kernel(const float* __restrict__ v, __nv_bfloat16* __restrict__ low,
+    hc_low_kernel(const float* __restrict__ v, Out* __restrict__ low,
                   std::int64_t count) {
     const std::int64_t i = std::int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= count) { return; }
     const float x = v[i] / kStreams;
-    low[i]        = __float2bfloat16_rn(x * sigmoid_f(x));
+    const float y = x * sigmoid_f(x);
+    if constexpr (std::is_same_v<Out, __half>) {
+        low[i] = __float2half_rn(y);
+    } else {
+        low[i] = __float2bfloat16_rn(y);
+    }
+}
+
+// The FP16 operand path's conversion of a BF16-stored matrix (the non-Q8_0 wide operands).
+__global__ void __launch_bounds__(256)
+    hc_bf16_to_f16_kernel(const __nv_bfloat16* __restrict__ in, __half* __restrict__ out,
+                          std::int64_t count) {
+    const std::int64_t i = std::int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= count) { return; }
+    out[i] = __float2half_rn(__bfloat162float(in[i]));
 }
 
 // The wide path's mix over the up product's gate logits FP32 [tokens][streams * hidden]:
@@ -709,6 +741,265 @@ __global__ void __launch_bounds__(256)
         sum += sigmoid_f(gates[at]) * normalized[at];
     }
     mixed[i] = __float2bfloat16_rn(sum / kStreams);
+}
+
+// K6 (volta-revival hyper_connection_mix_sm70.cu:444,565): the wide read's up product, its stream
+// mix and the inject GEMV in one launch. `up_out`, when set, also publishes the raw FP32 gate
+// logits so the diagnostic route can compare them with the cuBLAS product before the mix.
+template <class G>
+__global__ void __launch_bounds__(256)
+    hc_fused_up_mix_kernel(const __half* __restrict__ up, const __half* __restrict__ low,
+                           const float* __restrict__ normalized,
+                           const std::uint8_t* __restrict__ inject, int tokens,
+                           float* __restrict__ inject_out, __nv_bfloat16* __restrict__ mixed,
+                           float* __restrict__ up_out) {
+    using namespace nvcuda;
+    constexpr int kTile      = 64;
+    constexpr int kStepK     = 64;
+    constexpr int kLd        = kStepK + 8;
+    constexpr int kFeatLd    = kTile + 4;
+    constexpr int mix_tiles  = G::kHidden / kTile;
+    __shared__ __align__(32) __half ws[kTile][kLd];
+    __shared__ __align__(32) __half ms[kTile][kLd];
+    __shared__ __align__(16) std::uint8_t staged[G::kDownQ8Warps][kQ8RunBytes];
+    __shared__ float partial[G::kDownQ8Warps][kColumnChunk];
+    float* cs = reinterpret_cast<float*>(ws); // 32 x kFeatLd, after the MMAs
+
+    if (blockIdx.x >= mix_tiles) {
+        // hc_inject_q8_kernel's CTA (c, chunk) verbatim; c = blockIdx.x - mix_tiles, and a
+        // 64-token tile covers its eight 8-token chunks in order.
+        const int c      = static_cast<int>(blockIdx.x) - mix_tiles;
+        const int tile_t = static_cast<int>(blockIdx.y) * kTile;
+        const int warp   = threadIdx.x >> 5, lane = threadIdx.x & 31;
+        store_q8_run(load_q8_run(inject + std::int64_t(c) * G::kDownQ8RowBytes +
+                                     std::int64_t(warp) * kQ8RunBytes,
+                                 lane),
+                     staged[warp], lane);
+        __syncwarp();
+        float4 w[8];
+#pragma unroll
+        for (int m = 0; m < 8; ++m) {
+            const int vector = lane + 32 * m;
+            w[m] = decode_q8x4(staged[warp] + (vector >> 3) * kQ8Bytes, vector & 7);
+        }
+        const float* x0 = normalized + warp * 32 * kQ8Values;
+        for (int sub = 0; sub < kTile / kColumnChunk; ++sub) {
+            const int t0    = tile_t + sub * kColumnChunk;
+            if (t0 >= tokens) { break; }
+            const int count = min(kColumnChunk, tokens - t0);
+            for (int j = 0; j < kColumnChunk; ++j) {
+                float v = 0.0f;
+                if (j < count) {
+#pragma unroll
+                    for (int m = 0; m < 8; ++m) {
+                        v = dot4(w[m], *reinterpret_cast<const float4*>(
+                                           x0 + std::int64_t(t0 + j) * G::kWidth + 4 * (lane + 32 * m)),
+                                 v);
+                    }
+                }
+                v = warp_sum(v);
+                if (lane == 0) { partial[warp][j] = v; }
+            }
+            __syncthreads();
+            if (warp == 0 && lane < count) {
+                float v = 0.0f;
+#pragma unroll
+                for (int w8 = 0; w8 < G::kDownQ8Warps; ++w8) { v += partial[w8][lane]; }
+                inject_out[static_cast<std::int64_t>(t0 + lane) * kStreams + c] =
+                    2.0f * sigmoid_f(v / kStreams);
+            }
+            __syncthreads();
+        }
+        return;
+    }
+
+    const int d0   = static_cast<int>(blockIdx.x) * kTile;
+    const int t0   = static_cast<int>(blockIdx.y) * kTile;
+    const int tid  = threadIdx.x;
+    const int wf   = (tid >> 5) & 3;  // 16 features of the 64 a warp
+    const int wt   = tid >> 7;        // 0..1, 16 tokens of the 64 a warp
+    const int lt   = tid >> 3;        // 0..31, the staged row (feature, token)
+    const int kvec = (tid & 7) * 8;   // 0..56, eight K values
+    const int out8 = kvec;            // eight contiguous output features
+
+    float out_sum[2][8];
+#pragma unroll
+    for (int p = 0; p < 2; ++p) {
+#pragma unroll
+        for (int q = 0; q < 8; ++q) { out_sum[p][q] = 0.0f; }
+    }
+    // The up product has G::kWidth = 4 * hidden output features: the tile of one stream is
+    // s * hidden + d0 .. +63, and the collapse accumulates the four streams in order.
+    for (int s = 0; s < kStreams; ++s) {
+        const int fbase = s * G::kHidden + d0;
+        wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[2];
+        wmma::fill_fragment(acc[0], 0.0f);
+        wmma::fill_fragment(acc[1], 0.0f);
+        for (int k0 = 0; k0 < G::kLowrank; k0 += kStepK) {
+            const bool k_ok = k0 + kvec < G::kLowrank;
+            const int f0 = fbase + lt, f1 = f0 + 32;
+            const int t1 = t0 + lt, t2 = t1 + 32;
+            const uint4 a0 = f0 < G::kWidth && k_ok
+                                 ? __ldg(reinterpret_cast<const uint4*>(
+                                       up + std::int64_t(f0) * G::kLowrank + k0 + kvec))
+                                 : uint4{};
+            const uint4 a1 = f1 < G::kWidth && k_ok
+                                 ? __ldg(reinterpret_cast<const uint4*>(
+                                       up + std::int64_t(f1) * G::kLowrank + k0 + kvec))
+                                 : uint4{};
+            const uint4 b0 = t1 < tokens && k_ok
+                                 ? __ldg(reinterpret_cast<const uint4*>(
+                                       low + std::int64_t(t1) * G::kLowrank + k0 + kvec))
+                                 : uint4{};
+            const uint4 b1 = t2 < tokens && k_ok
+                                 ? __ldg(reinterpret_cast<const uint4*>(
+                                       low + std::int64_t(t2) * G::kLowrank + k0 + kvec))
+                                 : uint4{};
+            *reinterpret_cast<uint4*>(ws[lt] + kvec)      = a0;
+            *reinterpret_cast<uint4*>(ws[lt + 32] + kvec) = a1;
+            *reinterpret_cast<uint4*>(ms[lt] + kvec)      = b0;
+            *reinterpret_cast<uint4*>(ms[lt + 32] + kvec) = b1;
+            __syncthreads();
+            for (int kk = 0; kk < kStepK; kk += 16) {
+                wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> fa;
+                wmma::load_matrix_sync(fa, ws[16 * wf] + kk, kLd);
+#pragma unroll
+                for (int p = 0; p < 2; ++p) {
+                    wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> fb;
+                    wmma::load_matrix_sync(fb, ms[16 * wt + 32 * p] + kk, kLd);
+                    wmma::mma_sync(acc[p], fa, fb, acc[p]);
+                }
+            }
+            __syncthreads();
+        }
+#pragma unroll
+        for (int p = 0; p < 2; ++p) {
+            const int at = 32 * p + lt;
+            const int t  = t0 + at;
+            float rn[8] = {};
+            if (t < tokens) {
+                const float* q = normalized + static_cast<std::int64_t>(t) * G::kWidth +
+                                 static_cast<std::int64_t>(s) * G::kHidden + d0 + out8;
+                const float4 a = reinterpret_cast<const float4*>(q)[0];
+                const float4 b = reinterpret_cast<const float4*>(q)[1];
+                rn[0] = a.x; rn[1] = a.y; rn[2] = a.z; rn[3] = a.w;
+                rn[4] = b.x; rn[5] = b.y; rn[6] = b.z; rn[7] = b.w;
+            }
+            __syncthreads();
+            wmma::store_matrix_sync(cs + (16 * wt) * kFeatLd + (16 * wf), acc[p], kFeatLd,
+                                    wmma::mem_col_major);
+            __syncthreads();
+            if (t < tokens) {
+                const float4 u0 = *reinterpret_cast<const float4*>(cs + lt * kFeatLd + out8);
+                const float4 u1 = *reinterpret_cast<const float4*>(cs + lt * kFeatLd + out8 + 4);
+                const float u[8] = {u0.x, u0.y, u0.z, u0.w, u1.x, u1.y, u1.z, u1.w};
+                if (up_out != nullptr) {
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        up_out[static_cast<std::int64_t>(t) * G::kWidth +
+                               static_cast<std::int64_t>(s) * G::kHidden + d0 + out8 + i] = u[i];
+                    }
+                }
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    out_sum[p][i] = fmaf(sigmoid_f(u[i]), rn[i], out_sum[p][i]);
+                }
+            }
+            __syncthreads();
+        }
+    }
+    constexpr float kInv = 1.0f / kStreams;
+#pragma unroll
+    for (int p = 0; p < 2; ++p) {
+        const int t = t0 + 32 * p + lt;
+        if (t < tokens) {
+            __nv_bfloat162 packed[4];
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                packed[q] = __floats2bfloat162_rn(out_sum[p][2 * q] * kInv,
+                                                  out_sum[p][2 * q + 1] * kInv);
+            }
+            *reinterpret_cast<uint4*>(mixed + static_cast<std::int64_t>(t) * G::kHidden + d0 + out8) =
+                *reinterpret_cast<const uint4*>(packed);
+        }
+    }
+}
+
+// Off unless NINFER_HC_FUSED=1; the composed route is untouched when it is off.
+bool hc_fused_enabled() noexcept {
+    static const bool on = [] {
+        const char* v = std::getenv("NINFER_HC_FUSED");
+        return v != nullptr && v[0] == '1';
+    }();
+    return on;
+}
+
+// Diagnostic only: read when NINFER_HC_FUSED is already on. Runs the old route first and logs its
+// differences against the fused one, without letting the fused result reach serving.
+bool hc_fused_diff_enabled() noexcept {
+    static const bool on = [] {
+        const char* v = std::getenv("NINFER_HC_FUSED_DIFF");
+        return v != nullptr && v[0] == '1';
+    }();
+    return hc_fused_enabled() && on;
+}
+
+struct HcDiffResult {
+    int inject_diff, first, t, f;
+    float up_max, up_old, up_new, mixed_max;
+    unsigned mixed_ulp, up_nonzero;
+};
+
+__global__ void hc_diff_init_kernel(HcDiffResult* r) {
+    if (threadIdx.x == 0) {
+        r->inject_diff = 0;
+        r->first       = 0x7fffffff;
+        r->t = -1; r->f = -1;
+        r->up_max = 0.0f; r->up_old = 0.0f; r->up_new = 0.0f;
+        r->mixed_max = 0.0f; r->mixed_ulp = 0; r->up_nonzero = 0;
+    }
+}
+
+__global__ void hc_diff_compare_kernel(int tokens, int width, int hidden,
+                                       const float* inject_old, const float* inject_new,
+                                       const float* up_old, const float* up_new,
+                                       const __nv_bfloat16* mixed_old,
+                                       const __nv_bfloat16* mixed_new, HcDiffResult* r) {
+    const std::int64_t i = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (inject_old != nullptr && i < 4 * static_cast<std::int64_t>(tokens)) {
+        if (__float_as_uint(inject_old[i]) != __float_as_uint(inject_new[i])) {
+            atomicOr(&r->inject_diff, 1);
+        }
+        return;
+    }
+    const std::int64_t j = i - 4 * static_cast<std::int64_t>(tokens);
+    if (j >= 0 && j < static_cast<std::int64_t>(width) * tokens) {
+        if (up_new[j] != 0.0f) { atomicAdd(&r->up_nonzero, 1); }
+        const float d = fabsf(up_old[j] - up_new[j]);
+        if (d > 0.0f) {
+            atomicMax(reinterpret_cast<unsigned*>(&r->up_max), __float_as_uint(d));
+            atomicMin(&r->first, static_cast<int>(j));
+        }
+        return;
+    }
+    const std::int64_t k = i - static_cast<std::int64_t>(4 + width) * tokens;
+    if (k >= 0 && k < static_cast<std::int64_t>(hidden) * tokens) {
+        const unsigned a = reinterpret_cast<const unsigned short*>(mixed_old)[k];
+        const unsigned b = reinterpret_cast<const unsigned short*>(mixed_new)[k];
+        atomicMax(&r->mixed_ulp, a > b ? a - b : b - a);
+        const float d = fabsf(__bfloat162float(mixed_old[k]) - __bfloat162float(mixed_new[k]));
+        atomicMax(reinterpret_cast<unsigned*>(&r->mixed_max), __float_as_uint(d));
+    }
+}
+
+__global__ void hc_diff_finish_kernel(int width, const float* up_old, const float* up_new,
+                                      HcDiffResult* r) {
+    if (threadIdx.x == 0 && r->first != 0x7fffffff) {
+        r->t      = r->first / width;
+        r->f      = r->first % width;
+        r->up_old = up_old[r->first];
+        r->up_new = up_new[r->first];
+    }
 }
 
 void check_blas(cublasStatus_t status, const char* what) {
@@ -731,15 +1022,19 @@ cublasHandle_t blas_handle() {
     return handles[device];
 }
 
-// C FP32 (m x n, column-major, ldc = m) = A^T B for A BF16 stored k-contiguous per output row
-// (k x m column-major) and B BF16 k-contiguous per token (k x n column-major).
-void gemm_bf16(cudaStream_t stream, int m, int n, int k, const __nv_bfloat16* a,
-               const __nv_bfloat16* b, float* c) {
+// C FP32 (m x n, column-major, ldc = m) = A^T B for A stored k-contiguous per output row
+// (k x m column-major) and B k-contiguous per token (k x n column-major), both BF16 or both
+// FP16: Volta's tensor cores multiply FP16 only, so the wide path's FP16 variant runs them at
+// the FP16 rate instead of BF16's emulated one (measured 5-8x faster on this card).
+template <class T>
+void gemm_operand(cudaStream_t stream, int m, int n, int k, const T* a, const T* b, float* c) {
     const cublasHandle_t handle = blas_handle();
     check_blas(cublasSetStream(handle, stream), "set stream");
     const float one = 1.0f, zero = 0.0f;
-    check_blas(cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, m, n, k, &one, a, CUDA_R_16BF, k, b,
-                            CUDA_R_16BF, k, &zero, c, CUDA_R_32F, m, CUBLAS_COMPUTE_32F,
+    const cudaDataType_t dt =
+        std::is_same_v<T, __half> ? CUDA_R_16F : CUDA_R_16BF;
+    check_blas(cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, m, n, k, &one, a, dt, k, b,
+                            dt, k, &zero, c, CUDA_R_32F, m, CUBLAS_COMPUTE_32F,
                             CUBLAS_GEMM_DEFAULT_TENSOR_OP),
                "GEMM");
 }
@@ -808,8 +1103,9 @@ bool q8(const HyperConnectionMatrix& matrix) {
     return matrix.format == HyperConnectionMatrix::Format::Q8_0;
 }
 
-// A Q8_0 matrix of `values` values as BF16 in `out`.
-void dequantize(const HyperConnectionMatrix& matrix, std::int64_t values, __nv_bfloat16* out,
+// A Q8_0 matrix of `values` values as BF16 (or FP16) in `out`.
+template <class Out>
+void dequantize(const HyperConnectionMatrix& matrix, std::int64_t values, Out* out,
                 cudaStream_t stream) {
     const std::int64_t runs = values / (32 * kQ8Values);
     hc_dequantize_q8_kernel<<<static_cast<unsigned>(div_up(runs, std::int64_t{8})), 256, 0,
@@ -857,10 +1153,10 @@ void require_write_inputs(const Tensor& y, const Tensor& inject_weights, std::in
             "inject weights must be contiguous FP32 [4, tokens]");
 }
 
-template <class G>
+template <class G, class BOut = __nv_bfloat16>
 void normalize(const Tensor& stack, const Tensor* y, const Tensor* previous_inject,
                const Tensor& norm, float eps, bool unit_offset, float* normalized,
-               __nv_bfloat16* normalized_bf16, cudaStream_t stream) {
+               BOut* normalized_bf16, cudaStream_t stream) {
     auto* xs = static_cast<float*>(stack.data);
     const auto norm_p = direct_weight(norm);
     const dim3 grid(kStreams, stack.ne[2]);
@@ -893,6 +1189,13 @@ template <class G> std::size_t read_workspace_bytes(std::int32_t tokens) {
         // Q8_0 matrices' BF16 operands of the tensor-core products: down and up.
         (void)layout.alloc(DType::BF16, {G::kWidth, G::kLowrank});
         (void)layout.alloc(DType::BF16, {G::kLowrank, G::kWidth});
+        if (hc_fused_diff_enabled()) {
+            // The diagnostic route's second outputs: mixed_new, up logits and fused inject.
+            (void)layout.alloc(DType::BF16, {G::kHidden, tokens});
+            (void)layout.alloc(DType::FP32, {G::kWidth, tokens});
+            (void)layout.alloc(DType::FP32, {kStreams, tokens});
+            (void)layout.alloc(DType::FP32, {64, 1}); // HcDiffResult
+        }
     }
     return layout.peak_bytes(1);
 }
@@ -933,52 +1236,165 @@ void read(const Tensor& stack, const Tensor* y, const Tensor* previous_inject,
     auto* normalized_p   = static_cast<float*>(normalized.data);
     const int chunks     = div_up(tokens, kColumnChunk);
     if (tokens > kColumnChunk) {
-        Tensor normalized_bf16 = workspace.alloc(DType::BF16, {G::kWidth, tokens});
-        Tensor low_bf16        = workspace.alloc(DType::BF16, {G::kLowrank, tokens});
-        Tensor products        = workspace.alloc(DType::FP32, {G::kWidth, tokens});
-        auto* xn16             = static_cast<__nv_bfloat16*>(normalized_bf16.data);
-        auto* low16            = static_cast<__nv_bfloat16*>(low_bf16.data);
-        auto* products_p       = static_cast<float*>(products.data);
-        // The tensor-core products take BF16 operands: Q8_0 matrices are rounded to BF16 first.
-        const auto operand = [&](const HyperConnectionMatrix& matrix, std::int32_t n0,
-                                 std::int32_t n1) -> const __nv_bfloat16* {
-            if (!q8(matrix)) { return static_cast<const __nv_bfloat16*>(matrix.data); }
-            auto* out = static_cast<__nv_bfloat16*>(workspace.alloc(DType::BF16, {n0, n1}).data);
-            dequantize(matrix, std::int64_t(n0) * n1, out, stream);
-            return out;
+        // Volta's tensor cores multiply FP16 only, so the BF16 wide path would run its down/up
+        // products at the emulated rate (measured ~10 TFLOPS here against ~84 for FP16). The FP16
+        // variant rounds the same values to FP16 instead; it needs the inject rows in the Q8_0
+        // form the inject kernel reads, hence the guard. On by default: NINFER_HC_FP16=0 restores
+        // the BF16 path.
+        static const bool fp16_path = [] {
+            const char* v = std::getenv("NINFER_HC_FP16");
+            return v == nullptr || v[0] != '0';
+        }();
+        const bool wide_f16 = fp16_path && (!has_inject || q8(weights.inject));
+        const auto wide     = [&]<class T>() {
+            Tensor operand_plane = workspace.alloc(std::is_same_v<T, __half> ? DType::FP16
+                                                                            : DType::BF16,
+                                                   {G::kWidth, tokens});
+            Tensor low_plane     = workspace.alloc(std::is_same_v<T, __half> ? DType::FP16
+                                                                            : DType::BF16,
+                                                   {G::kLowrank, tokens});
+            Tensor products      = workspace.alloc(DType::FP32, {G::kWidth, tokens});
+            auto* xn16           = static_cast<T*>(operand_plane.data);
+            auto* low16          = static_cast<T*>(low_plane.data);
+            auto* products_p     = static_cast<float*>(products.data);
+            // The tensor-core products take BF16 (or, on Volta, FP16) operands: Q8_0 matrices
+            // are rounded to the operand type first, a BF16 matrix converted as it stands.
+            const auto operand = [&](const HyperConnectionMatrix& matrix, std::int32_t n0,
+                                     std::int32_t n1) -> const T* {
+                if (!q8(matrix)) {
+                    const auto* src = static_cast<const __nv_bfloat16*>(matrix.data);
+                    if constexpr (std::is_same_v<T, __nv_bfloat16>) {
+                        return src;
+                    } else {
+                        auto* out = static_cast<T*>(workspace.alloc(DType::FP16, {n0, n1}).data);
+                        hc_bf16_to_f16_kernel<<<static_cast<unsigned>(div_up(
+                                                     std::int64_t(n0) * n1, std::int64_t{256})),
+                                                 256, 0, stream>>>(src, out,
+                                                                   std::int64_t(n0) * n1);
+                        CUDA_CHECK(cudaGetLastError());
+                        return out;
+                    }
+                }
+                auto* out =
+                    static_cast<T*>(workspace.alloc(std::is_same_v<T, __half> ? DType::FP16
+                                                                              : DType::BF16,
+                                                    {n0, n1}).data);
+                dequantize(matrix, std::int64_t(n0) * n1, out, stream);
+                return out;
+            };
+            const T* down_w = operand(weights.down, G::kWidth, G::kLowrank);
+            const T* up_w   = operand(weights.up, G::kLowrank, G::kWidth);
+            normalize<G, T>(stack, y, previous_inject, *weights.norm, eps, weights.unit_offset,
+                            normalized_p, xn16, stream);
+            // K6 is gated by NINFER_HC_FUSED. In the DIFF sub-mode the composed route stays the
+            // serving result; the fused kernel only writes a second set of outputs for comparison.
+            const bool fused_ok = hc_fused_enabled() && kBuildVolta && current_device_volta() &&
+                                  std::is_same_v<T, __half> && (!has_inject || q8(weights.inject));
+            const bool diff      = fused_ok && hc_fused_diff_enabled();
+            // NINFER_HC_FUSED=1 sends the fused result to serving; the DIFF sub-mode instead keeps
+            // the composed route as the serving result and only compares the two.
+            const bool use_fused = fused_ok && !diff;
+            if (!use_fused && has_inject && q8(weights.inject)) {
+                hc_inject_q8_kernel<G>
+                    <<<dim3(kStreams, chunks), G::kDownQ8Warps * 32, 0, stream>>>(
+                        normalized_p, static_cast<const std::uint8_t*>(weights.inject.data),
+                        tokens, inject_out);
+                CUDA_CHECK(cudaGetLastError());
+            } else if (!use_fused && has_inject) {
+                // Reached only with the BF16 wide path (the FP16 guard requires a Q8_0 inject),
+                // so the operand pointer is BF16 here whatever T is.
+                hc_down_kernel<G><<<dim3(kStreams, chunks), kDownWarps * 32, 0, stream>>>(
+                    normalized_p, static_cast<const __nv_bfloat16*>(static_cast<const void*>(down_w)),
+                    static_cast<const __nv_bfloat16*>(weights.inject.data), tokens, G::kLowrank,
+                    nullptr, inject_out);
+                CUDA_CHECK(cudaGetLastError());
+            }
+            // v [tokens][lowrank] = down . xn, then low = silu(v / n); the gate logits
+            // [tokens][streams * hidden] = up . low reuse the same plane.
+            gemm_operand<T>(stream, G::kLowrank, tokens, G::kWidth, down_w, xn16, products_p);
+            const std::int64_t low_count = std::int64_t(G::kLowrank) * tokens;
+            hc_low_kernel<T>
+                <<<static_cast<unsigned>(div_up(low_count, std::int64_t{256})), 256, 0, stream>>>(
+                    products_p, low16, low_count);
+            CUDA_CHECK(cudaGetLastError());
+            if (!use_fused) {
+                gemm_operand<T>(stream, G::kWidth, tokens, G::kLowrank, up_w, low16, products_p);
+                const std::int64_t mixed_count = std::int64_t(G::kHidden) * tokens;
+                hc_mix_kernel<G><<<static_cast<unsigned>(div_up(mixed_count, std::int64_t{256})),
+                                   256, 0, stream>>>(
+                    normalized_p, products_p, static_cast<__nv_bfloat16*>(mixed.data), mixed_count);
+                CUDA_CHECK(cudaGetLastError());
+            }
+            if (fused_ok) {
+                // The tile and the inject staging exceed half of Volta's 48 KiB default carveout;
+                // asking for the full 96 KiB keeps two blocks per multiprocessor.
+                static const bool configured = [] {
+                    (void)cudaFuncSetAttribute(
+                        hc_fused_up_mix_kernel<G>, cudaFuncAttributePreferredSharedMemoryCarveout,
+                        cudaSharedmemCarveoutMaxShared);
+                    return true;
+                }();
+                (void)configured;
+                __nv_bfloat16* mixed_new         = nullptr;
+                float* inject_new                = nullptr;
+                float* up_new                    = nullptr;
+                HcDiffResult* result             = nullptr;
+                if (diff) {
+                    mixed_new  = static_cast<__nv_bfloat16*>(
+                        workspace.alloc(DType::BF16, {G::kHidden, tokens}).data);
+                    up_new     = static_cast<float*>(
+                        workspace.alloc(DType::FP32, {G::kWidth, tokens}).data);
+                    inject_new = has_inject ? static_cast<float*>(
+                        workspace.alloc(DType::FP32, {kStreams, tokens}).data) : nullptr;
+                    result     = reinterpret_cast<HcDiffResult*>(
+                        workspace.alloc(DType::FP32, {64, 1}).data);
+                }
+                const dim3 grid(G::kHidden / 64 + (has_inject ? kStreams : 0), div_up(tokens, 64));
+                hc_fused_up_mix_kernel<G><<<grid, 256, 0, stream>>>(
+                    reinterpret_cast<const __half*>(static_cast<const void*>(up_w)),
+                    reinterpret_cast<const __half*>(static_cast<const void*>(low16)), normalized_p,
+                    has_inject ? static_cast<const std::uint8_t*>(weights.inject.data) : nullptr,
+                    tokens, diff ? inject_new : inject_out,
+                    diff ? mixed_new : static_cast<__nv_bfloat16*>(mixed.data), up_new);
+                CUDA_CHECK(cudaGetLastError());
+                if (diff) {
+                    hc_diff_init_kernel<<<1, 32, 0, stream>>>(result);
+                    const std::int64_t n =
+                        (4 + G::kWidth + G::kHidden) * static_cast<std::int64_t>(tokens);
+                    hc_diff_compare_kernel<<<static_cast<unsigned>(div_up(n, std::int64_t{256})),
+                                             256, 0, stream>>>(
+                        tokens, G::kWidth, G::kHidden, has_inject ? inject_out : nullptr, inject_new,
+                        products_p, up_new, static_cast<const __nv_bfloat16*>(mixed.data), mixed_new,
+                        result);
+                    hc_diff_finish_kernel<<<1, 32, 0, stream>>>(G::kWidth, products_p, up_new, result);
+                    HcDiffResult h{};
+                    CUDA_CHECK(cudaMemcpyAsync(&h, result, sizeof(h), cudaMemcpyDeviceToHost, stream));
+                    CUDA_CHECK(cudaStreamSynchronize(stream));
+                    std::fprintf(stderr,
+                                 "HCFUSED t=%d fused_ok=%d diff=%d up_new=%p products=%p "
+                                 "mixed_new=%p mixed=%p inject_new=%p inject_out=%p up_nonzero=%u\n",
+                                 tokens, int(fused_ok), int(diff), static_cast<const void*>(up_new),
+                                 static_cast<const void*>(products_p), static_cast<const void*>(mixed_new),
+                                 static_cast<const void*>(mixed.data), static_cast<const void*>(inject_new),
+                                 static_cast<const void*>(inject_out), h.up_nonzero);
+                    std::fprintf(stderr,
+                                 "HCDIFF t=%d W=%d inject=%s up_max=%.9g mixed_max=%.9g mixed_ulp=%u "
+                                 "up_first=%d,%d,%.9g,%.9g\n",
+                                 tokens, G::kWidth, (!has_inject || h.inject_diff == 0) ? "bitwise"
+                                                                                        : "DIFF",
+                                 h.up_max, h.mixed_max, h.mixed_ulp, h.t, h.f, h.up_old, h.up_new);
+                }
+            }
         };
-        const __nv_bfloat16* down_w = operand(weights.down, G::kWidth, G::kLowrank);
-        const __nv_bfloat16* up_w   = operand(weights.up, G::kLowrank, G::kWidth);
-        normalize<G>(stack, y, previous_inject, *weights.norm, eps, weights.unit_offset,
-                     normalized_p, xn16, stream);
-        if (has_inject && q8(weights.inject)) {
-            hc_inject_q8_kernel<G><<<dim3(kStreams, chunks), G::kDownQ8Warps * 32, 0, stream>>>(
-                normalized_p, static_cast<const std::uint8_t*>(weights.inject.data), tokens,
-                inject_out);
-            CUDA_CHECK(cudaGetLastError());
-        } else if (has_inject) {
-            hc_down_kernel<G><<<dim3(kStreams, chunks), kDownWarps * 32, 0, stream>>>(
-                normalized_p, down_w, static_cast<const __nv_bfloat16*>(weights.inject.data),
-                tokens, G::kLowrank, nullptr, inject_out);
-            CUDA_CHECK(cudaGetLastError());
+        if (wide_f16) {
+            wide.template operator()<__half>();
+        } else {
+            wide.template operator()<__nv_bfloat16>();
         }
-        // v [tokens][lowrank] = down . xn, then low = silu(v / n); the gate logits
-        // [tokens][streams * hidden] = up . low reuse the same plane.
-        gemm_bf16(stream, G::kLowrank, tokens, G::kWidth, down_w, xn16, products_p);
-        const std::int64_t low_count = std::int64_t(G::kLowrank) * tokens;
-        hc_low_kernel<<<static_cast<unsigned>(div_up(low_count, std::int64_t{256})), 256, 0,
-                        stream>>>(products_p, low16, low_count);
-        CUDA_CHECK(cudaGetLastError());
-        gemm_bf16(stream, G::kWidth, tokens, G::kLowrank, up_w, low16, products_p);
-        const std::int64_t mixed_count = std::int64_t(G::kHidden) * tokens;
-        hc_mix_kernel<G><<<static_cast<unsigned>(div_up(mixed_count, std::int64_t{256})), 256, 0,
-                           stream>>>(normalized_p, products_p,
-                                     static_cast<__nv_bfloat16*>(mixed.data), mixed_count);
-        CUDA_CHECK(cudaGetLastError());
         return;
     }
-    normalize<G>(stack, y, previous_inject, *weights.norm, eps, weights.unit_offset, normalized_p,
-                 nullptr, stream);
+    normalize<G, __nv_bfloat16>(stack, y, previous_inject, *weights.norm, eps,
+                                weights.unit_offset, normalized_p, nullptr, stream);
     // The inject rows join the down GEMV when they share its format; an inject of the other
     // format (a BF16 prompt injection beside Q8_0 matrices) runs as the wide path's inject rows.
     const bool joined = has_inject && q8(weights.inject) == q8(weights.down);

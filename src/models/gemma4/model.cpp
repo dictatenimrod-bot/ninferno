@@ -19,6 +19,7 @@ namespace ninfer::models::gemma4 {
 namespace {
 
 using qwen3_5::loading::Bindings;
+using qwen3_5::loading::ParameterPiece;
 
 // Zero bytes after a matrix whose rows are not whole 256-value steps: the integer matrix kernel
 // reads past the last row's end (gguf_project, moe_matrix_product).
@@ -54,6 +55,211 @@ void tail(Bindings& b, WeightId id) {
             b.binder.device_tail(part.object, kRowTail);
         }
     }
+}
+
+ParameterPiece rows_piece(std::uint64_t begin, std::uint64_t end) {
+    return {ParameterPiece::Cut::Rows, {{begin, end}}};
+}
+
+ParameterPiece columns_piece(std::uint64_t begin, std::uint64_t end) {
+    return {ParameterPiece::Cut::Columns, {{begin, end}}};
+}
+
+bool share_has_attention(const TensorShare& share) {
+    return share.attention_positions || share.query_head_end > share.query_head_begin;
+}
+
+// A copy of a whole vector parameter for `rank`: rank 0 binds it as it is, another rank a piece
+// that covers it.
+WeightId bind_vector_replica(Bindings& b, const std::string& name, std::uint64_t width,
+                             QType format, std::size_t rank) {
+    if (rank == 0) { return b.direct(name, {width}, format); }
+    return b.piece(name, {width}, {}, format, rank, columns_piece(0, width));
+}
+
+// A rank's share of one attention layer: the query heads it projects (every head when attention
+// is divided by positions), the key and value rows of the KV heads they read (every KV head by
+// positions), the matching input columns of the output projection, and its copies of the per-head
+// norms.
+AttentionWeights bind_attention_share(Bindings& b, const TextConfig& config, std::uint32_t layer,
+                                      const std::string& p, const std::string& a,
+                                      std::size_t rank, const TensorShare& share) {
+    const bool full          = config.full_attention.at(layer);
+    const std::uint64_t h    = config.hidden_size;
+    const std::uint64_t d    = config.layer_head_dim(layer);
+    const std::uint64_t kv   = config.layer_kv_heads(layer);
+    const std::uint64_t q    = std::uint64_t(config.num_attention_heads) * d;
+    const std::uint64_t group = config.num_attention_heads / kv;
+    // A position-split rank merges the ranks' attention partials into every query head, so it
+    // projects the complete attention output; the ranks no longer add output partials. Under
+    // NINFER_GEMMA4_MTP_HEADSPLIT rank 0 holds the two assistant-tapped blocks whole as well: that
+    // full KV run is the drafter's mirror, written by the target itself, bit for bit.
+    const bool whole = share.attention_positions ||
+                       (share.mtp_mirror_heads && assistant_tapped_layer(config, layer));
+    std::uint64_t output_begin = std::uint64_t(share.query_head_begin) * d;
+    std::uint64_t output_end   = std::uint64_t(share.query_head_end) * d;
+    if (whole) {
+        output_begin = 0;
+        output_end   = q;
+    }
+    std::uint64_t query_begin = output_begin;
+    std::uint64_t query_end   = output_end;
+    std::uint64_t kv_begin    = std::uint64_t(share.query_head_begin / group) * d;
+    std::uint64_t kv_end      = std::uint64_t(share.query_head_end / group) * d;
+    if (whole) {
+        query_begin = 0;
+        query_end   = q;
+        kv_begin    = 0;
+        kv_end      = kv * d;
+    }
+    const std::vector<std::string> mixer{p + "mixer_input"};
+    AttentionWeights out;
+    out.query = b.piece(a + "query", {q, h}, mixer, {}, rank, rows_piece(query_begin, query_end));
+    out.key   = b.piece(a + "key", {kv * d, h}, mixer, {}, rank, rows_piece(kv_begin, kv_end));
+    if (!full) {
+        out.value = b.piece(a + "value", {kv * d, h}, mixer, {}, rank,
+                            rows_piece(kv_begin, kv_end));
+    }
+    out.output = b.piece(a + "output", {h, q}, {p + "attention_output"}, {}, rank,
+                         columns_piece(output_begin, output_end));
+    out.query_norm = bind_vector_replica(b, a + "query_norm", d, QType::FP32, rank);
+    out.key_norm   = bind_vector_replica(b, a + "key_norm", d, QType::FP32, rank);
+    return out;
+}
+
+// A rank's share of the dense FFN: its rows of gate and up, and those input columns of down.
+void bind_dense_ffn_share(Bindings& b, const TextConfig& config, const std::string& p,
+                          std::size_t rank, const TensorShare& share, WeightId& gate,
+                          WeightId& up, WeightId& down) {
+    const std::uint64_t h     = config.hidden_size;
+    const std::uint64_t width = config.intermediate_size;
+    const auto rows           = rows_piece(share.ffn_begin, share.ffn_end);
+    gate = b.piece(p + "mlp/gate", {width, h}, {p + "mlp_input"}, {}, rank, rows);
+    up   = b.piece(p + "mlp/up", {width, h}, {p + "mlp_input"}, {}, rank, rows);
+    down = b.piece(p + "mlp/down", {h, width}, {p + "mlp_product"}, {}, rank,
+                   columns_piece(share.ffn_begin, share.ffn_end));
+    tail(b, down);
+}
+
+// Dense tensor parallelism: each rank's query heads and dense FFN rows, in proportion to
+// `tensor_split` (evenly without one). The shared ends are the positions where every layer's
+// projections can cut whole stored runs; attention cuts at whole KV-head groups in heads mode (the
+// ranks holding attention are a prefix, the rest hold none) or at whole query heads in positions
+// mode. With `single_rank_attention` (an assistant/MTP component, which reads the target's caches
+// on rank 0) rank 0 keeps every attention head and the other ranks hold none; the dense FFN still
+// divides. Validation against `config` and the allowed ends lives with the family config.
+std::vector<TensorShare> plan_dense_tensor_shares(Bindings& b, const TextConfig& config,
+                                                  const std::vector<double>& split,
+                                                  TensorAttention tensor_attention,
+                                                  std::size_t ranks, bool single_rank_attention) {
+    if (config.moe) {
+        throw std::invalid_argument(
+            "Gemma 4 dense tensor parallelism requires a dense model (without MoE)");
+    }
+    if (ranks < 2 || ranks > kMaximumTensorRanks) {
+        throw std::invalid_argument("Gemma 4 dense tensor parallelism supports 2 to " +
+                                    std::to_string(kMaximumTensorRanks) + " devices");
+    }
+    std::vector<double> weights = split;
+    if (weights.empty()) { weights.assign(ranks, 1.0); }
+    if (weights.size() != ranks) {
+        throw std::invalid_argument("--tensor-split needs one weight per device");
+    }
+    // An explicit --tensor-attention positions wins over the assistant's single-rank-attention
+    // rule: with no drafter active the target's layers may be position-split. A drafter/spec that
+    // reads the target's caches is refused by the executor, which needs every head on rank 0.
+    const bool positions = tensor_attention == TensorAttention::Positions;
+    const std::uint64_t h    = config.hidden_size;
+    const std::uint64_t width = config.intermediate_size;
+    const std::uint32_t heads = config.num_attention_heads;
+    std::vector<bool> query_ok(heads + 1, true);
+    std::vector<bool> ffn_ok(width + 1, true);
+    for (std::uint32_t layer = 0; layer < config.num_hidden_layers; ++layer) {
+        const std::string p = "text/layers/" + std::to_string(layer) + "/";
+        const std::string a = p + "attention/";
+        const bool full      = config.full_attention.at(layer);
+        const std::uint64_t d = config.layer_head_dim(layer);
+        const std::uint64_t kv = config.layer_kv_heads(layer);
+        const std::uint64_t q = std::uint64_t(heads) * d;
+        const std::uint64_t group = heads / kv;
+        const auto query_rows = b.row_ends(a + "query", {q, h});
+        const auto key_rows   = b.row_ends(a + "key", {kv * d, h});
+        const auto value_rows = full ? key_rows : b.row_ends(a + "value", {kv * d, h});
+        const auto output_cols =
+            b.column_ends(a + "output", {h, q}, {p + "attention_output"});
+        for (std::uint32_t qh = 0; qh <= heads; ++qh) {
+            if (!query_ok[qh]) { continue; }
+            bool ok = false;
+            if (positions) {
+                ok = output_cols[std::uint64_t(qh) * d];
+            } else if (qh % group == 0) {
+                const std::uint64_t kv_heads = qh / group;
+                ok = query_rows[std::uint64_t(qh) * d] && key_rows[kv_heads * d] &&
+                     value_rows[kv_heads * d] && output_cols[std::uint64_t(qh) * d];
+            }
+            query_ok[qh] = ok;
+        }
+        const auto gate_rows = b.row_ends(p + "mlp/gate", {width, h});
+        const auto up_rows   = b.row_ends(p + "mlp/up", {width, h});
+        const auto down_cols = b.column_ends(p + "mlp/down", {h, width}, {p + "mlp_product"});
+        for (std::uint64_t row = 0; row <= width; ++row) {
+            if (!ffn_ok[row]) { continue; }
+            ffn_ok[row] = row % 32 == 0 && gate_rows[row] && up_rows[row] && down_cols[row];
+        }
+    }
+    query_ok.front() = query_ok.back() = true;
+    ffn_ok.front() = ffn_ok.back() = true;
+    std::vector<std::uint64_t> ffn_ends;
+    for (std::uint64_t row = 1; row < width; ++row) {
+        if (ffn_ok[row]) { ffn_ends.push_back(row); }
+    }
+    std::vector<std::uint64_t> query_ends;
+    for (std::uint32_t qh = 1; qh < heads; ++qh) {
+        if (query_ok[qh]) { query_ends.push_back(qh); }
+    }
+    // NINFER_GEMMA4_MTP_HEADSPLIT: divide the heads as in the no-assistant case, but keep the two
+    // blocks the assistant reads whole on rank 0. The flag is only consulted for an MTP plan in
+    // heads mode, so every other path (and the flag unset) is exactly as before.
+    const bool mirror = mtp_headsplit_setting() && single_rank_attention && !positions;
+    // A head-split rank must own its share of the attention matrices: there is no peer-weight path
+    // for them. The user's --tensor-split still divides the heads, but the FFN rows are split
+    // evenly so rank 1 can pay for the attention shard out of the room the FFN gives back. With
+    // the flag unset this is the original single weight vector, byte for byte.
+    std::vector<double> ffn_weights = mirror ? std::vector<double>(ranks, 1.0) : weights;
+    if (mirror) {
+        const auto override_weights = mtp_headsplit_ffn_weights();
+        if (override_weights.size() == ranks) { ffn_weights = override_weights; }
+    }
+    const auto ffn = split_shares(width, ffn_ends, ffn_weights);
+    std::vector<std::uint32_t> query_heads(ranks + 1, heads);
+    if (single_rank_attention && !positions && !mirror) {
+        query_heads[0] = 0; // rank 0 holds [0, heads), every later rank [heads, heads): none
+    } else if (positions) {
+        const auto split_query = split_shares(heads, query_ends, weights);
+        for (std::size_t rank = 0; rank <= ranks; ++rank) {
+            query_heads[rank] = static_cast<std::uint32_t>(split_query[rank]);
+        }
+    } else {
+        const std::size_t attending = std::min<std::size_t>(ranks, query_ends.size() + 1);
+        const std::vector<double> attending_weights(
+            weights.begin(), weights.begin() + static_cast<std::ptrdiff_t>(attending));
+        const auto split_query = split_shares(heads, query_ends, attending_weights);
+        for (std::size_t rank = 0; rank <= attending; ++rank) {
+            query_heads[rank] = static_cast<std::uint32_t>(split_query[rank]);
+        }
+    }
+    std::vector<TensorShare> out;
+    out.reserve(ranks);
+    for (std::size_t rank = 0; rank < ranks; ++rank) {
+        out.push_back({.query_head_begin = query_heads[rank],
+                       .query_head_end   = query_heads[rank + 1],
+                       .ffn_begin        = static_cast<std::uint32_t>(ffn[rank]),
+                       .ffn_end          = static_cast<std::uint32_t>(ffn[rank + 1]),
+                       .attention_positions = positions,
+                       .mtp_mirror_heads    = mirror && rank == 0});
+    }
+    validate_tensor_shares(config, out, ffn_ends, query_ends);
+    return out;
 }
 
 // Resolve stored GGUF rows directly. Disk mode validates without materializing the bank.
@@ -231,8 +437,10 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     if (offload && !config.moe) {
         throw artifact::ArtifactError("Gemma 4: expert residency requires an MoE model");
     }
-    // Expert parallelism: rank r holds owners[block][r] of every MoE block.
+    // Expert parallelism: rank r holds owners[block][r] of every MoE block. Dense tensor
+    // parallelism: rank r holds its attention heads and dense FFN rows.
     ExpertOwners owners;
+    std::vector<TensorShare> dense_shares;
     if (!options.expert_split.empty()) {
         if (!config.moe) {
             throw std::invalid_argument("--tensor-parallel divides Gemma 4's experts over the "
@@ -250,6 +458,13 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
                                             unit_positions(config.num_experts, 1),
                                             options.expert_split),
                                options.expert_counts);
+    } else if (!options.tensor_split.empty()) {
+        if (!options.expert_counts.empty()) {
+            throw std::invalid_argument("Gemma 4: an expert placement needs expert parallelism");
+        }
+        dense_shares = plan_dense_tensor_shares(
+            b, config, options.tensor_split, options.tensor_attention, device.size(),
+            has_assistant(reader));
     } else if (!options.expert_counts.empty()) {
         throw std::invalid_argument("Gemma 4: an expert placement needs expert parallelism");
     } else if (device.size() != 1) {
@@ -275,19 +490,46 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
         layer.ffn_norm            = b.direct(p + "ffn_norm", {h}, QType::FP32);
         layer.post_ffn_norm       = b.direct(p + "post_ffn_norm", {h}, QType::FP32);
         layer.layer_scalar        = b.direct(p + "layer_scalar", {1}, QType::FP32);
-        layer.attention.query     = b.parameter(a + "query", {q, h}, {p + "mixer_input"});
-        layer.attention.key       = b.parameter(a + "key", {kv * d, h}, {p + "mixer_input"});
-        if (!full) {
-            layer.attention.value = b.parameter(a + "value", {kv * d, h}, {p + "mixer_input"});
+        if (!dense_shares.empty()) {
+            layer.attention = bind_attention_share(b, config, i, p, a, 0, dense_shares[0]);
+            bind_dense_ffn_share(b, config, p, 0, dense_shares[0], layer.mlp_gate, layer.mlp_up,
+                                 layer.mlp_down);
+            for (std::size_t rank = 1; rank < dense_shares.size(); ++rank) {
+                RankLayerWeights share;
+                share.input_norm =
+                    bind_vector_replica(b, p + "input_norm", h, QType::FP32, rank);
+                share.post_attention_norm =
+                    bind_vector_replica(b, p + "post_attention_norm", h, QType::FP32, rank);
+                share.ffn_norm =
+                    bind_vector_replica(b, p + "ffn_norm", h, QType::FP32, rank);
+                share.post_ffn_norm =
+                    bind_vector_replica(b, p + "post_ffn_norm", h, QType::FP32, rank);
+                share.layer_scalar =
+                    bind_vector_replica(b, p + "layer_scalar", 1, QType::FP32, rank);
+                if (share_has_attention(dense_shares[rank])) {
+                    share.attention = bind_attention_share(b, config, i, p, a, rank,
+                                                           dense_shares[rank]);
+                }
+                bind_dense_ffn_share(b, config, p, rank, dense_shares[rank], share.mlp_gate,
+                                     share.mlp_up, share.mlp_down);
+                layer.rank_shares.push_back(std::move(share));
+            }
+        } else {
+            layer.attention.query     = b.parameter(a + "query", {q, h}, {p + "mixer_input"});
+            layer.attention.key       = b.parameter(a + "key", {kv * d, h}, {p + "mixer_input"});
+            if (!full) {
+                layer.attention.value = b.parameter(a + "value", {kv * d, h},
+                                                    {p + "mixer_input"});
+            }
+            layer.attention.output = b.parameter(a + "output", {h, q}, {p + "attention_output"});
+            layer.attention.query_norm = b.direct(a + "query_norm", {d}, QType::FP32);
+            layer.attention.key_norm   = b.direct(a + "key_norm", {d}, QType::FP32);
+            const std::uint64_t width  = config.intermediate_size;
+            layer.mlp_gate = b.parameter(p + "mlp/gate", {width, h}, {p + "mlp_input"});
+            layer.mlp_up   = b.parameter(p + "mlp/up", {width, h}, {p + "mlp_input"});
+            layer.mlp_down = b.parameter(p + "mlp/down", {h, width}, {p + "mlp_product"});
+            tail(b, layer.mlp_down);
         }
-        layer.attention.output = b.parameter(a + "output", {h, q}, {p + "attention_output"});
-        layer.attention.query_norm = b.direct(a + "query_norm", {d}, QType::FP32);
-        layer.attention.key_norm   = b.direct(a + "key_norm", {d}, QType::FP32);
-        const std::uint64_t width  = config.intermediate_size;
-        layer.mlp_gate = b.parameter(p + "mlp/gate", {width, h}, {p + "mlp_input"});
-        layer.mlp_up   = b.parameter(p + "mlp/up", {width, h}, {p + "mlp_input"});
-        layer.mlp_down = b.parameter(p + "mlp/down", {h, width}, {p + "mlp_product"});
-        tail(b, layer.mlp_down);
         if (config.moe) {
             const std::uint64_t e = config.num_experts, w = config.moe_intermediate_size;
             const std::string m   = p + "moe/";
@@ -509,6 +751,7 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
                                             std::move(resources), std::move(info),
                                             std::move(backing)));
     model->expert_residency_ = options.experts;
+    model->tensor_shares_    = std::move(dense_shares);
     model->expert_owners_    = std::move(owners);
     model->expert_banks_ = std::move(expert_banks);
     if (options.experts == ExpertResidency::Disk || model->expert_file_bytes() > 0) {

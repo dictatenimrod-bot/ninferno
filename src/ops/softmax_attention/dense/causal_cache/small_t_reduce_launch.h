@@ -22,6 +22,9 @@ struct SmallTReduceLaunch {
     const std::int32_t* positions     = nullptr;
     const std::int32_t* valid_columns = nullptr; // masked columns when not null
     std::int32_t q_heads              = 0;
+    // Selects the compile-time geometry (its split scale); 16 heads alone are ambiguous (16/2 or
+    // 16/4).
+    std::int32_t kv_heads             = 0;
     std::int32_t width                = 0;
     std::int32_t full_width           = 0;
     std::int32_t column_begin         = 0;

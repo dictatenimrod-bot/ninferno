@@ -20,6 +20,7 @@
 #include "ops/softmax_attention/dense/causal_cache/sm70/prompt.h"
 #include "ops/softmax_attention/dense/causal_cache/route.h"
 #include "ops/softmax_attention/dense/causal_cache/small_t_launch.h"
+#include "ops/softmax_attention/dense/causal_cache/volta_flash_prompt.h"
 
 #include <algorithm>
 #include <cmath>
@@ -60,9 +61,20 @@ std::int32_t causal_attention_chunk_tokens(std::int32_t q_heads, std::int32_t wi
 
 void require_causal_geometry(AttentionHeadGeometry geometry, const char* op) {
     if (!valid_attention_head_geometry(geometry) || geometry.head_dim != kHeadDim ||
-        !causal_attention_geometry_supported(geometry.query_heads, geometry.kv_heads)) {
+        !(causal_attention_geometry_supported(geometry.query_heads, geometry.kv_heads) ||
+          causal_attention_group4_geometry(geometry.query_heads, geometry.kv_heads))) {
         throw std::invalid_argument(std::string(op) + ": unsupported head geometry");
     }
+}
+
+// Only a non-Volta card still needs the geometry-generic prompt kernel for group 4: its m8n8k4
+// form derives the group at launch time, so no compile-time profile is required there. On Volta
+// group 4 now has its own split-KV small-T kernels, so decode and verify take that route and only
+// long prefills take the generic prompt kernel.
+bool group4_prompt_applies(std::int32_t query_heads, std::int32_t kv_heads,
+                           KvCacheStorage storage) {
+    return causal_attention_group4_geometry(query_heads, kv_heads) && !current_device_volta() &&
+           storage != KvCacheStorage::Bf16Packed;
 }
 
 // Whether a prompt-route launch over this cache runs the fast NVFP4 kernel: NVFP4-G16 storage on a
@@ -320,6 +332,36 @@ SmallTWorkspace allocate_small_t_workspace(Allocator& workspace, std::int32_t q_
     };
 }
 
+// Opt-in sm_70 flash prompt: staged FP16 K/V, FP32 Q/out, the causal mask and the bridge's
+// stream-k partials. Allocated from the same workspace arena as the other prompt routes.
+struct FlashPromptWorkspace {
+    Tensor k_gathered;
+    Tensor v_gathered;
+    Tensor mask;
+    Tensor q_f32;
+    Tensor out_f32;
+    Tensor stream_k;
+};
+
+template <class Allocator>
+FlashPromptWorkspace allocate_flash_prompt_workspace(Allocator& workspace, std::int32_t q_heads,
+                                                     std::int32_t kv_heads, std::int32_t width,
+                                                     CausalAttentionExecutionEnvelope envelope) {
+    const std::int32_t n_kv =
+        ((static_cast<std::int32_t>(envelope.max_visible_keys) +
+          detail::kFlashPromptKeyPad - 1) / detail::kFlashPromptKeyPad) * detail::kFlashPromptKeyPad;
+    const std::int32_t tokens = std::min(width, detail::kFlashPromptQBlockTokens);
+    return {
+        workspace.alloc(DType::FP16, {kHeadDim, kv_heads, n_kv, 1}),
+        workspace.alloc(DType::FP16, {kHeadDim, kv_heads, n_kv, 1}),
+        workspace.alloc(DType::FP16, {n_kv, tokens + detail::kFlashPromptMaskRowPad, 1, 1}),
+        workspace.alloc(DType::FP32, {kHeadDim, q_heads, tokens, 1}),
+        workspace.alloc(DType::FP32, {kHeadDim, q_heads, tokens, 1}),
+        workspace.alloc(DType::U8, {static_cast<std::int32_t>(
+                                       detail::sm70_flash_prompt_stream_k_bytes(q_heads, kv_heads))}),
+    };
+}
+
 struct SmallTTileWorkspace {
     SmallTWorkspace partial;
     Tensor valid;
@@ -329,12 +371,13 @@ struct SmallTTileWorkspace {
 // The partials and per-tile metadata of the parallel query tiles over `width` columns.
 template <class Allocator>
 SmallTTileWorkspace allocate_small_t_tile_workspace(Allocator& workspace, std::int32_t q_heads,
-                                                    std::int32_t width, std::int32_t tile_width,
-                                                    KvCacheStorage storage,
+                                                    std::int32_t kv_heads, std::int32_t width,
+                                                    std::int32_t tile_width, KvCacheStorage storage,
                                                     CausalAttentionExecutionEnvelope envelope) {
     const std::int32_t tiles  = width / tile_width;
-    const std::int32_t splits = detail::causal_attention_split_capacity(q_heads, tile_width,
-                                                                        storage, envelope, tiles);
+    const std::int32_t splits = detail::causal_attention_split_capacity(q_heads, kv_heads,
+                                                                        tile_width, storage, envelope,
+                                                                        tiles);
     SmallTWorkspace partial =
         allocate_small_t_workspace(workspace, q_heads, tile_width, splits, tiles);
     Tensor valid = workspace.alloc(DType::I32, {tiles});
@@ -344,8 +387,8 @@ SmallTTileWorkspace allocate_small_t_tile_workspace(Allocator& workspace, std::i
 
 template <typename Launch>
 void for_each_small_t_chunk(const Tensor& q, const Tensor& positions, WorkspaceArena& workspace,
-                            KvCacheStorage cache_storage, CausalAttentionExecutionEnvelope envelope,
-                            Tensor& out, Launch&& launch) {
+                            std::int32_t kv_heads, KvCacheStorage cache_storage,
+                            CausalAttentionExecutionEnvelope envelope, Tensor& out, Launch&& launch) {
     for (std::int32_t begin = 0; begin < q.ne[2];
          begin +=
          causal_attention_chunk_tokens(q.ne[1], q.ne[2], 1, cache_storage, envelope)) {
@@ -354,7 +397,7 @@ void for_each_small_t_chunk(const Tensor& q, const Tensor& positions, WorkspaceA
             q.ne[2] - begin);
         auto chunk_scope = workspace.scope();
         const std::int32_t splits =
-            detail::causal_attention_split_capacity(q.ne[1], count, cache_storage, envelope);
+            detail::causal_attention_split_capacity(q.ne[1], kv_heads, count, cache_storage, envelope);
         SmallTWorkspace partial = allocate_small_t_workspace(workspace, q.ne[1], count, splits, 1);
         Tensor q_chunk          = q.slice(2, begin, count);
         Tensor position_chunk   = positions.slice(0, begin, count);
@@ -378,7 +421,7 @@ bool launch_chunked_small_t(const Tensor& q, const Tensor& k, const Tensor& v,
                                              stream);
         auto tile_scope = workspace.scope();
         SmallTTileWorkspace tiles = allocate_small_t_tile_workspace(
-            workspace, q.ne[1], q.ne[2], tile, cache.storage, envelope);
+            workspace, q.ne[1], cache.num_kv_heads, q.ne[2], tile, cache.storage, envelope);
         detail::causal_attention_small_t_tiles_launch(
             q, positions, valid_columns.data == nullptr ? nullptr : &valid_columns, &table_rows,
             scale, cache, envelope, tile, tiles.valid, tiles.rows, tiles.partial.acc,
@@ -393,7 +436,7 @@ bool launch_chunked_small_t(const Tensor& q, const Tensor& k, const Tensor& v,
                                              q.ne[2] - begin);
         auto chunk_scope          = workspace.scope();
         const std::int32_t splits = detail::causal_attention_split_capacity(
-            q.ne[1], count, cache.storage, envelope, q.ne[3]);
+            q.ne[1], cache.num_kv_heads, count, cache.storage, envelope, q.ne[3]);
         SmallTWorkspace partial =
             allocate_small_t_workspace(workspace, q.ne[1], count, splits, q.ne[3]);
         detail::causal_attention_small_t_launch(q, k, v, positions, valid_columns, table_rows,
@@ -413,7 +456,7 @@ void launch_cached_chunked_small_t(const Tensor& q, const Tensor& positions, flo
         tile > 0) {
         auto tile_scope = workspace.scope();
         SmallTTileWorkspace tiles = allocate_small_t_tile_workspace(
-            workspace, q.ne[1], q.ne[2], tile, cache.storage, envelope);
+            workspace, q.ne[1], cache.num_kv_heads, q.ne[2], tile, cache.storage, envelope);
         detail::causal_attention_small_t_tiles_launch(
             q, positions, nullptr, nullptr, scale, single_row_paged_kv_batch_view(cache), envelope,
             tile, tiles.valid, tiles.rows, tiles.partial.acc, tiles.partial.m, tiles.partial.l,
@@ -421,7 +464,7 @@ void launch_cached_chunked_small_t(const Tensor& q, const Tensor& positions, flo
         return;
     }
     for_each_small_t_chunk(
-        q, positions, workspace, cache.storage, envelope, out,
+        q, positions, workspace, cache.num_kv_heads, cache.storage, envelope, out,
         [&](std::int32_t, std::int32_t, const Tensor& q_chunk, const Tensor& position_chunk,
             SmallTWorkspace& partial, Tensor& out_chunk) {
             detail::causal_attention_cached_small_t_launch(q_chunk, position_chunk, scale, cache,
@@ -430,14 +473,47 @@ void launch_cached_chunked_small_t(const Tensor& q, const Tensor& positions, flo
         });
 }
 
+// One geometry-generic sm_70 prompt launch per sequence. The kernel derives the group from the
+// call's own head counts, so no compile-time profile is involved; a position-split rank writes its
+// partials into the sequence's own column block of the shared FP32 buffer.
+void launch_group4_batched(const Tensor& q, const Tensor& positions, const Tensor& valid_columns,
+                           const Tensor& kv_table_rows, float scale, PagedKVBatchLayerView cache,
+                           Tensor& out, float* partial_out, cudaStream_t stream) {
+    const std::int32_t width   = q.ne[2];
+    const std::size_t stride   = causal_attention_partial_elements(q.ne[1], width);
+    for (std::int32_t sequence = 0; sequence < q.ne[3]; ++sequence) {
+        Tensor q_sequence    = q.slice(3, sequence, 1);
+        Tensor pos_sequence  = positions.slice(1, sequence, 1);
+        Tensor valid_sequence =
+            valid_columns.data != nullptr ? valid_columns.slice(0, sequence, 1) : Tensor{};
+        Tensor row_sequence  = kv_table_rows.slice(0, sequence, 1);
+        if (partial_out != nullptr) {
+            detail::causal_attention_prompt_partial_launch(q_sequence, pos_sequence, valid_sequence,
+                                                            row_sequence, scale, cache,
+                                                            partial_out + sequence * stride, stream);
+        } else {
+            Tensor out_sequence = out.slice(3, sequence, 1);
+            detail::causal_attention_prompt_sm70_launch(q_sequence, pos_sequence, valid_sequence,
+                                                         row_sequence, scale, cache, out_sequence,
+                                                         stream);
+        }
+    }
+}
+
 } // namespace
 
 namespace detail {
 
-CausalAttentionRoute causal_attention_resolve_route(std::int32_t call_q_heads, std::int32_t width,
+CausalAttentionRoute causal_attention_resolve_route(std::int32_t call_q_heads,
+                                                    std::int32_t kv_heads, std::int32_t width,
                                                     std::int32_t batch_size, KvCacheStorage storage,
                                                     CausalAttentionExecutionEnvelope envelope) {
     (void)causal_cache_profile(storage);
+    // A non-Volta group-4 call takes the geometry-generic prompt route: that kernel reads its group
+    // from the call's head counts at launch time. On Volta it falls through to the split-KV profile.
+    if (group4_prompt_applies(call_q_heads, kv_heads, storage)) {
+        return CausalAttentionRoute::Prompt;
+    }
     // A tensor-parallel share takes the routes measured for its model.
     const std::int32_t q_heads = causal_attention_model_query_heads(call_q_heads);
     if (envelope.small_prefill && batch_size == 1 && width > kMaximumVerifyTokens &&
@@ -533,8 +609,8 @@ int causal_softmax_attention_route_family(AttentionHeadGeometry geometry,
                                           CausalAttentionExecutionEnvelope envelope,
                                           std::int32_t batch_size, std::int32_t width) {
     require_causal_geometry(geometry, "causal_softmax_attention route family");
-    switch (detail::causal_attention_resolve_route(geometry.query_heads, width, batch_size,
-                                                   cache_storage, envelope)) {
+    switch (detail::causal_attention_resolve_route(geometry.query_heads, geometry.kv_heads, width,
+                                                   batch_size, cache_storage, envelope)) {
     case detail::CausalAttentionRoute::SmallT:
         return 0;
     case detail::CausalAttentionRoute::ChunkedSmallT:
@@ -550,8 +626,8 @@ int causal_softmax_attention_small_t_launches(AttentionHeadGeometry geometry,
                                               CausalAttentionExecutionEnvelope envelope,
                                               std::int32_t batch_size, std::int32_t width) {
     require_causal_geometry(geometry, "causal_softmax_attention small-T launches");
-    switch (detail::causal_attention_resolve_route(geometry.query_heads, width, batch_size,
-                                                   cache_storage, envelope)) {
+    switch (detail::causal_attention_resolve_route(geometry.query_heads, geometry.kv_heads, width,
+                                                   batch_size, cache_storage, envelope)) {
     case detail::CausalAttentionRoute::SmallT:
         return 1;
     case detail::CausalAttentionRoute::ChunkedSmallT: {
@@ -579,6 +655,9 @@ void causal_softmax_attention_load_modules(AttentionHeadGeometry geometry,
         throw std::invalid_argument(
             "causal_softmax_attention module load: max_width must be positive");
     }
+    // A non-Volta group-4 call uses the geometry-free prompt kernel and has no small-T module to
+    // preload. Volta's group-4 profile is a real geometry now, so its modules load like the others.
+    if (group4_prompt_applies(geometry.query_heads, geometry.kv_heads, cache_storage)) { return; }
     detail::causal_attention_small_t_load_modules(geometry.query_heads, geometry.kv_heads,
                                                   cache_storage, cached_input, max_width);
 }
@@ -652,14 +731,14 @@ static std::size_t workspace_capacity_bytes(AttentionHeadGeometry geometry,
 
     const auto chunk_capacity = [&](std::int32_t width) {
         const std::int32_t splits = detail::causal_attention_split_capacity(
-            q_heads, width, cache_storage, envelope, batch_size);
+            q_heads, geometry.kv_heads, width, cache_storage, envelope, batch_size);
         WorkspaceLayoutBuilder layout;
         (void)allocate_small_t_workspace(layout, q_heads, width, splits, batch_size);
         return layout.peak_bytes(1);
     };
     const auto exact_capacity = [&](std::int32_t width) {
         const detail::CausalAttentionRoute route = detail::causal_attention_resolve_route(
-            q_heads, width, batch_size, cache_storage, envelope);
+            q_heads, geometry.kv_heads, width, batch_size, cache_storage, envelope);
         if (route == detail::CausalAttentionRoute::Prompt) { return std::size_t{0}; }
         if (route == detail::CausalAttentionRoute::SmallT) { return chunk_capacity(width); }
         std::size_t maximum = 0;
@@ -667,8 +746,8 @@ static std::size_t workspace_capacity_bytes(AttentionHeadGeometry geometry,
                 q_heads, width, batch_size, cache_storage);
             tile > 0) {
             WorkspaceLayoutBuilder layout;
-            (void)allocate_small_t_tile_workspace(layout, q_heads, width, tile, cache_storage,
-                                                  envelope);
+            (void)allocate_small_t_tile_workspace(layout, q_heads, geometry.kv_heads, width, tile,
+                                                  cache_storage, envelope);
             return layout.peak_bytes(1);
         }
         for (std::int32_t begin = 0; begin < width;
@@ -726,8 +805,8 @@ static std::size_t workspace_capacity_bytes(AttentionHeadGeometry geometry,
         const auto prompt_route = [&](std::int32_t width, std::uint32_t keys) {
             CausalAttentionExecutionEnvelope at = envelope;
             at.max_visible_keys                 = keys;
-            return detail::causal_attention_resolve_route(q_heads, width, batch_size,
-                                                          cache_storage, at) ==
+            return detail::causal_attention_resolve_route(q_heads, geometry.kv_heads, width,
+                                                          batch_size, cache_storage, at) ==
                    detail::CausalAttentionRoute::Prompt;
         };
         for (std::int32_t width = min_width; width <= max_width; ++width) {
@@ -826,9 +905,27 @@ void causal_softmax_attention(const Tensor& q, const Tensor& k, const Tensor& v,
             "causal_softmax_attention: a bf16p KV cache does not take position-split attention");
     }
 
+    // A non-Volta group-4 call takes the geometry-generic prompt kernel, one launch per sequence
+    // (with its own table row and partial column block). Volta's group-4 call falls through to the
+    // split-KV small-T route below; bf16p still has no Volta route.
+    if (group4_prompt_applies(q.ne[1], kv_heads, cache.storage)) {
+        detail::kv_cache_append_batch_launch(k, v, positions, valid_columns, kv_table_rows, cache,
+                                             stream);
+        launch_group4_batched(q, positions, valid_columns, kv_table_rows, scale, cache, out,
+                              partial_out, stream);
+        if (gate != nullptr) { sigmoid_mul(*gate, out, stream); }
+        return;
+    }
+    if (causal_attention_group4_geometry(q.ne[1], kv_heads) && current_device_volta() &&
+        cache.storage == KvCacheStorage::Bf16Packed) {
+        throw std::invalid_argument(
+            "causal_softmax_attention: --kv-dtype bf16p needs sm_75 or newer");
+    }
+
     auto scope = workspace.scope();
     const detail::CausalAttentionRoute route =
-        detail::causal_attention_resolve_route(q.ne[1], width, batch, cache.storage, envelope);
+        detail::causal_attention_resolve_route(q.ne[1], kv_heads, width, batch, cache.storage,
+                                               envelope);
     // A bf16p cache's small-T kernels read packed rows only: the call's rows are appended first.
     if (packed && route != detail::CausalAttentionRoute::Prompt) {
         detail::kv_cache_append_batch_launch(k, v, positions, valid_columns, kv_table_rows, cache,
@@ -844,7 +941,8 @@ void causal_softmax_attention(const Tensor& q, const Tensor& k, const Tensor& v,
     }
     if (route == detail::CausalAttentionRoute::SmallT) {
         const std::int32_t splits =
-            detail::causal_attention_split_capacity(q.ne[1], width, cache.storage, envelope, batch);
+            detail::causal_attention_split_capacity(q.ne[1], kv_heads, width, cache.storage,
+                                                    envelope, batch);
         SmallTWorkspace partial =
             allocate_small_t_workspace(workspace, q.ne[1], width, splits, batch);
         // Only the shared BF16/INT8-family reducer carries a gate; its epilogue rounds exactly as
@@ -859,6 +957,21 @@ void causal_softmax_attention(const Tensor& q, const Tensor& k, const Tensor& v,
             partial.acc, partial.m, partial.l, out, stream,
             (gate != nullptr && fusable) ? gate->data : nullptr, partial_out);
         if (gate != nullptr && !fusable) { sigmoid_mul(*gate, out, stream); }
+        return;
+    }
+    // Opt-in sm_70 flash prompt: NINFER_SM70_FLASH_PROMPT=1, one sequence, the two Volta
+    // geometries, long widths, and the codings the staged FP16 gather covers. Everything else
+    // (the flag unset, other tiers/codings, position splits) keeps the route above/below.
+    if (partial_out == nullptr && cache.page_stride == 1 &&
+        detail::sm70_flash_prompt_applies(q.ne[1], kv_heads, width, batch, cache.storage)) {
+        FlashPromptWorkspace staging =
+            allocate_flash_prompt_workspace(workspace, q.ne[1], kv_heads, width, envelope);
+        detail::sm70_flash_prompt_launch(q, k, v, positions, valid_columns, kv_table_rows, scale,
+                                         cache, kv_heads, envelope.max_visible_keys,
+                                         staging.k_gathered, staging.v_gathered, staging.mask,
+                                         staging.q_f32, staging.out_f32, staging.stream_k, out,
+                                         stream);
+        if (gate != nullptr) { sigmoid_mul(*gate, out, stream); }
         return;
     }
     // A position-split rank's prompt: the rows it holds appended, then its keys' partial output
@@ -944,8 +1057,9 @@ void causal_softmax_attention_append(const Tensor& k, const Tensor& v, const Ten
         throw std::invalid_argument("causal_softmax_attention_append: invalid position split");
     }
     // Every prompt route of causal_softmax_attention appends with this launch before it attends.
-    if (detail::causal_attention_resolve_route(geometry.query_heads, width, batch, cache.storage,
-                                               envelope) != detail::CausalAttentionRoute::Prompt) {
+    if (detail::causal_attention_resolve_route(geometry.query_heads, geometry.kv_heads, width,
+                                               batch, cache.storage, envelope) !=
+        detail::CausalAttentionRoute::Prompt) {
         throw std::invalid_argument(
             "causal_softmax_attention_append: the call does not take the prompt route");
     }
@@ -964,17 +1078,30 @@ void causal_softmax_attention_cached(const Tensor& q, const Tensor& positions,
         throw std::invalid_argument(
             "causal_softmax_attention_cached: a position-split cache takes the batched form");
     }
+    // Non-Volta group-4 calls use the geometry-generic prompt kernel; Volta calls now reach the
+    // split-KV small-T route below. A bf16p cache has no Volta route.
+    if (group4_prompt_applies(geometry.query_heads, geometry.kv_heads, cache.storage)) {
+        detail::causal_attention_prompt_sm70_launch(q, positions, scale, cache, out, stream);
+        return;
+    }
+    if (causal_attention_group4_geometry(geometry.query_heads, geometry.kv_heads) &&
+        current_device_volta() && cache.storage == KvCacheStorage::Bf16Packed) {
+        throw std::invalid_argument(
+            "causal_softmax_attention_cached: --kv-dtype bf16p needs sm_75 or newer");
+    }
 
     auto scope = workspace.scope();
     const detail::CausalAttentionRoute route =
-        detail::causal_attention_resolve_route(q.ne[1], q.ne[2], 1, cache.storage, envelope);
+        detail::causal_attention_resolve_route(q.ne[1], geometry.kv_heads, q.ne[2], 1,
+                                               cache.storage, envelope);
     if (route == detail::CausalAttentionRoute::ChunkedSmallT) {
         launch_cached_chunked_small_t(q, positions, scale, cache, envelope, workspace, out, stream);
         return;
     }
     if (route == detail::CausalAttentionRoute::SmallT) {
         const std::int32_t splits =
-            detail::causal_attention_split_capacity(q.ne[1], q.ne[2], cache.storage, envelope);
+            detail::causal_attention_split_capacity(q.ne[1], geometry.kv_heads, q.ne[2],
+                                                    cache.storage, envelope);
         SmallTWorkspace partial =
             allocate_small_t_workspace(workspace, q.ne[1], q.ne[2], splits, 1);
         detail::causal_attention_cached_small_t_launch(

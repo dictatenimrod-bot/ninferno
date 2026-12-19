@@ -1928,7 +1928,10 @@ void TextContext::gdn_mix(const BlockParameters& w, Tensor& x, int gidx, Phase p
     // A decode or prompt call's GGUF parts read the q8 activation the norm writes beside h.
     void* vector_input    = nullptr;
     const auto input_form = vector_input_form(p.projection, T);
-    if (&config == &config_ && input_form != ops::GgufVectorInput::None) {
+    // The control's norm writes this activation only where a q8 route exists for its row width
+    // (e.g. 4096 has none); elsewhere the GGUF projection quantizes its own input.
+    if (&config == &config_ && input_form != ops::GgufVectorInput::None &&
+        ops::rmsnorm_quantize_supported(w.input_norm, true, false)) {
         vector_input =
             work_.alloc_bytes(ops::gguf::vector_activation_bytes(dimension(config_.hidden_size), T))
                 .data;

@@ -36,6 +36,8 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -842,6 +844,339 @@ __global__ void __launch_bounds__(kTcThreads,
     }
 }
 
+// Volta prompt calls on native FP16 tensor cores (sm_70): on by default through
+// NINFER_SM70_TC_ATT (NINFER_SM70_TC_ATT=0 keeps the scalar kernel as the default).
+// One CTA of four warps per (query, KV head). A warp's four quad pairs are independent m8n8k4
+// tiles, so one pair scores/accumulates its own 8x8 block: in QK a pair owns an 8-key block (four
+// pairs cover the 32-key tile) for one 8-row query block, in PV a pair owns an 8-dimension block
+// (split across warps over the 256 dimensions) for an 8-row query block. Warps 0 (and 1) score QK
+// and run the online softmax, writing two FP16 probability parts; all four warps accumulate PV.
+// K is staged row-major (a key is a B column of K^T), V transposed (a dimension is a B column).
+constexpr int kVoltaWarps      = 4;
+constexpr int kVoltaThreads    = kVoltaWarps * 32;
+constexpr int kVoltaTile       = 32;
+constexpr int kVoltaQStride    = kHeadDim + 2; // 129 words per row: no bank conflicts
+constexpr int kVoltaKeyStride  = kHeadDim + 2;
+constexpr int kVoltaVStride    = kVoltaTile + 2; // 17 words per row: no bank conflicts
+constexpr int kVoltaPStride    = kVoltaTile + 4; // 8-byte aligned rows for probability loads
+constexpr float kVoltaRemainder = 4096.0f;
+
+template <int Group>
+struct VoltaAttLayout {
+    static constexpr int kRowBlocks = Group > 8 ? 2 : 1;
+    static constexpr int kRows      = kRowBlocks * 8;
+    static constexpr int kQueryBytes = 2 * kRows * kVoltaQStride * 2;
+    static constexpr int kKeyBytes   = kVoltaTile * kVoltaKeyStride * 2;
+    static constexpr int kValueBytes = kHeadDim * kVoltaVStride * 2;
+    static constexpr int kProbBytes  = 2 * kRows * kVoltaPStride * 2;
+    static constexpr int kRowBytes   = 2 * kRows * 4;
+    static constexpr int kBytes =
+        kQueryBytes + kKeyBytes + kValueBytes + kProbBytes + kRowBytes;
+};
+
+__device__ __forceinline__ void volta_mma884(float (&c)[8], unsigned a0, unsigned a1,
+                                             unsigned b0, unsigned b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+    asm volatile("mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 "
+                 "{%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9}, {%10,%11}, {%0,%1,%2,%3,%4,%5,%6,%7};\n"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]), "+f"(c[4]), "+f"(c[5]),
+                   "+f"(c[6]), "+f"(c[7])
+                 : "r"(a0), "r"(a1), "r"(b0), "r"(b1));
+#else
+    (void)c;
+    (void)a0;
+    (void)a1;
+    (void)b0;
+    (void)b1;
+#endif
+}
+
+__device__ __forceinline__ void volta_load_half4(const __half* p, unsigned& w0, unsigned& w1) {
+    const unsigned* u = reinterpret_cast<const unsigned*>(p);
+    w0 = u[0];
+    w1 = u[1];
+}
+
+template <int Group, KvCacheStorage Storage, int Shift>
+__global__ void __launch_bounds__(kVoltaThreads)
+    sparse_attention_volta_kernel(const __nv_bfloat16* __restrict__ q, const int* __restrict__ first,
+                                  const int* __restrict__ selected, const int* __restrict__ counts,
+                                  KvPlanes planes, const std::int32_t* __restrict__ block_table,
+                                  float scale, __nv_bfloat16* __restrict__ out, int q_heads) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+    using Layout                  = VoltaAttLayout<Group>;
+    constexpr int kRowBlocks      = Layout::kRowBlocks;
+    constexpr int kRows           = Layout::kRows;
+    constexpr bool kCopied        = Storage == KvCacheStorage::Float16;
+    constexpr bool kRotatedValues = Storage == KvCacheStorage::Nvfp4Group16 ||
+                                    Storage == KvCacheStorage::Fp8KeyNvfp4Value;
+    extern __shared__ __align__(16) unsigned char volta_shared[];
+    __half* q_hi     = reinterpret_cast<__half*>(volta_shared);
+    __half* q_lo     = q_hi + kRows * kVoltaQStride;
+    __half* keys     = q_lo + kRows * kVoltaQStride;
+    __half* values_t = keys + kVoltaTile * kVoltaKeyStride;
+    __half* probs_hi = values_t + kHeadDim * kVoltaVStride;
+    __half* probs_lo = probs_hi + kRows * kVoltaPStride;
+    float* row_corr  = reinterpret_cast<float*>(probs_lo + kRows * kVoltaPStride);
+    float* row_inv   = row_corr + kRows;
+
+    const int t          = blockIdx.x;
+    const int kv_head    = blockIdx.y;
+    const int warp       = threadIdx.x >> 5;
+    const int lane       = threadIdx.x & 31;
+    const int h          = lane >> 4;
+    const int qquad      = (lane >> 2) & 3;
+    const int local      = (lane & 3) + 4 * h;
+    const int position   = *first + t;
+    const int count      = counts[t];
+    const int tail_begin = (position + 1) / 4 * 4;
+    const int total      = 4 * count + (position + 1 - tail_begin);
+    const int* blocks    = selected + static_cast<std::int64_t>(t) * kTopBlocks;
+
+    // Query rows as two FP16 parts (high + low * 2^12), rotated where the cache is quantized.
+    for (int row = warp; row < kRows; row += kVoltaWarps) {
+        float v[kHeadDim / 32];
+#pragma unroll
+        for (int r = 0; r < kHeadDim / 32; ++r) {
+            v[r] = row < Group
+                       ? __bfloat162float(q[(static_cast<std::int64_t>(t) * q_heads +
+                                             kv_head * Group + row) *
+                                                kHeadDim +
+                                            lane + 32 * r])
+                       : 0.0f;
+        }
+        if constexpr (!kCopied) { normalized_hadamard_d256_inplace(v, lane); }
+#pragma unroll
+        for (int r = 0; r < kHeadDim / 32; ++r) {
+            const __half high = __float2half_rn(v[r]);
+            const __half low =
+                __float2half_rn((v[r] - __half2float(high)) * kVoltaRemainder);
+            q_hi[row * kVoltaQStride + lane + 32 * r] = high;
+            q_lo[row * kVoltaQStride + lane + 32 * r] = low;
+        }
+    }
+
+    float running_max[2] = {-INFINITY, -INFINITY};
+    float running_sum[2] = {0.0f, 0.0f};
+    float acc_hi[kRowBlocks][2][8] = {};
+    float acc_lo[kRowBlocks][2][8] = {};
+
+    for (int base = 0; base < total; base += kVoltaTile) {
+        // Stage K row-major and V transposed (dimension rows, key columns), zero past the end.
+        if constexpr (kCopied) {
+            const auto* k_pages = static_cast<const __half*>(planes.k);
+            const auto* v_pages = static_cast<const __half*>(planes.v);
+            for (int i = threadIdx.x; i < kVoltaTile * (kHeadDim / 2); i += kVoltaThreads) {
+                const int row = i / (kHeadDim / 2), pair = i % (kHeadDim / 2);
+                const int index = base + row;
+                unsigned kw = 0, vw = 0;
+                if (index < total) {
+                    const int p = position_at(blocks, count, tail_begin, index);
+                    const std::int64_t offset =
+                        plane_offset<kHeadDim, Shift>(block_table, planes.heads, kv_head, p,
+                                                      2 * pair);
+                    kw = *reinterpret_cast<const unsigned*>(k_pages + offset);
+                    vw = *reinterpret_cast<const unsigned*>(v_pages + offset);
+                }
+                *reinterpret_cast<unsigned*>(keys + row * kVoltaKeyStride + 2 * pair) = kw;
+                const __half* vh = reinterpret_cast<const __half*>(&vw);
+                values_t[(2 * pair) * kVoltaVStride + row]     = vh[0];
+                values_t[(2 * pair + 1) * kVoltaVStride + row] = vh[1];
+            }
+        } else {
+            for (int i = threadIdx.x; i < kVoltaTile * kChunks; i += kVoltaThreads) {
+                const int row = i / kChunks, c = i % kChunks;
+                const int index = base + row;
+                unsigned kw[kWordsPerChunk] = {}, vw[kWordsPerChunk] = {};
+                if (index < total) {
+                    const int p = position_at(blocks, count, tail_begin, index);
+                    decode_key<Storage, Shift>(planes, block_table, kv_head, p, c, kw);
+                    decode_value<Storage, Shift>(planes, block_table, kv_head, p, c, vw);
+                }
+                unsigned* dst =
+                    reinterpret_cast<unsigned*>(keys + row * kVoltaKeyStride + c * kChunk);
+#pragma unroll
+                for (int w = 0; w < kWordsPerChunk; ++w) { dst[w] = kw[w]; }
+                const __half* vh = reinterpret_cast<const __half*>(vw);
+#pragma unroll
+                for (int d = 0; d < kChunk; ++d) {
+                    values_t[(c * kChunk + d) * kVoltaVStride + row] = vh[d];
+                }
+            }
+        }
+        __syncthreads();
+
+        // QK and online softmax: warps 0 (and 1) own a row block, all four quad pairs its 32 keys.
+        if (warp < kRowBlocks) {
+            const int rb = warp;
+            float s_hi[8] = {}, s_lo[8] = {};
+            const __half* qh   = q_hi + (rb * 8 + local) * kVoltaQStride;
+            const __half* ql   = q_lo + (rb * 8 + local) * kVoltaQStride;
+            const __half* krow = keys + (qquad * 8 + local) * kVoltaKeyStride;
+#pragma unroll 4
+            for (int e = 0; e < kHeadDim / 4; ++e) {
+                unsigned ah0, ah1, al0, al1, b0, b1;
+                volta_load_half4(qh + 4 * e, ah0, ah1);
+                volta_load_half4(ql + 4 * e, al0, al1);
+                volta_load_half4(krow + 4 * e, b0, b1);
+                volta_mma884(s_hi, ah0, ah1, b0, b1);
+                volta_mma884(s_lo, al0, al1, b0, b1);
+            }
+            float score[8];
+            float tile_max[2] = {-INFINITY, -INFINITY};
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int key   = qquad * 8 + (i & 4) + (lane & 2) + (i & 1);
+                const float dot = s_hi[i] + s_lo[i] * (1.0f / kVoltaRemainder);
+                score[i]        = base + key < total ? dot * scale : -INFINITY;
+                tile_max[(i & 2) >> 1] = fmaxf(tile_max[(i & 2) >> 1], score[i]);
+            }
+#pragma unroll
+            for (int r = 0; r < 2; ++r) {
+                tile_max[r] = fmaxf(tile_max[r], __shfl_xor_sync(0xffffffffu, tile_max[r], 2));
+                tile_max[r] = fmaxf(tile_max[r], __shfl_xor_sync(0xffffffffu, tile_max[r], 4));
+                tile_max[r] = fmaxf(tile_max[r], __shfl_xor_sync(0xffffffffu, tile_max[r], 8));
+            }
+            float corr[2];
+#pragma unroll
+            for (int r = 0; r < 2; ++r) {
+                const float new_max = fmaxf(running_max[r], tile_max[r]);
+                corr[r]             = __expf(running_max[r] - new_max);
+                running_max[r]      = new_max;
+            }
+            float wsum[2] = {0.0f, 0.0f};
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int key = qquad * 8 + (i & 4) + (lane & 2) + (i & 1);
+                const int r   = (i & 2) >> 1;
+                const float p = base + key < total ? __expf(score[i] - running_max[r]) : 0.0f;
+                const __half ph = __float2half_rn(p);
+                const __half pl =
+                    __float2half_rn((p - __half2float(ph)) * kVoltaRemainder);
+                const int row = rb * 8 + (lane & 1) + (i & 2) + 4 * h;
+                probs_hi[row * kVoltaPStride + key] = ph;
+                probs_lo[row * kVoltaPStride + key] = pl;
+                wsum[r] += p;
+            }
+#pragma unroll
+            for (int r = 0; r < 2; ++r) {
+                wsum[r] += __shfl_xor_sync(0xffffffffu, wsum[r], 2);
+                wsum[r] += __shfl_xor_sync(0xffffffffu, wsum[r], 4);
+                wsum[r] += __shfl_xor_sync(0xffffffffu, wsum[r], 8);
+                running_sum[r] = running_sum[r] * corr[r] + wsum[r];
+            }
+            if ((lane & 0x0E) == 0) {
+                const int r0     = rb * 8 + (lane & 1) + 4 * h;
+                row_corr[r0]     = corr[0];
+                row_corr[r0 + 2] = corr[1];
+            }
+        }
+        __syncthreads();
+
+        // PV: every warp owns 64 dimensions (two groups of four quad-pair 8-dim blocks) and both
+        // row blocks; each tile's probabilities rescale the running accumulators first.
+        for (int rb = 0; rb < kRowBlocks; ++rb) {
+            const int r0       = rb * 8 + (lane & 1) + 4 * h;
+            const float c0     = row_corr[r0];
+            const float c1     = row_corr[r0 + 2];
+            for (int dg = 0; dg < 2; ++dg) {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const float cr = (i & 2) ? c1 : c0;
+                    acc_hi[rb][dg][i] *= cr;
+                    acc_lo[rb][dg][i] *= cr;
+                }
+            }
+            const __half* ph = probs_hi + (rb * 8 + local) * kVoltaPStride;
+            const __half* pl = probs_lo + (rb * 8 + local) * kVoltaPStride;
+#pragma unroll 4
+            for (int e = 0; e < kVoltaTile / 4; ++e) {
+                unsigned ah0, ah1, al0, al1;
+                volta_load_half4(ph + 4 * e, ah0, ah1);
+                volta_load_half4(pl + 4 * e, al0, al1);
+#pragma unroll
+                for (int dg = 0; dg < 2; ++dg) {
+                    const int dim = (warp * 8 + dg * 4 + qquad) * 8 + local;
+                    unsigned b0, b1;
+                    volta_load_half4(values_t + dim * kVoltaVStride + 4 * e, b0, b1);
+                    volta_mma884(acc_hi[rb][dg], ah0, ah1, b0, b1);
+                    volta_mma884(acc_lo[rb][dg], al0, al1, b0, b1);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (warp < kRowBlocks && (lane & 0x0E) == 0) {
+        const int r0    = warp * 8 + (lane & 1) + 4 * h;
+        row_inv[r0]     = running_sum[0] > 0.0f ? 1.0f / running_sum[0] : 0.0f;
+        row_inv[r0 + 2] = running_sum[1] > 0.0f ? 1.0f / running_sum[1] : 0.0f;
+    }
+    __syncthreads();
+
+    const std::int64_t out_row0 = static_cast<std::int64_t>(t) * q_heads + kv_head * Group;
+    if constexpr (kRotatedValues) {
+        float* rows_out = reinterpret_cast<float*>(keys);
+        for (int rb = 0; rb < kRowBlocks; ++rb) {
+            for (int dg = 0; dg < 2; ++dg) {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const int row = rb * 8 + (lane & 1) + (i & 2) + 4 * h;
+                    if (row < Group) {
+                        const int dim =
+                            (warp * 8 + dg * 4 + qquad) * 8 + (i & 4) + (lane & 2) + (i & 1);
+                        rows_out[row * kHeadDim + dim] =
+                            acc_hi[rb][dg][i] + acc_lo[rb][dg][i] * (1.0f / kVoltaRemainder);
+                    }
+                }
+            }
+        }
+        __syncthreads();
+        for (int row = warp; row < Group; row += kVoltaWarps) {
+            float v[kHeadDim / 32];
+#pragma unroll
+            for (int r = 0; r < kHeadDim / 32; ++r) {
+                v[r] = rows_out[row * kHeadDim + lane + 32 * r];
+            }
+            normalized_hadamard_d256_inplace(v, lane);
+            const float inverse = row_inv[row];
+#pragma unroll
+            for (int r = 0; r < kHeadDim / 32; ++r) {
+                out[(out_row0 + row) * kHeadDim + lane + 32 * r] =
+                    __float2bfloat16_rn(v[r] * inverse);
+            }
+        }
+    } else {
+        for (int rb = 0; rb < kRowBlocks; ++rb) {
+            for (int dg = 0; dg < 2; ++dg) {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const int row = rb * 8 + (lane & 1) + (i & 2) + 4 * h;
+                    if (row < Group) {
+                        const int dim =
+                            (warp * 8 + dg * 4 + qquad) * 8 + (i & 4) + (lane & 2) + (i & 1);
+                        const float v =
+                            acc_hi[rb][dg][i] + acc_lo[rb][dg][i] * (1.0f / kVoltaRemainder);
+                        out[(out_row0 + row) * kHeadDim + dim] =
+                            __float2bfloat16_rn(v * row_inv[row]);
+                    }
+                }
+            }
+        }
+    }
+#else
+    (void)q;
+    (void)first;
+    (void)selected;
+    (void)counts;
+    (void)planes;
+    (void)block_table;
+    (void)scale;
+    (void)out;
+    (void)q_heads;
+#endif
+}
+
 // One CTA per (query, query head), one thread per output dim: the splits' partial softmaxes
 // rescaled to the common maximum. A split with no positions has a zero sum and adds nothing.
 // The call's query heads are a template argument: with them at run time, nvcc 12.8 (sm_70 and
@@ -876,6 +1211,15 @@ void require(bool condition, const char* message) {
     if (!condition) {
         throw std::invalid_argument(std::string("sparse_softmax_attention: ") + message);
     }
+}
+
+bool volta_tc_attention_enabled() {
+    if constexpr (!kBuildVolta) { return false; }
+    // On by default on sm_70 (measured +1.8% prefill, ctest 39/39 with the path forced on);
+    // NINFER_SM70_TC_ATT=0 restores the scalar kernel.
+    const char* value = std::getenv("NINFER_SM70_TC_ATT");
+    if (value != nullptr && std::strcmp(value, "0") == 0) { return false; }
+    return current_device_volta();
 }
 
 // One plane of the cache against the storage's layout: its dtype, row width and page size.
@@ -981,12 +1325,44 @@ bool launch_tensor_cores(const __nv_bfloat16* q, const int* first, const int* se
 }
 
 template <int Group, KvCacheStorage Storage, int Shift>
+bool launch_volta_attention(const __nv_bfloat16* q, const int* first, const int* selected,
+                            const int* counts, const KvPlanes& planes, const std::int32_t* table,
+                            float scale, std::int32_t tokens, __nv_bfloat16* out,
+                            cudaStream_t stream) {
+    if constexpr (!std::is_same_v<TileElement<Storage>, __half>) {
+        return false;
+    } else {
+        constexpr int kBytes = VoltaAttLayout<Group>::kBytes;
+        static_assert(kBytes <= 96 * 1024, "Volta attention kernel exceeds the 96 KiB carveout");
+        constexpr int kDevices = 64;
+        static std::array<std::once_flag, kDevices> opted;
+        int device = 0;
+        CUDA_CHECK(cudaGetDevice(&device));
+        require(device >= 0 && device < kDevices, "device index out of range");
+        std::call_once(opted[static_cast<std::size_t>(device)], [] {
+            CUDA_CHECK(cudaFuncSetAttribute(sparse_attention_volta_kernel<Group, Storage, Shift>,
+                                            cudaFuncAttributeMaxDynamicSharedMemorySize, kBytes));
+        });
+        sparse_attention_volta_kernel<Group, Storage, Shift>
+            <<<dim3(tokens, planes.heads), kVoltaThreads, kBytes, stream>>>(
+                q, first, selected, counts, planes, table, scale, out, planes.heads * Group);
+        CUDA_CHECK(cudaGetLastError());
+        return true;
+    }
+}
+
+template <int Group, KvCacheStorage Storage, int Shift>
 void launch_group(const __nv_bfloat16* q, const int* first, const int* selected,
                   const int* counts, const KvPlanes& planes, const std::int32_t* table,
                   float scale, std::int32_t tokens, float* partial, __nv_bfloat16* out,
                   cudaStream_t stream) {
     const int q_heads = planes.heads * Group;
     if (partial == nullptr) {
+        if (volta_tc_attention_enabled() &&
+            launch_volta_attention<Group, Storage, Shift>(q, first, selected, counts, planes,
+                                                          table, scale, tokens, out, stream)) {
+            return;
+        }
         if (launch_tensor_cores<Group, Storage, Shift>(q, first, selected, counts, planes, table,
                                                        scale, tokens, out, stream)) {
             return;

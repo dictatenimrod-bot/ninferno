@@ -13,6 +13,17 @@
 #include <vector>
 
 namespace ninfer::ops::detail {
+
+#if defined(NINFER_TIER_VOLTA)
+// Host API of the opt-in fused GGUF_Q6_K two-parent kernel (ops/volta_fused_dequant_g64.cuh).
+// Declared here instead of including the header: this TU is host C++, the .cuh carries sm_70 code.
+bool volta_fused_dequant_g64_enabled() noexcept;
+bool volta_fused_q6k_supported(const Weight& gate, const Weight& up, std::int32_t tokens) noexcept;
+void volta_fused_q6k_swiglu_launch(const Tensor& x, const Weight& gate, const Weight& up,
+                                   Tensor& out, WorkspaceArena& ws, cudaStream_t stream,
+                                   int activation);
+#endif
+
 namespace {
 
 // Rows the dequantize-and-GEMM route converts per pass for a type with no integer kernel.
@@ -631,6 +642,18 @@ void gguf_swiglu(const Tensor& x, const Weight& gate, const Weight* up, Tensor& 
     if (out.dtype != DType::BF16 || !out.is_contiguous() || out.ne[1] != t) {
         throw std::invalid_argument("gguf swiglu: out must be contiguous BF16 [N,T]");
     }
+#if defined(NINFER_TIER_VOLTA)
+    // Opt-in only (NINFER_STRATA_FUSED_GEMM=1): gemma4's dense FFN is two Q6_K planes with a
+    // tanh-GELU gate. One kernel does dequant -> FP16 m8n8k4 MMA -> gate activation. Every other
+    // model/qtype, activation, q8 activation plane, short batch and shape mismatch stays on the
+    // gguf_project/dp4a route below, byte for byte.
+    if (up != nullptr && quantized_x == nullptr && activation == gguf::GateActivation::GeluTanh &&
+        volta_fused_dequant_g64_enabled() && volta_fused_q6k_supported(gate, *up, t) &&
+        x.dtype == DType::BF16 && x.is_contiguous() && x.ne[0] == gate.k && gate.n == rows) {
+        volta_fused_q6k_swiglu_launch(x, gate, *up, out, workspace, stream, 1);
+        return;
+    }
+#endif
     auto scope = workspace.scope();
     Weight gate_rows = gate;
     Weight up_rows;

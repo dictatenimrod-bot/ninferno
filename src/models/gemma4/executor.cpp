@@ -33,6 +33,7 @@
 #include <array>
 #include <atomic>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <map>
@@ -121,8 +122,15 @@ struct KvArea {
 struct LayerPlan {
     bool full    = false;
     int head_dim = 0, kv_heads = 0, qkv_rows = 0;
+    // Dense tensor parallelism: this rank's query heads (0 on a rank holding no attention) and its
+    // dense FFN rows. On one device they equal the model's query_heads and intermediate_size.
+    int q_heads = 0, width = 0;
     std::vector<Weight> qkv; // one [Q; K (; V)] parent, or the parts of a mixed-format block
     Weight output, gate_up, down;
+    // Dense tensor parallelism: a rank's gate and up are separate row pieces of their parents
+    // (never one contiguous [gate; up] region), so they stay two Weights.
+    Weight gate, up;
+    bool split_gate_up = false;
     const float *input_norm = nullptr, *post_attention_norm = nullptr, *ffn_norm = nullptr,
                 *post_ffn_norm = nullptr, *layer_scalar = nullptr, *q_norm = nullptr,
                 *k_norm = nullptr;
@@ -183,6 +191,23 @@ struct GraphEntry {
     bool warmed = false; // ran once eagerly, so every kernel is loaded before the capture
 };
 
+// Dense tensor parallelism: the per-rank state of one rank, exchanged with the executor's active
+// members when the rank loop switches ranks (the single-device path keeps everything in those
+// members). Rank 0's slot only holds its state while another rank is active.
+struct TPRankState {
+    cudaStream_t stream = nullptr;
+    std::vector<LayerPlan> layers;
+    std::unique_ptr<WorkspaceArena> workspace;
+    DeviceBuffer staging_k, staging_v;
+    KvArea derived_keys, full_values, mask_full;
+    DeviceBuffer kv_rows_k, kv_rows_v;
+    DeviceBuffer d_tokens, d_positions, d_sequences, d_keys, d_blocks, d_unit_rows, d_slots,
+        d_starts;
+    DeviceBuffer inv_freq_sliding, inv_freq_full, rope_full;
+    std::unique_ptr<PinnedHostBuffer> h_staging;
+    std::unique_ptr<CudaCompletionEvent> staged;
+};
+
 } // namespace
 
 struct Executor::Impl {
@@ -209,6 +234,9 @@ struct Executor::Impl {
     // and the prompt chunk's scratch above grow as far as the sequences reach: the expert cache
     // gives memory back when they need it and takes it again when a sequence is reset.
     bool growing = false;
+    // sm70 opt-in: the prompt's full-attention blocks read the rk4v4 value plane straight into the
+    // MMA tile loader (in-kernel dequant + derived keys) instead of an F16 scratch.
+    bool prompt_fa_rk4v4 = false;
     std::vector<KvArea*> sequence_areas, chunk_areas;
     std::atomic<std::uint64_t> kv_backed{0};
     std::uint64_t kv_fixed = 0; // the caches' bytes that do not grow
@@ -305,6 +333,26 @@ struct Executor::Impl {
     std::unique_ptr<WorkspaceArena> workspace;
     std::size_t workspace_bytes = 0;
     std::uint64_t kv_bytes      = 0;
+    // Dense tensor parallelism (Model::dense_tensor_parallel()): every rank runs its share of each
+    // dense layer, the residuals stay replicated and the ranks add their projection partials.
+    bool tp_               = false;
+    // --tensor-attention positions: each rank attends over its own pages and merges the ranks'
+    // LSE partials into every query head, then projects the complete output; sliding-window
+    // blocks stay un-split.
+    bool position_tp_      = false;
+    // NINFER_GEMMA4_MTP_HEADSPLIT, carried by the plan: rank 0 keeps the assistant-tapped blocks
+    // whole, and the other ranks' partial results for those blocks are not published.
+    bool mtp_headsplit_    = false;
+    std::size_t active_rank_ = 0, tp_ranks_ = 1;
+    std::vector<TPRankState> rank_states_; // by rank; rank 0's is only used while away from it
+    std::unique_ptr<TensorParallelExchange> tp_exchange_;
+    std::size_t tp_slot_ = 0;
+    // A decode graph begins on rank 0's stream. The fork carries the embedded rows to every other
+    // rank's stream (and joins those streams to rank 0's capture); the join brings them back before
+    // rank 0 reads the logits. Each pass records before any rank waits, so the events work both
+    // eagerly and inside one capture.
+    cudaEvent_t tp_fork_ = nullptr;
+    std::vector<cudaEvent_t> tp_join_;
     int decode_splits_full = 1, decode_splits_sliding = 1;
     // Decode graphs by row count, verification graphs (which leave the anchors alone) by 16 + rows.
     std::map<std::uint32_t, GraphEntry> graphs;
@@ -339,12 +387,50 @@ struct Executor::Impl {
         if (options.sequences == 0 || options.prefill_chunk == 0 || options.max_context == 0) {
             throw std::invalid_argument("gemma4 executor: invalid options");
         }
-        if (device.size() != 1 && !model.expert_parallel()) {
+        if (device.size() != 1 && !model.expert_parallel() && !model.dense_tensor_parallel()) {
             throw std::invalid_argument("Gemma 4 runs on one device, or divides its experts over "
                                         "several");
         }
+        if (model.dense_tensor_parallel()) {
+            if (!model.expert_banks().empty() || model.expert_parallel()) {
+                throw std::invalid_argument("Gemma 4 dense tensor parallelism needs a dense model");
+            }
+            if (device.size() != model.tensor_shares().size()) {
+                throw std::invalid_argument("Gemma 4: the dense plan does not match the devices");
+            }
+            const bool positions = model.tensor_shares().front().attention_positions;
+            if (positions && options.draft_tokens > 0) {
+                throw std::invalid_argument(
+                    "Gemma 4: --tensor-attention positions is incompatible with MTP drafting "
+                    "(--spec); run with --spec none");
+            }
+            if (positions && device.size() > kernels::kMaximumPositionMergeRanks) {
+                throw std::invalid_argument("Gemma 4: --tensor-attention positions supports at "
+                                            "most 8 devices");
+            }
+            position_tp_ = positions;
+            // The plan carries the flag, so the executor and the bindings always agree; no second
+            // env read, and with the flag unset this stays false.
+            mtp_headsplit_ = model.tensor_shares().front().mtp_mirror_heads;
+            // Dense TP decodes eagerly by default. On the measured NVLink V100 the graph path was a
+            // parity with eager (49.1 vs 49.4 tok/s), while its 320 MiB reserve per rank pushed
+            // --spec none at 50k over the device limit before the exchange could be measured. The
+            // capture path stays in the tree and can be opted into on a roomier machine; a
+            // position-split decode never takes it (its gather waits on exchange publish events).
+            const char* dense_graphs = std::getenv("NINFER_GEMMA4_DENSE_TP_GRAPHS");
+            options.cuda_graphs = options.cuda_graphs && !position_tp_ && dense_graphs != nullptr &&
+                                  dense_graphs[0] == '1' && dense_graphs[1] == '\0';
+            init_tensor_parallel();
+            return;
+        }
         stream      = device.stream;
         kv          = kv_format(options.kv_cache);
+        {
+            const char* opt = std::getenv("NINFER_SM70_PROMPT_FA_RK4V4");
+            prompt_fa_rk4v4 = opt != nullptr && opt[0] == '1' && opt[1] == '\0' &&
+                              kv.storage == KvCacheStorage::RotatedLloyd4KeyInt4Value &&
+                              kv.full.coding == KvCoding::Int4G32;
+        }
         // Beside an automatic cache of host or disk experts, the full-attention caches grow with
         // their sequences and the cache is elastic (ExpertDeliveryOptions::elastic).
         const int device_id = device.rank(0).device;
@@ -476,6 +562,8 @@ struct Executor::Impl {
             p.full     = config.full_attention[i];
             p.head_dim = int(config.layer_head_dim(i));
             p.kv_heads = int(config.layer_kv_heads(i));
+            p.q_heads  = query_heads;
+            p.width    = int(config.intermediate_size);
             p.qkv = lw.attention.value
                         ? matrices(model, {lw.attention.query, lw.attention.key, *lw.attention.value})
                         : matrices(model, {lw.attention.query, lw.attention.key});
@@ -719,6 +807,12 @@ struct Executor::Impl {
         // eight-warp kernel (two blocks per SM).
         decode_splits_full    = std::clamp(2 * sms / std::max(1, int(config.num_global_key_value_heads)), 1, 128);
         decode_splits_sliding = 16;
+        if (const char* v = std::getenv("NINFER_GEMMA4_DECODE_SPLITS_FULL"); v != nullptr && *v != '\0') {
+            decode_splits_full = std::clamp(std::atoi(v), 1, 128);
+        }
+        if (const char* v = std::getenv("NINFER_GEMMA4_DECODE_SPLITS_SLIDING"); v != nullptr && *v != '\0') {
+            decode_splits_sliding = std::clamp(std::atoi(v), 1, 128);
+        }
         const std::size_t rows = staging_rows();
         d_tokens    = DeviceBuffer(rows * 4);
         d_positions = DeviceBuffer(rows * 4);
@@ -1127,6 +1221,23 @@ struct Executor::Impl {
     }
 
     ~Impl() {
+        if (tp_) {
+            if (active_rank_ != 0) {
+                swap_rank_state(rank_states_[active_rank_]);
+                swap_rank_state(rank_states_[0]);
+                active_rank_ = 0;
+            }
+            device.activate_rank(0);
+            for (std::size_t r = 1; r < tp_ranks_; ++r) {
+                DeviceBinding bind(device.rank(r).device);
+                if (tp_join_[r] != nullptr) { cudaEventDestroy(tp_join_[r]); }
+                rank_states_[r] = TPRankState{};
+            }
+            DeviceBinding bind(device.rank(0).device);
+            if (tp_fork_ != nullptr) { cudaEventDestroy(tp_fork_); }
+            rank_states_[0] = TPRankState{};
+            device.activate_rank(0);
+        }
         if (delivery || growing) { ninfer::wait_for_stream(stream); }
         if (media_begin != nullptr) { cudaEventDestroy(media_begin); }
         if (media_end != nullptr) { cudaEventDestroy(media_end); }
@@ -1154,6 +1265,553 @@ struct Executor::Impl {
     }
     Impl(const Impl&)            = delete;
     Impl& operator=(const Impl&) = delete;
+
+    // ---- Dense tensor parallelism: per-rank state ---------------------------------------------
+
+    void swap_rank_state(TPRankState& s) {
+        using std::swap;
+        swap(stream, s.stream);
+        swap(layers, s.layers);
+        swap(workspace, s.workspace);
+        swap(staging_k, s.staging_k);
+        swap(staging_v, s.staging_v);
+        swap(derived_keys, s.derived_keys);
+        swap(full_values, s.full_values);
+        swap(mask_full, s.mask_full);
+        swap(kv_rows_k, s.kv_rows_k);
+        swap(kv_rows_v, s.kv_rows_v);
+        swap(d_tokens, s.d_tokens);
+        swap(d_positions, s.d_positions);
+        swap(d_sequences, s.d_sequences);
+        swap(d_keys, s.d_keys);
+        swap(d_blocks, s.d_blocks);
+        swap(d_unit_rows, s.d_unit_rows);
+        swap(d_slots, s.d_slots);
+        swap(d_starts, s.d_starts);
+        swap(inv_freq_sliding, s.inv_freq_sliding);
+        swap(inv_freq_full, s.inv_freq_full);
+        swap(rope_full, s.rope_full);
+        swap(h_staging, s.h_staging);
+        swap(staged, s.staged);
+    }
+
+    // Makes rank `r` the active one: its layers, workspace, stream and buffers become the active
+    // members. Rank 0's slot only holds its state while another rank is active.
+    void enter_rank(std::size_t r) {
+        if (r == active_rank_) {
+            device.activate_rank(r);
+            return;
+        }
+        swap_rank_state(rank_states_[active_rank_]);
+        swap_rank_state(rank_states_[r]);
+        active_rank_ = r;
+        device.activate_rank(r);
+    }
+
+    // The initialisation of a dense tensor-parallel executor: every rank's share of the layers and
+    // its caches, scratch, staging and workspace on its own device; rank 0 the head, the assistant,
+    // the vision tower and the exchange.
+    void init_tensor_parallel() {
+        device.activate_rank(0);
+        tp_        = true;
+        tp_ranks_  = device.size();
+        active_rank_ = 0;
+        rank_states_.resize(tp_ranks_);
+        stream               = device.stream_for_rank(0);
+        kv                   = kv_format(options.kv_cache);
+        {
+            const char* opt = std::getenv("NINFER_SM70_PROMPT_FA_RK4V4");
+            prompt_fa_rk4v4 = opt != nullptr && opt[0] == '1' && opt[1] == '\0' &&
+                              kv.storage == KvCacheStorage::RotatedLloyd4KeyInt4Value &&
+                              kv.full.coding == KvCoding::Int4G32;
+        }
+        growing              = false; // dense models carry no expert banks
+        hidden               = int(config.hidden_size);
+        query_heads          = int(config.num_attention_heads);
+        vocab                = int(config.vocab_size);
+        eps                  = config.rms_norm_eps;
+        options.prefill_chunk = std::min<std::uint32_t>(options.prefill_chunk, 4096);
+        {
+            const int sms = device.multiprocessor_count();
+            decode_splits_full =
+                std::clamp(2 * sms / std::max(1, int(config.num_global_key_value_heads)), 1, 128);
+            decode_splits_sliding = 16;
+            if (const char* v = std::getenv("NINFER_GEMMA4_DECODE_SPLITS_FULL"); v != nullptr && *v != '\0') {
+                decode_splits_full = std::clamp(std::atoi(v), 1, 128);
+            }
+            if (const char* v = std::getenv("NINFER_GEMMA4_DECODE_SPLITS_SLIDING"); v != nullptr && *v != '\0') {
+                decode_splits_sliding = std::clamp(std::atoi(v), 1, 128);
+            }
+        }
+        if (options.draft_tokens > std::uint32_t(gguf::kMaxVectorColumns) - 1) {
+            throw std::invalid_argument("gemma4 executor: at most 7 drafts a round");
+        }
+        if (options.draft_tokens > 0 && !options.dspine && !model.assistant()) {
+            throw std::invalid_argument("gemma4 executor: drafting needs the model's assistant");
+        }
+        if (options.dspine &&
+            ((model.dspine() == nullptr) == (model.dflash() == nullptr) || model.assistant() ||
+             options.draft_tokens == 0 || options.draft_tokens + 1 > spine_block())) {
+            throw std::invalid_argument("gemma4 executor: masked-block drafting needs the model's "
+                                        "DSpine or DFlash drafter alone and 1 to its block less "
+                                        "one drafts a round");
+        }
+        ring         = int(round_up(config.sliding_window + options.draft_tokens, 256));
+        prefill_ring = int(round_up(config.sliding_window + options.prefill_chunk, 256));
+        global_slots = int(round_up(options.max_context + 1, 256));
+        positions.assign(options.sequences, 0);
+        ring_floor.assign(options.sequences, 0);
+        hold_rows = options.draft_tokens == 0 &&
+                            ring - int(config.sliding_window) < int(kHoldRows)
+                        ? kHoldRows
+                        : 0;
+        hold_base.assign(options.sequences, kNoHold);
+        const auto& w  = model.weights();
+        head           = matrix(model, {w.output_head});
+        final_norm     = fp32(model, w.final_norm, hidden);
+        std::vector<float> sliding_freq(config.head_dim / 2),
+            full_freq(config.global_head_dim / 2, 0.0f);
+        for (std::size_t i = 0; i < sliding_freq.size(); ++i) {
+            sliding_freq[i] = float(1.0 / std::pow(double(config.rope_theta_sliding),
+                                                   double(2 * i) / double(config.head_dim)));
+        }
+        if (options.rope_yarn.factor > 1.0f) {
+            const ops::RopeYarnFrequencies yarn = ops::rope_yarn_frequencies(
+                int(config.global_head_dim), int(config.rotary_pairs_full), config.rope_theta_full,
+                options.rope_yarn);
+            std::copy_n(yarn.inverse_frequency, config.rotary_pairs_full, full_freq.begin());
+            full_query_scale = yarn.attention_factor * yarn.attention_factor;
+        } else {
+            for (std::uint32_t i = 0; i < config.rotary_pairs_full; ++i) {
+                full_freq[i] = float(1.0 / std::pow(double(config.rope_theta_full),
+                                                    double(2 * i) / double(config.global_head_dim)));
+            }
+        }
+        if (options.vision_max_patches > 0) {
+            if (!model.vision_config()) {
+                throw std::invalid_argument("gemma4 executor: media needs the model's vision tower");
+            }
+            vision_media = true;
+            CUDA_CHECK(cudaEventCreate(&media_begin));
+            CUDA_CHECK(cudaEventCreate(&media_end));
+            if (model.vision_placement() == VisionPlacement::Device ||
+                model.vision_placement() == VisionPlacement::Pinned) {
+                vision.emplace(model, options.vision_max_patches);
+            }
+        }
+        const auto& shares = model.tensor_shares();
+        const auto build_rank = [&](std::size_t rank) {
+            const int d_id = device.rank(rank).device;
+            stream         = device.stream_for_rank(rank);
+            layers.clear();
+            kv_bytes                = 0;
+            sequence_areas.clear();
+            chunk_areas.clear();
+            const TensorShare& sh = shares[rank];
+            const bool attn       = sh.query_head_end > sh.query_head_begin;
+            const int local_width = int(sh.ffn_end - sh.ffn_begin);
+            // The cache-bound and scratch estimate of this rank.
+            {
+                std::size_t needed = 0, staging_est = 0, chunk_est = 0;
+                if (attn) {
+                    for (std::uint32_t i = 0; i < config.num_hidden_layers; ++i) {
+                        const bool full = config.full_attention[i];
+                        const std::size_t slots = full ? global_slots : ring;
+                        const int d             = int(config.layer_head_dim(i));
+                        const uint32_t group =
+                            full ? config.num_attention_heads / config.num_global_key_value_heads
+                                 : config.num_attention_heads / config.num_key_value_heads;
+                        const bool mirror_here =
+                            mtp_headsplit_ && rank == 0 && assistant_tapped_layer(config, i);
+                        const std::size_t heads =
+                            mirror_here ? config.layer_kv_heads(i)
+                                        : (sh.query_head_end - sh.query_head_begin) / group;
+                        if (full) {
+                            needed += slots * heads * plane_row_bytes(kv.full, d) *
+                                      std::size_t(options.sequences);
+                            chunk_est = std::max(chunk_est,
+                                                 (kv.quantized() ? 2 : 1) * slots * heads * d * 2);
+                        } else {
+                            needed += ((options.checkpoints ? 2 : 1) * slots + hold_rows) * heads *
+                                      (plane_row_bytes(kv.key, d) + plane_row_bytes(kv.value, d)) *
+                                      std::size_t(options.sequences);
+                            staging_est = std::max(staging_est, std::size_t(prefill_ring) * 2 *
+                                                                      heads * d * 2);
+                        }
+                    }
+                    needed += staging_est + chunk_est +
+                              std::size_t(options.prefill_chunk) * global_slots * 2;
+                }
+                if (options.dspine) {
+                    needed += (model.dflash() != nullptr
+                                   ? dspine::Runtime::planned_bytes(model.dflash()->config,
+                                                                    model.dflash()->operands,
+                                                                    DType::FP32, spine_options())
+                                   : dspine::Runtime::planned_bytes(*model.dspine(), DType::FP32,
+                                                                    spine_options())) +
+                              spine_embed_bytes();
+                }
+                std::size_t free_bytes = 0, total_bytes = 0;
+                CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
+                const std::size_t reserve = start_reserve();
+                if (needed + reserve > free_bytes) {
+                    throw InsufficientMemory(
+                        "Gemma 4: the KV cache, checkpoints and prompt buffers of " +
+                        std::to_string(options.sequences) + " sequence(s) of " +
+                        std::to_string(options.max_context) + " tokens need " +
+                        std::to_string(needed >> 20) + " MiB beside " +
+                        std::to_string(reserve >> 20) + " MiB for the workspace and CUDA graphs, "
+                        "and " + std::to_string(free_bytes >> 20) +
+                        " MiB are free on one rank after the weights; lower --max-concurrency or "
+                        "--max-context");
+                }
+            }
+            for (std::uint32_t i = 0; i < config.num_hidden_layers; ++i) {
+                const LayerWeights& lw = w.layers[i];
+                LayerPlan p;
+                p.full       = config.full_attention[i];
+                p.head_dim   = int(config.layer_head_dim(i));
+                const uint32_t group =
+                    p.full ? config.num_attention_heads / config.num_global_key_value_heads
+                           : config.num_attention_heads / config.num_key_value_heads;
+                const bool mirror_here =
+                    mtp_headsplit_ && rank == 0 && assistant_tapped_layer(config, i);
+                if (position_tp_ && attn) {
+                    // Every rank projects and attends with every head; the KV planes stay
+                    // replicated so the prompt path's ops flash_attention needs no change, and
+                    // the output matrix is bound to every head so each rank can project the
+                    // merged result by itself.
+                    p.q_heads  = query_heads;
+                    p.kv_heads = int(config.layer_kv_heads(i));
+                } else if (mirror_here) {
+                    // bind_attention_share bound this block's every head on rank 0, so the KV the
+                    // target writes here is the whole run the assistant reads: the same bits, not
+                    // a recomputation or a gathered copy.
+                    p.q_heads  = query_heads;
+                    p.kv_heads = int(config.layer_kv_heads(i));
+                } else {
+                    p.q_heads  = attn ? int(sh.query_head_end - sh.query_head_begin) : 0;
+                    p.kv_heads = attn ? int((sh.query_head_end - sh.query_head_begin) / group) : 0;
+                }
+                p.width    = local_width;
+                WeightId input_norm, post_attention_norm, ffn_norm, post_ffn_norm, layer_scalar;
+                WeightId gate_id, up_id, down_id;
+                std::optional<AttentionWeights> attn_ids;
+                if (rank == 0) {
+                    input_norm          = lw.input_norm;
+                    post_attention_norm = lw.post_attention_norm;
+                    ffn_norm            = lw.ffn_norm;
+                    post_ffn_norm       = lw.post_ffn_norm;
+                    layer_scalar        = lw.layer_scalar;
+                    attn_ids            = lw.attention;
+                    gate_id             = lw.mlp_gate;
+                    up_id               = lw.mlp_up;
+                    down_id             = lw.mlp_down;
+                } else {
+                    const RankLayerWeights& rs = lw.rank_shares.at(rank - 1);
+                    input_norm                  = rs.input_norm;
+                    post_attention_norm         = rs.post_attention_norm;
+                    ffn_norm                    = rs.ffn_norm;
+                    post_ffn_norm               = rs.post_ffn_norm;
+                    layer_scalar                = rs.layer_scalar;
+                    attn_ids                    = rs.attention;
+                    gate_id                     = rs.mlp_gate;
+                    up_id                       = rs.mlp_up;
+                    down_id                     = rs.mlp_down;
+                }
+                if (attn) {
+                    if (!attn_ids) { throw std::logic_error("gemma4: missing rank attention weights"); }
+                    const AttentionWeights& aw = *attn_ids;
+                    p.qkv = aw.value ? matrices(model, {aw.query, aw.key, *aw.value})
+                                     : matrices(model, {aw.query, aw.key});
+                    p.qkv_rows = 0;
+                    for (const Weight& part : p.qkv) { p.qkv_rows += part.n; }
+                    p.output = matrix(model, {aw.output});
+                    p.q_norm = fp32(model, aw.query_norm, p.head_dim);
+                    p.k_norm = fp32(model, aw.key_norm, p.head_dim);
+                }
+                // A rank's gate and up row pieces are not a contiguous [gate; up] region of one
+                // stored parent, so they stay two matrices (gguf_swiglu's two-parent form).
+                p.gate          = ops::prepare_linear_weight(model.input(gate_id)).weight;
+                p.up            = ops::prepare_linear_weight(model.input(up_id)).weight;
+                p.split_gate_up = true;
+                p.down          = matrix(model, {down_id});
+                p.input_norm          = fp32(model, input_norm, hidden);
+                p.post_attention_norm = fp32(model, post_attention_norm, hidden);
+                p.ffn_norm            = fp32(model, ffn_norm, hidden);
+                p.post_ffn_norm       = fp32(model, post_ffn_norm, hidden);
+                p.layer_scalar        = fp32(model, layer_scalar, 1);
+                for (const Weight* m : {&p.gate, &p.up, &p.down}) {
+                    if (!is_gguf(m->qtype)) {
+                        throw std::invalid_argument("Gemma 4 runs GGUF block matrices");
+                    }
+                }
+                if (attn) {
+                    for (const Weight* m : {&p.output}) {
+                        if (!is_gguf(m->qtype)) {
+                            throw std::invalid_argument("Gemma 4 runs GGUF block matrices");
+                        }
+                    }
+                    for (const Weight& m : p.qkv) {
+                        if (!is_gguf(m.qtype)) {
+                            throw std::invalid_argument("Gemma 4 runs GGUF block matrices");
+                        }
+                    }
+                }
+                p.slots       = p.full ? global_slots : ring;
+                p.ring        = p.full ? 0 : ring;
+                p.head_stride = std::int64_t(p.slots) * p.head_dim;
+                p.seq_stride  = p.head_stride * p.kv_heads;
+                if (p.kv_heads > 0) {
+                    if (!kv.quantized()) {
+                        const std::size_t bytes =
+                            std::size_t(p.seq_stride) * options.sequences * sizeof(__half);
+                        if (!p.full) {
+                            p.k = DeviceBuffer(bytes);
+                            p.k.fill(0);
+                            kv_bytes += bytes;
+                        }
+                        p.v = KvArea(std::size_t(options.sequences), p.kv_heads,
+                                     std::size_t(p.head_stride) * sizeof(__half),
+                                     std::size_t(p.head_dim) * sizeof(__half), false, d_id);
+                        kv_bytes += bytes;
+                    } else {
+                        const auto plane = [&](KvPlane format, auto& codes, auto& scales) {
+                            kernels::KvPlaneView view;
+                            view.coding     = format.coding;
+                            view.rotated    = format.rotated;
+                            view.blocks     = p.head_dim / kKvBlockDims;
+                            view.code_row   = std::int64_t(view.blocks) * kv_code_bytes(format.coding);
+                            view.scale_row  = std::int64_t(view.blocks) * kv_scale_bytes(format.coding);
+                            view.code_head  = view.code_row * p.slots;
+                            view.scale_head = view.scale_row * p.slots;
+                            view.code_seq   = view.code_head * p.kv_heads;
+                            view.scale_seq  = view.scale_head * p.kv_heads;
+                            if constexpr (std::is_same_v<std::decay_t<decltype(codes)>, KvArea>) {
+                                codes  = KvArea(std::size_t(options.sequences), p.kv_heads,
+                                                std::size_t(view.code_head),
+                                                std::size_t(view.code_row), false, d_id);
+                                scales = KvArea(std::size_t(options.sequences), p.kv_heads,
+                                                std::size_t(view.scale_head),
+                                                std::size_t(view.scale_row), false, d_id);
+                            } else {
+                                codes  = DeviceBuffer(std::size_t(view.code_seq) * options.sequences);
+                                scales = DeviceBuffer(std::size_t(view.scale_seq) * options.sequences);
+                                codes.fill(0);
+                                scales.fill(0);
+                            }
+                            view.codes  = static_cast<std::uint8_t*>(codes.p);
+                            view.scales = static_cast<std::uint8_t*>(scales.p);
+                            kv_bytes += codes.bytes + scales.bytes;
+                            return view;
+                        };
+                        if (!p.full) { p.kq = plane(kv.key, p.k_codes, p.k_scales); }
+                        p.vq = plane(p.full ? kv.full : kv.value, p.v_codes, p.v_scales);
+                    }
+                    if (!p.full && options.checkpoints) {
+                        for (const auto& [ring_id, bytes] : ring_buffers(p, 0)) {
+                            (void)ring_id;
+                            p.checkpoint.emplace_back(bytes * options.sequences);
+                            kv_bytes += bytes * options.sequences;
+                        }
+                    }
+                    if (!p.full && hold_rows != 0) {
+                        for (const auto& [start, bytes] : ring_buffers(p, 0)) {
+                            (void)start;
+                            const std::size_t rows = bytes / std::size_t(p.ring) * hold_rows *
+                                                     options.sequences;
+                            if (rows != 0) {
+                                p.held.emplace_back(rows);
+                            } else {
+                                p.held.emplace_back();
+                            }
+                            kv_bytes += rows;
+                        }
+                    }
+                }
+                layers.push_back(std::move(p));
+            }
+            {
+                std::size_t staging_est = 0;
+                for (const LayerPlan& p : layers) {
+                    if (p.kv_heads > 0 && !p.full) {
+                        staging_est = std::max(staging_est,
+                            std::size_t(prefill_ring) * p.kv_heads * p.head_dim * sizeof(__half));
+                    }
+                }
+                const LayerPlan* full = nullptr;
+                for (const LayerPlan& p : layers) {
+                    if (!p.full || p.kv_heads == 0) { continue; }
+                    if (full != nullptr && p.head_dim != full->head_dim) {
+                        throw std::invalid_argument(
+                            "Gemma 4: full-attention blocks of different shapes");
+                    }
+                    if (full != nullptr && p.kv_heads != full->kv_heads) {
+                        // The mirrored block has every KV head while the other ranks' blocks are
+                        // split. The shared derived-key/value scratch takes the widest run; each
+                        // layer still indexes it with its own head_stride and kv_heads.
+                        if (!mtp_headsplit_) {
+                            throw std::invalid_argument(
+                                "Gemma 4: full-attention blocks of different shapes");
+                        }
+                        if (p.kv_heads > full->kv_heads) { full = &p; }
+                        continue;
+                    }
+                    full = &p;
+                }
+                if (full != nullptr) {
+                    const std::size_t row = std::size_t(full->head_stride) * sizeof(__half);
+                    const std::size_t position = std::size_t(full->head_dim) * sizeof(__half);
+                    derived_keys = KvArea(1, full->kv_heads, row, position, false, d_id);
+                    kv_bytes += derived_keys.bytes;
+                    if (kv.quantized()) {
+                        full_values = KvArea(1, full->kv_heads, row, position, false, d_id);
+                        kv_bytes += full_values.bytes;
+                    }
+                }
+                if (attn) {
+                    mask_full = KvArea(1, 1,
+                                       std::size_t(options.prefill_chunk) * global_slots * 2,
+                                       std::size_t(options.prefill_chunk) * 2, false, d_id);
+                }
+                if (kv.quantized() && attn) {
+                    std::size_t row_bytes_max = 0;
+                    for (const LayerPlan& p : layers) {
+                        row_bytes_max = std::max(row_bytes_max,
+                                                 std::size_t(p.kv_heads) * p.head_dim * 2);
+                    }
+                    kv_rows_k = DeviceBuffer(row_bytes_max * kKvRows);
+                    kv_rows_v = DeviceBuffer(row_bytes_max * kKvRows);
+                    kv_bytes += 2 * row_bytes_max * kKvRows;
+                }
+                if (staging_est != 0) {
+                    staging_k = DeviceBuffer(staging_est);
+                    staging_v = DeviceBuffer(staging_est);
+                    staging_k.fill(0);
+                    staging_v.fill(0);
+                    kv_bytes += 2 * staging_est;
+                }
+            }
+            const std::size_t rows = staging_rows();
+            d_tokens    = DeviceBuffer(rows * 4);
+            d_positions = DeviceBuffer(rows * 4);
+            d_sequences = DeviceBuffer(rows * 4);
+            d_keys      = DeviceBuffer(rows * 4);
+            d_blocks    = DeviceBuffer(rows * 4);
+            d_unit_rows = DeviceBuffer(rows * 4);
+            d_slots     = DeviceBuffer(rows * 4);
+            d_starts    = DeviceBuffer(rows * 4);
+            h_staging   = std::make_unique<PinnedHostBuffer>(kStagingRegions * rows * 4);
+            staged      = std::make_unique<CudaCompletionEvent>(device.rank(rank));
+            inv_freq_sliding = DeviceBuffer(sliding_freq.size() * 4);
+            inv_freq_sliding.copy_from_host(sliding_freq.data(), sliding_freq.size() * 4);
+            inv_freq_full = DeviceBuffer(full_freq.size() * 4);
+            inv_freq_full.copy_from_host(full_freq.data(), full_freq.size() * 4);
+            rope_full = DeviceBuffer(std::size_t(global_slots) * config.rotary_pairs_full * 8);
+            kernels::rope_table(static_cast<const float*>(inv_freq_full.p),
+                                int(config.rotary_pairs_full), global_slots,
+                                static_cast<float2*>(rope_full.p), stream);
+            const std::size_t ws = plan_workspace();
+            {
+                std::size_t free_bytes = 0, total_bytes = 0;
+                CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
+                if (options.prefill_chunk < kFullChunk &&
+                    ws + launch_reserve() + unbacked() > free_bytes) {
+                    throw InsufficientMemory(
+                        "Gemma 4: the workspace of " + std::to_string(ws >> 20) + " MiB, " +
+                        std::to_string(unbacked() >> 20) +
+                        " MiB for the growing caches and " +
+                        std::to_string(launch_reserve() >> 20) +
+                        " MiB kept free for CUDA graphs and kernel loading need more than the " +
+                        std::to_string(free_bytes >> 20) +
+                        " MiB free after the caches; lower --max-concurrency or --max-context");
+                }
+            }
+            workspace = std::make_unique<WorkspaceArena>(ws);
+            workspace_bytes = std::max(workspace_bytes, ws);
+        };
+        std::size_t building       = 0;
+        std::uint64_t tp_kv_max    = 0;
+        try {
+            for (std::size_t rank = 0; rank < tp_ranks_; ++rank) {
+                building = rank;
+                ScopedDeviceRank guard(device, rank);
+                build_rank(rank);
+                tp_kv_max = std::max(tp_kv_max, kv_bytes);
+                swap_rank_state(rank_states_[rank]);
+            }
+        } catch (...) {
+            // Free every rank's partial allocations on the device that owns them.
+            {
+                DeviceBinding bind(device.rank(building).device);
+                TPRankState empty;
+                swap_rank_state(empty);
+            }
+            for (std::size_t r = 0; r < tp_ranks_; ++r) {
+                DeviceBinding bind(device.rank(r).device);
+                rank_states_[r] = TPRankState{};
+            }
+            device.activate_rank(0);
+            throw;
+        }
+        // Rank 0's state back into the active members.
+        swap_rank_state(rank_states_[0]);
+        active_rank_ = 0;
+        device.activate_rank(0);
+        kv_bytes = tp_kv_max;
+        // Rank 0 only: the head, the assistant, the drafter and the vision events.
+        CUDA_CHECK(cudaStreamCreateWithFlags(&branch_stream, cudaStreamNonBlocking));
+        CUDA_CHECK(cudaEventCreateWithFlags(&branch_fork, cudaEventDisableTiming));
+        CUDA_CHECK(cudaEventCreateWithFlags(&branch_done, cudaEventDisableTiming));
+        if (drafting() || options.dspine) {
+            // The assistant and a DSpine drafter read the target's caches on rank 0, which must
+            // therefore hold every attention head and KV head of the target.
+            bool full_attention = true;
+            for (std::uint32_t i = 0; i < config.num_hidden_layers; ++i) {
+                // Unset: every block must be whole on rank 0, exactly as before. With the flag:
+                // only the two blocks the assistant taps must be whole there.
+                const bool needed = mtp_headsplit_ ? assistant_tapped_layer(config, i) : true;
+                if (needed && layers[i].q_heads != query_heads) { full_attention = false; }
+            }
+            if (!full_attention) {
+                throw std::invalid_argument(
+                    "Gemma 4: the assistant needs the target's full attention on rank 0");
+            }
+        }
+        if (drafting()) { plan_assistant(); }
+        logits_bf16 = DeviceBuffer(std::size_t(vocab) * kMaxLogitRows * 2);
+        kv_fixed    = kv_bytes;
+        kv_backed   = kv_fixed;
+        span_tokens = 0;
+        span_borrow = false;
+        if (options.dspine) { make_spine(); }
+        plan_guess();
+        TensorParallelExchangeOptions exchange_options;
+        const std::size_t max_tokens = std::max<std::uint64_t>(
+            options.prefill_chunk,
+            std::max<std::uint64_t>(ops::kMaximumDecodeRows, gguf::kMaxVectorColumns));
+        exchange_options.slot_bytes = std::size_t(max_tokens) * std::size_t(hidden) * sizeof(float);
+        if (position_tp_) {
+            // publish_whole refuses bytes past a slot. A position-split partial is every query
+            // head's 512 values plus its log-sum-exp, for a decode round or a prompt chunk; size
+            // the slots for both, without paying for it when positions are off.
+            const std::size_t partial_bytes =
+                kernels::position_partial_floats(
+                    query_heads, config.global_head_dim,
+                    int(std::max<std::uint64_t>(max_tokens, ops::kMaximumDecodeRows))) *
+                sizeof(float);
+            exchange_options.slot_bytes = std::max(exchange_options.slot_bytes, partial_bytes);
+        }
+        tp_exchange_ = std::make_unique<TensorParallelExchange>(device, exchange_options);
+        // Events cannot be created while a stream captures, so create the decode fork/join fences
+        // here, each on the device whose stream records it.
+        CUDA_CHECK(cudaEventCreateWithFlags(&tp_fork_, cudaEventDisableTiming));
+        tp_join_.resize(tp_ranks_, nullptr);
+        for (std::size_t r = 1; r < tp_ranks_; ++r) {
+            DeviceBinding bind(device.rank(r).device);
+            CUDA_CHECK(cudaEventCreateWithFlags(&tp_join_[r], cudaEventDisableTiming));
+        }
+    }
 
     void plan_assistant() {
         const AssistantConfig& ac = *model.assistant_config();
@@ -1349,18 +2007,31 @@ struct Executor::Impl {
         for (const LayerPlan& p : layers) {
             qkv_rows = std::max<std::size_t>(qkv_rows, p.qkv_rows);
             q_floats = std::max<std::size_t>(q_floats, std::size_t(query_heads) * p.head_dim);
-            std::vector<const Weight*> products{&p.output, &p.down};
+            std::vector<const Weight*> products{&p.down};
+            if (p.q_heads > 0) { products.push_back(&p.output); }
             for (const Weight& part : p.qkv) { products.push_back(&part); }
             for (const Weight* m : products) {
                 const ops::detail::GgufShape shape{m->qtype, m->n, m->k};
                 gguf_scratch = std::max(gguf_scratch, ops::detail::gguf_project_workspace_bytes(
                                                           {&shape, 1}, 1, int(t)));
             }
-            const ops::detail::GgufShape gu{p.gate_up.qtype, p.gate_up.n, p.gate_up.k};
-            gguf_scratch = std::max(gguf_scratch,
-                                    ops::detail::gguf_swiglu_workspace_bytes(gu, nullptr, 1, 8));
-            gguf_scratch = std::max(gguf_scratch, ops::detail::gguf_project_workspace_bytes(
-                                                      {&gu, 1}, 1, int(t)));
+            if (p.split_gate_up) {
+                const ops::detail::GgufShape gs{p.gate.qtype, p.gate.n, p.gate.k};
+                const ops::detail::GgufShape us{p.up.qtype, p.up.n, p.up.k};
+                const std::array<ops::detail::GgufShape, 2> gus{gs, us};
+                gguf_scratch = std::max(
+                    gguf_scratch,
+                    ops::detail::gguf_swiglu_workspace_bytes(gs, &us, 1, 8));
+                gguf_scratch = std::max(
+                    gguf_scratch, ops::detail::gguf_project_workspace_bytes(gus, 1, int(t)));
+            } else {
+                const ops::detail::GgufShape gu{p.gate_up.qtype, p.gate_up.n, p.gate_up.k};
+                gguf_scratch = std::max(
+                    gguf_scratch,
+                    ops::detail::gguf_swiglu_workspace_bytes(gu, nullptr, 1, 8));
+                gguf_scratch = std::max(gguf_scratch, ops::detail::gguf_project_workspace_bytes(
+                                                          {&gu, 1}, 1, int(t)));
+            }
         }
         const ops::detail::GgufShape hs{head.qtype, std::min<int>(head.n, vocab), head.k};
         gguf_scratch = std::max(gguf_scratch,
@@ -1381,7 +2052,14 @@ struct Executor::Impl {
         add(t * std::size_t(prefill_ring) * 2); // sliding-window mask
         add(t * 2 * 4);                          // its attention windows
         add(t * 2 * 4);                          // the full-attention mask's windows
-        add(gguf::flash_attention_workspace_bytes(512, query_heads, 1, int(t)));
+        if (position_tp_) {
+            add(t * std::size_t(query_heads) * 4); // prompt LSE partial
+            add(t * std::size_t(global_slots) * 2); // this rank's paged full mask
+            add(gguf::flash_attention_lse_workspace_bytes(
+                512, query_heads, int(config.num_global_key_value_heads), int(t)));
+        } else {
+            add(gguf::flash_attention_workspace_bytes(512, query_heads, 1, int(t)));
+        }
         add(gguf::flash_attention_workspace_bytes(256, query_heads, 1, int(t)));
         add(std::size_t(kHeadRows) * vocab * 4); // head FP32 plane
         add(kHeadRows * h * 2);
@@ -1682,6 +2360,33 @@ struct Executor::Impl {
                              x.base, t, o, stream);
     }
 
+    // A matrix product's FP32 result [t][w.n], token-major (dense tensor parallelism's partials).
+    void project_fp32(const Tensor& x, const Weight& w, float* out, int t) {
+        ops::detail::GgufProduct product;
+        product.weight   = &w;
+        product.f32      = out;
+        product.f32_rows = w.n;
+        ops::detail::gguf_project(x, {&product, 1}, *workspace, stream);
+    }
+
+    // The same product straight into a BF16 plane: a position-split rank projects the whole
+    // attention output itself instead of publishing a partial for an all-reduce.
+    void project_bf16(const Tensor& x, const Weight& w, __nv_bfloat16* out, int t) {
+        Tensor dst(out, DType::BF16, {w.n, t});
+        ops::detail::GgufProduct product;
+        product.weight = &w;
+        product.out    = &dst;
+        ops::detail::gguf_project(x, {&product, 1}, *workspace, stream);
+    }
+
+    void project_q8_fp32(const Q8Act& x, const Weight& w, int t, float* out) {
+        gguf::VectorOutput o;
+        o.f32           = out;
+        o.column_stride = w.n;
+        gguf::vector_product(ops::detail::gguf_type(w.qtype), w.qdata, row_bytes(w), w.n, w.k,
+                             x.base, t, o, stream);
+    }
+
     // A block's Q, K (and V) rows from q8_1 inputs, part by part when they are not one parent
     // (the parts of one block type and row size in one launch).
     void project_qkv_q8(const Q8Act& x, const LayerPlan& p, int t, Tensor& out) {
@@ -1718,48 +2423,63 @@ struct Executor::Impl {
                std::span<const std::int32_t> c, std::span<const std::int32_t> d = {},
                std::span<const std::int32_t> e = {}, std::span<const std::int32_t> f = {},
                std::span<const std::int32_t> g = {}, std::span<const std::int32_t> k = {}) {
-        staged->synchronize();
-        auto* host = static_cast<std::int32_t*>(h_staging->data());
         const std::size_t rows = staging_rows();
         if (e.size() > rows || f.size() > rows || g.size() > rows || k.size() > rows) {
             throw std::invalid_argument("gemma4 executor: staging overflow");
         }
-        std::copy(g.begin(), g.end(), host + 6 * rows);
-        std::copy(k.begin(), k.end(), host + 7 * rows);
-        if (!g.empty()) {
-            CUDA_CHECK(cudaMemcpyAsync(d_slots.p, host + 6 * rows, g.size() * 4,
+        const auto issue = [&] {
+            auto* host = static_cast<std::int32_t*>(h_staging->data());
+            std::copy(g.begin(), g.end(), host + 6 * rows);
+            std::copy(k.begin(), k.end(), host + 7 * rows);
+            if (!g.empty()) {
+                CUDA_CHECK(cudaMemcpyAsync(d_slots.p, host + 6 * rows, g.size() * 4,
+                                           cudaMemcpyHostToDevice, stream));
+            }
+            if (!k.empty()) {
+                CUDA_CHECK(cudaMemcpyAsync(d_starts.p, host + 7 * rows, k.size() * 4,
+                                           cudaMemcpyHostToDevice, stream));
+            }
+            std::copy(a.begin(), a.end(), host);
+            std::copy(b.begin(), b.end(), host + rows);
+            std::copy(c.begin(), c.end(), host + 2 * rows);
+            std::copy(d.begin(), d.end(), host + 3 * rows);
+            std::copy(e.begin(), e.end(), host + 4 * rows);
+            std::copy(f.begin(), f.end(), host + 5 * rows);
+            if (!e.empty()) {
+                CUDA_CHECK(cudaMemcpyAsync(d_blocks.p, host + 4 * rows, e.size() * 4,
+                                           cudaMemcpyHostToDevice, stream));
+            }
+            if (!f.empty()) {
+                CUDA_CHECK(cudaMemcpyAsync(d_unit_rows.p, host + 5 * rows, f.size() * 4,
+                                           cudaMemcpyHostToDevice, stream));
+            }
+            CUDA_CHECK(cudaMemcpyAsync(d_tokens.p, host, a.size() * 4, cudaMemcpyHostToDevice,
+                                       stream));
+            CUDA_CHECK(cudaMemcpyAsync(d_positions.p, host + rows, b.size() * 4,
                                        cudaMemcpyHostToDevice, stream));
+            if (!c.empty()) {
+                CUDA_CHECK(cudaMemcpyAsync(d_sequences.p, host + 2 * rows, c.size() * 4,
+                                           cudaMemcpyHostToDevice, stream));
+            }
+            if (!d.empty()) {
+                CUDA_CHECK(cudaMemcpyAsync(d_keys.p, host + 3 * rows, d.size() * 4,
+                                           cudaMemcpyHostToDevice, stream));
+            }
+        };
+        if (!tp_) {
+            staged->synchronize();
+            issue();
+            staged->record(stream);
+            return;
         }
-        if (!k.empty()) {
-            CUDA_CHECK(cudaMemcpyAsync(d_starts.p, host + 7 * rows, k.size() * 4,
-                                       cudaMemcpyHostToDevice, stream));
+        // Every rank gets its own copy of the control tensors; no pinned buffer is reused until
+        // every rank's previous copies are done.
+        device.synchronize();
+        for (std::size_t r = 0; r < tp_ranks_; ++r) {
+            enter_rank(r);
+            issue();
         }
-        std::copy(a.begin(), a.end(), host);
-        std::copy(b.begin(), b.end(), host + rows);
-        std::copy(c.begin(), c.end(), host + 2 * rows);
-        std::copy(d.begin(), d.end(), host + 3 * rows);
-        std::copy(e.begin(), e.end(), host + 4 * rows);
-        std::copy(f.begin(), f.end(), host + 5 * rows);
-        if (!e.empty()) {
-            CUDA_CHECK(cudaMemcpyAsync(d_blocks.p, host + 4 * rows, e.size() * 4,
-                                       cudaMemcpyHostToDevice, stream));
-        }
-        if (!f.empty()) {
-            CUDA_CHECK(cudaMemcpyAsync(d_unit_rows.p, host + 5 * rows, f.size() * 4,
-                                       cudaMemcpyHostToDevice, stream));
-        }
-        CUDA_CHECK(cudaMemcpyAsync(d_tokens.p, host, a.size() * 4, cudaMemcpyHostToDevice, stream));
-        CUDA_CHECK(cudaMemcpyAsync(d_positions.p, host + rows, b.size() * 4,
-                                   cudaMemcpyHostToDevice, stream));
-        if (!c.empty()) {
-            CUDA_CHECK(cudaMemcpyAsync(d_sequences.p, host + 2 * rows, c.size() * 4,
-                                       cudaMemcpyHostToDevice, stream));
-        }
-        if (!d.empty()) {
-            CUDA_CHECK(cudaMemcpyAsync(d_keys.p, host + 3 * rows, d.size() * 4,
-                                       cudaMemcpyHostToDevice, stream));
-        }
-        staged->record(stream);
+        enter_rank(0);
     }
 
     // The embeddings of `tokens` ids (the staged tokens by default), scaled, into FP32 h [T][H].
@@ -2456,6 +3176,9 @@ struct Executor::Impl {
         auto* q = static_cast<float*>(workspace->alloc_bytes(std::size_t(t) * q_floats * 4).data);
         const std::int64_t stage_stride = std::int64_t(prefill_ring) * p.head_dim;
         const bool quantized            = kv.quantized();
+        // The opt-in dequant route covers the full D512 blocks of rk4v4 only; branching rewrites
+        // positions through `turns`, which the in-kernel derived-key path does not carry.
+        const bool dequant_full = prompt_fa_rk4v4 && p.full && quantized && !branching;
         // A quantized full block's chunk values land in F16 first (full_values, linear).
         __half* full_v = quantized ? static_cast<__half*>(full_values.p) : static_cast<__half*>(p.v.p);
         const bool kv_only_block =
@@ -2558,7 +3281,7 @@ struct Executor::Impl {
                     store.write_back = !p.full;
                     kernels::kv_store(store, stream);
                 }
-                if (p.full && !kv_only_block) {
+                if (p.full && !kv_only_block && !dequant_full) {
                     kernels::KvLoadArgs load;
                     load.src             = p.vq;
                     load.sequence        = int(pc.sequence);
@@ -2571,7 +3294,7 @@ struct Executor::Impl {
                 }
             }
             if (kv_only_block) { continue; }
-            if (p.full) {
+            if (p.full && !dequant_full) {
                 kernels::derive_keys(
                     full_v + (quantized ? 0 : seq_offset), p.head_stride, p.kv_heads,
                     p.head_dim, first + pc.t, p.k_norm,
@@ -2599,6 +3322,20 @@ struct Executor::Impl {
             fa.windows = (p.full ? windows.full : windows.ring) + 2 * std::size_t(pc.row);
             fa.out             = attn + std::int64_t(pc.row) * q_floats;
             fa.scale           = 1.0f;
+            if (dequant_full) {
+                fa.kv_codes       = p.vq.codes;
+                fa.kv_scales      = p.vq.scales;
+                fa.kv_code_row    = p.vq.code_row;
+                fa.kv_code_head   = p.vq.code_head;
+                fa.kv_code_seq    = p.vq.code_seq;
+                fa.kv_scale_row   = p.vq.scale_row;
+                fa.kv_scale_head  = p.vq.scale_head;
+                fa.kv_scale_seq   = p.vq.scale_seq;
+                fa.kv_sequence    = int(pc.sequence);
+                fa.kv_k_norm      = p.k_norm;
+                fa.kv_rope        = static_cast<const float2*>(rope_full.p);
+                fa.kv_rope_pairs  = int(config.rotary_pairs_full);
+            }
             gguf::flash_attention(fa, fa_space, fa_bytes, stream);
             if (!p.full && !quantized && !branching) {
                 kernels::RingCopyArgs back = keep;
@@ -2629,6 +3366,547 @@ struct Executor::Impl {
                    q8 ? &xq : nullptr);
         spine_tap(li, h, spine_row, t, spine_row);
         return true;
+    }
+
+    // ---- Dense tensor parallelism: a layer over every rank -------------------------------------
+
+    // The rest of block `li` after its attention output partials have been added into `out_buf`
+    // (BF16, replicated): each rank's attention residual and dense FFN partial, the FFN all-reduce
+    // into `out_buf` again, and the combine and next normalized rows. Layer scopes on every rank
+    // are open around this call.
+    void tp_tail(std::size_t li, int t, bool q8, const std::vector<float*>& h,
+                 const std::vector<__nv_bfloat16*>& out_buf,
+                 const std::vector<__nv_bfloat16*>& next_out,
+                 const std::vector<kernels::Q8Rows>& next_q, int spine_row) {
+        const bool last                 = li + 1 == layers.size();
+        const std::size_t values        = std::size_t(t) * hidden;
+        const std::size_t partial_bytes = values * sizeof(float);
+        const std::size_t ffn_slot      = tp_slot_;
+        tp_slot_ ^= 1;
+        for (std::size_t r = 0; r < tp_ranks_; ++r) {
+            enter_rank(r);
+            auto phase_scope = workspace->scope();
+            const LayerPlan& p = layers[li];
+            Tensor mlp_in      = workspace->alloc(DType::BF16, {hidden, t});
+            Q8Act mlp_q;
+            kernels::AttnResidualArgs residual;
+            residual.h        = h[r];
+            residual.o        = out_buf[r];
+            residual.w_post   = p.post_attention_norm;
+            residual.hidden   = hidden;
+            residual.tokens   = t;
+            residual.eps      = eps;
+            residual.ffn_norm = p.ffn_norm;
+            // The two-parent SwiGLU/GeGLU reads BF16 rows; with q8 rows keep their q8_1 form too
+            // so its products read the exact activation attn_residual quantized.
+            residual.mlp_in = static_cast<__nv_bfloat16*>(mlp_in.data);
+            if (q8) {
+                mlp_q          = alloc_q8(hidden, t);
+                residual.mlp_q = mlp_q.rows;
+            }
+            kernels::attn_residual(residual, stream);
+            const int width = p.width;
+            Tensor middle   = workspace->alloc(DType::BF16, {width, t});
+            ops::detail::gguf_swiglu(mlp_in, p.gate, &p.up, middle, *workspace, stream,
+                                     gguf::GateActivation::GeluTanh,
+                                     q8 ? mlp_q.base : nullptr);
+            project_fp32(middle, p.down, tp_exchange_->partial(r, ffn_slot), t);
+            tp_exchange_->publish(r, ffn_slot, partial_bytes, out_buf[r], stream,
+                                  TensorParallelSum::StoreBf16);
+        }
+        for (std::size_t r = 0; r < tp_ranks_; ++r) {
+            enter_rank(r);
+            tp_exchange_->reduce(r, ffn_slot, out_buf[r], std::int64_t(values), tp_ranks_, stream,
+                                 TensorParallelSum::StoreBf16);
+        }
+        for (std::size_t r = 0; r < tp_ranks_; ++r) {
+            enter_rank(r);
+            tp_exchange_->complete(r, ffn_slot, out_buf[r], std::int64_t(values), stream,
+                                   TensorParallelSum::StoreBf16);
+        }
+        for (std::size_t r = 0; r < tp_ranks_; ++r) {
+            enter_rank(r);
+            const LayerPlan& p = layers[li];
+            kernels::FfnCombineArgs combine;
+            combine.h         = h[r];
+            combine.hidden    = hidden;
+            combine.tokens    = t;
+            combine.eps       = eps;
+            combine.dense     = out_buf[r];
+            combine.w_post    = p.post_ffn_norm;
+            combine.scalar    = p.layer_scalar;
+            combine.next_norm = last ? (r == 0 ? final_norm : nullptr)
+                                     : layers[li + 1].input_norm;
+            combine.next_out  = next_out[r];
+            combine.next_q    = next_q[r];
+            kernels::ffn_combine(combine, stream);
+            if (r == 0) { spine_tap(li, h[r], spine_row, t, spine_row); }
+        }
+    }
+
+    bool run_block_tp(std::size_t li, std::span<const PassPiece> pieces, int t,
+                      const std::vector<float*>& h, const std::vector<Tensor>& x,
+                      std::vector<Q8Act>& xq, bool q8, const std::vector<__half*>& mask_ring,
+                      const std::vector<__half*>& mask_full_p,
+                      const std::vector<Windows>& windows, int widest,
+                      const std::vector<__nv_bfloat16*>& next_out,
+                      const std::vector<kernels::Q8Rows>& next_q, bool kv_only, bool branching,
+                      bool several, int spine_row) {
+        const int window             = int(config.sliding_window);
+        const std::size_t values     = std::size_t(t) * hidden;
+        const std::size_t partial_b  = values * sizeof(float);
+        const bool last              = li + 1 == layers.size();
+        const bool kv_only_block =
+            kv_only && config.full_attention.at(li) && last && !spine_taps_last();
+        std::vector<WorkspaceArena::Scope> layer_scopes;
+        layer_scopes.reserve(tp_ranks_);
+        std::vector<__nv_bfloat16*> out_buf(tp_ranks_, nullptr);
+        for (std::size_t r = 0; r < tp_ranks_; ++r) {
+            enter_rank(r);
+            layer_scopes.emplace_back(workspace->scope());
+            out_buf[r] = static_cast<__nv_bfloat16*>(
+                workspace->alloc_bytes(std::size_t(t) * hidden * 2).data);
+        }
+        std::size_t attn_contributors = 0;
+        for (std::size_t r = 0; r < tp_ranks_; ++r) {
+            enter_rank(r);
+            if (attn_publishes(r, li, layers[li].q_heads)) { ++attn_contributors; }
+        }
+        const std::size_t attn_slot = tp_slot_;
+        if (!kv_only_block) { tp_slot_ ^= 1; }
+        for (std::size_t r = 0; r < tp_ranks_; ++r) {
+            enter_rank(r);
+            const LayerPlan& p = layers[li];
+            const bool has     = attn_publishes(r, li, p.q_heads);
+            if (has) {
+                auto phase_scope     = workspace->scope();
+                const std::int32_t* d_pos = static_cast<const std::int32_t*>(d_positions.p);
+                const int q_floats   = p.q_heads * p.head_dim;
+                const bool quantized = kv.quantized();
+                // The opt-in dequant route covers the full D512 blocks of rk4v4 only; branching
+                // rewrites positions through `turns`, which the in-kernel derived-key path does not
+                // carry. This rank's KV plane holds its own shard (head split) or a replica filtered
+                // by its paged mask (position split), so the same route applies as in run_block().
+                const bool dequant_full = prompt_fa_rk4v4 && p.full && quantized && !branching;
+                __half* full_v = quantized ? static_cast<__half*>(full_values.p)
+                                           : static_cast<__half*>(p.v.p);
+                float* attn    = nullptr;
+                float* lse     = nullptr;
+                void* fa_space = nullptr;
+                std::size_t fa_bytes = 0;
+                if (!kv_only_block) {
+                    attn = static_cast<float*>(
+                        workspace->alloc_bytes(std::size_t(t) * q_floats * 4).data);
+                    if (position_tp_ && p.full) {
+                        lse = static_cast<float*>(
+                            workspace->alloc_bytes(std::size_t(t) * p.q_heads * 4).data);
+                    }
+                    fa_bytes = position_tp_ && p.full
+                                   ? gguf::flash_attention_lse_workspace_bytes(
+                                         p.head_dim, p.q_heads, p.kv_heads, t)
+                                   : gguf::flash_attention_workspace_bytes(
+                                         p.head_dim, p.q_heads, p.kv_heads, widest);
+                    fa_space = workspace->alloc_bytes(fa_bytes).data;
+                }
+                Tensor qkv = workspace->alloc(DType::BF16, {p.qkv_rows, t});
+                if (q8) {
+                    project_qkv_q8(xq[r], p, t, qkv);
+                } else {
+                    project_qkv(x[r], p, qkv);
+                }
+                auto* q = static_cast<float*>(
+                    workspace->alloc_bytes(std::size_t(t) * q_floats * 4).data);
+                const std::int64_t stage_stride = std::int64_t(prefill_ring) * p.head_dim;
+                for (const PassPiece& pc : pieces) {
+                    const int first = int(pc.first);
+                    kernels::QkvArgs qa;
+                    qa.qkv = static_cast<const __nv_bfloat16*>(qkv.data) +
+                             std::int64_t(pc.row) * p.qkv_rows;
+                    qa.tokens      = pc.t;
+                    qa.query_heads = p.q_heads;
+                    qa.kv_heads    = p.kv_heads;
+                    qa.head_dim    = p.head_dim;
+                    qa.has_v       = !p.full;
+                    qa.q_norm      = p.q_norm;
+                    qa.k_norm      = p.k_norm;
+                    qa.eps         = eps;
+                    qa.positions   = d_pos + pc.row;
+                    qa.inv_freq =
+                        static_cast<const float*>(p.full ? inv_freq_full.p : inv_freq_sliding.p);
+                    qa.q_scale = p.full ? full_query_scale : 1.0f;
+                    qa.q_out   = q + std::int64_t(pc.row) * q_floats;
+                    qa.slots   = branching ? static_cast<const std::int32_t*>(d_slots.p) : nullptr;
+                    const std::int64_t seq_offset = std::int64_t(pc.sequence) * p.seq_stride;
+                    kernels::RingCopyArgs keep;
+                    keep.kv_heads = p.kv_heads;
+                    keep.head_dim = p.head_dim;
+                    if (!p.full && quantized) {
+                        for (const auto& [plane, dst] :
+                             {std::pair{&p.kq, &staging_k}, std::pair{&p.vq, &staging_v}}) {
+                            kernels::KvLoadArgs load;
+                            load.src             = *plane;
+                            load.src_ring        = p.ring;
+                            load.sequence        = int(pc.sequence);
+                            load.begin           = std::max(0, first - window);
+                            load.end             = first;
+                            load.heads           = p.kv_heads;
+                            load.dst             = static_cast<__half*>(dst->p);
+                            load.dst_head_stride = stage_stride;
+                            load.dst_ring        = prefill_ring;
+                            kernels::kv_load(load, stream);
+                        }
+                    } else if (!p.full) {
+                        keep.src_k = static_cast<const __half*>(p.k.p) + seq_offset;
+                        keep.src_v = static_cast<const __half*>(p.v.p) + seq_offset;
+                        keep.dst_k = static_cast<__half*>(staging_k.p);
+                        keep.dst_v = static_cast<__half*>(staging_v.p);
+                        keep.src_head_stride = p.head_stride;
+                        keep.dst_head_stride = stage_stride;
+                        keep.src_ring        = p.ring;
+                        keep.dst_ring        = prefill_ring;
+                        keep.begin           = std::max(0, first - window);
+                        keep.end             = first;
+                        kernels::ring_copy(keep, stream);
+                    }
+                    qa.k_cache     = p.full ? nullptr : static_cast<__half*>(staging_k.p);
+                    qa.v_cache     = p.full ? full_v : static_cast<__half*>(staging_v.p);
+                    qa.seq_stride  = p.full && !quantized ? p.seq_stride : 0;
+                    qa.head_stride = p.full ? p.head_stride : stage_stride;
+                    qa.sequence    = p.full && !quantized ? int(pc.sequence) : 0;
+                    qa.ring        = p.full ? 0 : prefill_ring;
+                    kernels::qkv_post(qa, stream);
+                    if (quantized) {
+                        for (const auto& [plane, src] :
+                             {std::pair{&p.kq, &staging_k}, std::pair{&p.vq, &staging_v}}) {
+                            if (p.full && plane == &p.kq) { continue; }
+                            kernels::KvStoreArgs store;
+                            store.src             = p.full ? full_v : static_cast<__half*>(src->p);
+                            store.src_head_stride = p.full ? p.head_stride : stage_stride;
+                            store.src_ring        = p.full ? global_slots : prefill_ring;
+                            store.positions = branching
+                                                  ? static_cast<const std::int32_t*>(d_slots.p)
+                                                  : d_pos + pc.row;
+                            store.sequence  = int(pc.sequence);
+                            store.rows      = pc.t;
+                            store.heads     = p.kv_heads;
+                            store.dst       = *plane;
+                            store.dst_ring  = p.ring;
+                            store.store_from = p.full      ? 0
+                                               : branching ? std::numeric_limits<int>::max()
+                                                           : first + pc.t - p.ring;
+                            store.write_back = !p.full;
+                            kernels::kv_store(store, stream);
+                        }
+                        if (p.full && !kv_only_block && !dequant_full) {
+                            kernels::KvLoadArgs load;
+                            load.src             = p.vq;
+                            load.sequence        = int(pc.sequence);
+                            load.begin           = 0;
+                            load.end             = first + pc.t;
+                            load.heads           = p.kv_heads;
+                            load.dst             = full_v;
+                            load.dst_head_stride = p.head_stride;
+                            kernels::kv_load(load, stream);
+                        }
+                    }
+                    if (kv_only_block) { continue; }
+                    if (p.full && !dequant_full) {
+                        kernels::derive_keys(
+                            full_v + (quantized ? 0 : seq_offset), p.head_stride, p.kv_heads,
+                            p.head_dim, first + pc.t, p.k_norm,
+                            static_cast<const float2*>(rope_full.p), int(config.rotary_pairs_full),
+                            static_cast<__half*>(derived_keys.p), stream,
+                            branching ? static_cast<const std::int32_t*>(d_positions.p) : nullptr,
+                            first);
+                    }
+                    gguf::FlashAttentionArgs fa;
+                    fa.head_dim       = p.head_dim;
+                    fa.query_heads    = p.q_heads;
+                    fa.kv_heads       = p.kv_heads;
+                    fa.tokens         = pc.t;
+                    fa.q              = q + std::int64_t(pc.row) * q_floats;
+                    fa.q_token_stride = q_floats;
+                    fa.k = p.full ? static_cast<const __half*>(derived_keys.p)
+                                  : static_cast<const __half*>(staging_k.p);
+                    fa.v = p.full ? full_v + (quantized ? 0 : seq_offset)
+                                  : static_cast<const __half*>(staging_v.p);
+                    fa.row_bytes  = std::int64_t(p.head_dim) * 2;
+                    fa.head_bytes = (p.full ? p.head_stride : stage_stride) * 2;
+                    fa.slots      = p.full ? pc.full_slots : prefill_ring;
+                    fa.mask       = p.full ? mask_full_p[r] + pc.mask_at
+                                           : mask_ring[r] + std::size_t(pc.row) * prefill_ring;
+                    fa.mask_row_halves = fa.slots;
+                    // Each rank has its own paged mask; the prompt partial runs the full key
+                    // range (the page filter is in the mask), so no window is needed.
+                    fa.windows = position_tp_ && p.full
+                                     ? nullptr
+                                     : (p.full ? windows[r].full : windows[r].ring) +
+                                           2 * std::size_t(pc.row);
+                    fa.out        = attn + std::int64_t(pc.row) * q_floats;
+                    fa.scale      = 1.0f;
+                    if (position_tp_ && p.full) { fa.lse = lse + std::size_t(pc.row) * p.q_heads; }
+                    if (dequant_full) {
+                        fa.kv_codes       = p.vq.codes;
+                        fa.kv_scales      = p.vq.scales;
+                        fa.kv_code_row    = p.vq.code_row;
+                        fa.kv_code_head   = p.vq.code_head;
+                        fa.kv_code_seq    = p.vq.code_seq;
+                        fa.kv_scale_row   = p.vq.scale_row;
+                        fa.kv_scale_head  = p.vq.scale_head;
+                        fa.kv_scale_seq   = p.vq.scale_seq;
+                        fa.kv_sequence    = int(pc.sequence);
+                        fa.kv_k_norm      = p.k_norm;
+                        fa.kv_rope        = static_cast<const float2*>(rope_full.p);
+                        fa.kv_rope_pairs  = int(config.rotary_pairs_full);
+                    }
+                    gguf::flash_attention(fa, fa_space, fa_bytes, stream);
+                    if (!p.full && !quantized && !branching) {
+                        kernels::RingCopyArgs back = keep;
+                        std::swap(back.src_head_stride, back.dst_head_stride);
+                        std::swap(back.src_ring, back.dst_ring);
+                        back.src_k = static_cast<const __half*>(staging_k.p);
+                        back.src_v = static_cast<const __half*>(staging_v.p);
+                        back.dst_k = static_cast<__half*>(p.k.p) + seq_offset;
+                        back.dst_v = static_cast<__half*>(p.v.p) + seq_offset;
+                        back.begin = std::max(0, first + pc.t - window);
+                        back.end   = first + pc.t;
+                        kernels::ring_copy(back, stream);
+                    }
+                }
+                if (!kv_only_block) {
+                    if (position_tp_ && p.full) {
+                        // Partial over this rank's pages: normalized values + LSE into the
+                        // exchange slot; the merge follows once every rank has published.
+                        float* ex_partial = tp_exchange_->partial(r, attn_slot);
+                        kernels::position_flash_export(attn, lse, ex_partial, p.q_heads,
+                                                       p.head_dim, t, t, 0, stream);
+                        tp_exchange_->publish_whole(
+                            r, attn_slot,
+                            kernels::position_partial_floats(p.q_heads, p.head_dim, t) *
+                                sizeof(float),
+                            stream);
+                    } else {
+                        Tensor attn_bf16 = workspace->alloc(DType::BF16, {q_floats, t});
+                        kernels::f32_to_bf16(attn, static_cast<__nv_bfloat16*>(attn_bf16.data),
+                                             std::int64_t(t) * q_floats, stream);
+                        if (position_tp_) {
+                            // Sliding-window blocks are un-split: every rank has all their keys
+                            // and heads and projects its own complete result.
+                            project_bf16(attn_bf16, p.output, out_buf[r], t);
+                        } else {
+                            project_fp32(attn_bf16, p.output, tp_exchange_->partial(r, attn_slot),
+                                         t);
+                        }
+                    }
+                }
+            }
+            if (!kv_only_block && !position_tp_) {
+                tp_exchange_->publish(r, attn_slot, has ? partial_b : 0, out_buf[r], stream,
+                                      TensorParallelSum::StoreBf16);
+            }
+        }
+        if (kv_only_block) {
+            layer_scopes.clear();
+            return false;
+        }
+        if (position_tp_ && layers[li].full && layers[li].q_heads > 0) {
+            // All ranks have published their paged LSE partials; gather them with the same
+            // publish-all-then-gather order as decode and project the merged output per rank.
+            const LayerPlan& p = layers[li];
+            const std::size_t partial_bytes =
+                kernels::position_partial_floats(p.q_heads, p.head_dim, t) * sizeof(float);
+            for (std::size_t r = 0; r < tp_ranks_; ++r) {
+                enter_rank(r);
+                std::vector<const float*> parts(tp_ranks_, nullptr);
+                tp_exchange_->gather(r, attn_slot, partial_bytes, parts, stream);
+                Tensor merged = workspace->alloc(DType::BF16, {p.q_heads * p.head_dim, t});
+                kernels::merge_position_partials(parts.data(), int(tp_ranks_), p.q_heads, t, 0,
+                                                 p.q_heads,
+                                                 static_cast<__nv_bfloat16*>(merged.data), stream);
+                project_bf16(merged, p.output, out_buf[r], t);
+            }
+        }
+        if (!position_tp_) {
+            for (std::size_t r = 0; r < tp_ranks_; ++r) {
+                enter_rank(r);
+                tp_exchange_->reduce(r, attn_slot, out_buf[r], std::int64_t(values),
+                                     attn_contributors, stream, TensorParallelSum::StoreBf16);
+            }
+            for (std::size_t r = 0; r < tp_ranks_; ++r) {
+                enter_rank(r);
+                tp_exchange_->complete(r, attn_slot, out_buf[r], std::int64_t(values), stream,
+                                       TensorParallelSum::StoreBf16);
+            }
+        }
+        tp_tail(li, t, q8, h, out_buf, next_out, next_q, spine_row);
+        layer_scopes.clear();
+        return true;
+    }
+
+    void pass_tp_body(std::vector<PassPiece>& pieces, int t, bool branching, bool several,
+                      bool kv_only, std::span<const ChunkMedia> media,
+                      std::span<const std::uint32_t> branches) {
+        const int window         = int(config.sliding_window);
+        const bool bidirectional = !media.empty() && model.vision_config()->bidirectional_attention;
+        const bool q8            = t <= gguf::kMaxVectorColumns;
+        const int spine_row =
+            !spine || branching ? t : t - std::min(t, int(spine->window()));
+        for (PassPiece& pc : pieces) {
+            pc.full_slots = int(round_up(pc.first + std::uint32_t(pc.t), 256));
+        }
+        std::size_t mask_at = 0;
+        int widest          = 0;
+        for (PassPiece& pc : pieces) {
+            pc.mask_at = mask_at;
+            mask_at += std::size_t(pc.t) * std::size_t(pc.full_slots);
+            widest = std::max(widest, pc.t);
+        }
+        std::vector<WorkspaceArena::Scope> pass_scopes;
+        pass_scopes.reserve(tp_ranks_);
+        std::vector<float*> h(tp_ranks_, nullptr);
+        std::vector<Tensor> x(tp_ranks_);
+        std::vector<Q8Act> xq(tp_ranks_);
+        std::vector<__half*> mask_ring(tp_ranks_, nullptr);
+        std::vector<__half*> mask_full_p(tp_ranks_, nullptr);
+        std::vector<Windows> windows(tp_ranks_);
+        for (std::size_t r = 0; r < tp_ranks_; ++r) {
+            enter_rank(r);
+            workspace->reset();
+            pass_scopes.emplace_back(workspace->scope());
+            h[r] = static_cast<float*>(workspace->alloc_bytes(std::size_t(t) * hidden * 4).data);
+            x[r] = workspace->alloc(DType::BF16, {hidden, t});
+            if (q8) { xq[r] = alloc_q8(hidden, t); }
+            if (layers.front().q_heads > 0) {
+                mask_ring[r] =
+                    static_cast<__half*>(workspace->alloc_bytes(std::size_t(t) * prefill_ring * 2).data);
+                // Each rank's paged mask differs; they run on different streams, so they cannot
+                // share one buffer. Without positions every rank uses the original shared mask.
+                mask_full_p[r] = position_tp_ && mask_at > 0
+                                     ? static_cast<__half*>(workspace->alloc_bytes(mask_at * 2).data)
+                                     : static_cast<__half*>(mask_full.p);
+                for (PassPiece& pc : pieces) {
+                    kernels::build_mask(
+                        mask_ring[r] + std::size_t(pc.row) * prefill_ring, pc.t, prefill_ring,
+                        int(pc.first), prefill_ring, window, stream,
+                        bidirectional ? static_cast<const std::int32_t*>(d_blocks.p) : nullptr,
+                        branching ? static_cast<const std::int32_t*>(d_starts.p) : nullptr);
+                    kernels::build_mask(mask_full_p[r] + pc.mask_at, pc.t, pc.full_slots,
+                                        int(pc.first), 0, 0, stream, nullptr,
+                                        branching ? static_cast<const std::int32_t*>(d_starts.p)
+                                                  : nullptr,
+                                        position_tp_ ? int(tp_ranks_) : 1,
+                                        position_tp_ ? int(r) : 0);
+                }
+                windows[r] = attention_windows(pieces, t, mask_ring[r], mask_full_p[r]);
+            }
+        }
+        enter_rank(0);
+        embed(t, h[0]);
+        media_timed = !media.empty();
+        if (media_timed) {
+            CUDA_CHECK(cudaEventRecord(media_begin, stream));
+            place_media(media, h[0]);
+            CUDA_CHECK(cudaEventRecord(media_end, stream));
+        }
+        CUDA_CHECK(ninfer::wait_for_stream(stream));
+        const std::size_t h_bytes = std::size_t(t) * hidden * 4;
+        for (std::size_t r = 1; r < tp_ranks_; ++r) {
+            enter_rank(r);
+            CUDA_CHECK(cudaMemcpyPeerAsync(h[r], device.rank(r).device, h[0],
+                                           device.rank(0).device, h_bytes, stream));
+        }
+        for (std::size_t r = 0; r < tp_ranks_; ++r) {
+            enter_rank(r);
+            kernels::rms_norm(h[r], layers.front().input_norm, hidden, t, eps,
+                              q8 ? nullptr : static_cast<__nv_bfloat16*>(x[r].data), stream,
+                              xq[r].rows);
+        }
+        for (std::size_t li = 0; li < layers.size(); ++li) {
+            const bool last = li + 1 == layers.size();
+            std::vector<__nv_bfloat16*> next_out(tp_ranks_, nullptr);
+            std::vector<kernels::Q8Rows> next_q(tp_ranks_);
+            for (std::size_t r = 0; r < tp_ranks_; ++r) {
+                enter_rank(r);
+                if (q8) {
+                    next_q[r]   = xq[r].rows;
+                    next_out[r] = (last && (drafting() || branching || several))
+                                      ? static_cast<__nv_bfloat16*>(x[r].data)
+                                      : nullptr;
+                } else {
+                    next_q[r]   = {};
+                    next_out[r] = static_cast<__nv_bfloat16*>(x[r].data);
+                }
+                if (last && r != 0) {
+                    next_out[r] = nullptr;
+                    next_q[r]   = {};
+                }
+            }
+            if (!run_block_tp(li, pieces, t, h, x, xq, q8, mask_ring, mask_full_p, windows,
+                              widest, next_out, next_q, kv_only, branching, several, spine_row)) {
+                break;
+            }
+        }
+        enter_rank(0);
+        if (spine_row < t) {
+            const PassPiece& pc = pieces.front();
+            spine->commit(spine->lane(pc.sequence), pc.first + std::uint32_t(spine_row), 0,
+                          std::uint32_t(t - spine_row), stream);
+        }
+        auto* rows = static_cast<__nv_bfloat16*>(x[0].data);
+        if (branching) {
+            const PassPiece& pc = pieces.front();
+            std::size_t row     = 0;
+            for (std::size_t b = 0; b < branches.size(); ++b) {
+                row += branches[b];
+                if (row - 1 == b) { continue; }
+                CUDA_CHECK(cudaMemcpyAsync(
+                    rows + std::int64_t(b) * hidden, rows + std::int64_t(row - 1) * hidden,
+                    std::size_t(hidden) * 2, cudaMemcpyDeviceToDevice, stream));
+            }
+            head_logits(rows, pc.logit_rows, 0);
+            ring_floor[pc.sequence] = pc.first + std::uint32_t(t);
+            hold_base[pc.sequence]  = kNoHold;
+            pass_scopes.clear();
+            return;
+        }
+        if (drafting()) {
+            for (const PassPiece& pc : pieces) {
+                anchored[pc.sequence] = pc.logit_rows > 0 ? 1 : 0;
+                if (pc.logit_rows == 0) { continue; }
+                CUDA_CHECK(cudaMemcpyAsync(
+                    static_cast<__nv_bfloat16*>(anchor_hidden.p) +
+                        std::int64_t(pc.sequence) * hidden,
+                    rows + std::int64_t(pc.row + pc.t - 1) * hidden, std::size_t(hidden) * 2,
+                    cudaMemcpyDeviceToDevice, stream));
+            }
+        }
+        if (!kv_only && !several) {
+            const PassPiece& pc = pieces.front();
+            if (q8) {
+                head_logits_q8(xq[0], t, pc.logit_rows);
+            } else {
+                head_logits(rows + std::int64_t(t - pc.logit_rows) * hidden, pc.logit_rows, 0);
+            }
+        } else if (!kv_only) {
+            int column = 0;
+            for (const PassPiece& pc : pieces) {
+                if (pc.logit_rows == 0) { continue; }
+                const int row = pc.row + pc.t - 1;
+                if (row != column) {
+                    CUDA_CHECK(cudaMemcpyAsync(
+                        rows + std::int64_t(column) * hidden, rows + std::int64_t(row) * hidden,
+                        std::size_t(hidden) * 2, cudaMemcpyDeviceToDevice, stream));
+                }
+                ++column;
+            }
+            head_logits(rows, column, 0);
+        }
+        for (const PassPiece& pc : pieces) {
+            positions[pc.sequence]  = pc.first + std::uint32_t(pc.t);
+            ring_floor[pc.sequence] = pc.first + std::uint32_t(pc.t);
+            hold_base[pc.sequence]  = kNoHold;
+        }
+        pass_scopes.clear();
     }
 
     // A prompt pass over the rows of `pieces` (one sequence each, consecutive rows in `tokens`):
@@ -2695,6 +3973,10 @@ struct Executor::Impl {
             }
         }
         stage(tokens, pos, {}, {}, blocks, unit_rows, slots, starts);
+        if (tp_) {
+            pass_tp_body(pieces, t, branching, several, kv_only, media, branches);
+            return;
+        }
         const auto* d_branch_starts =
             branching ? static_cast<const std::int32_t*>(d_starts.p) : nullptr;
         const auto* d_pos = static_cast<const std::int32_t*>(d_positions.p);
@@ -2844,7 +4126,7 @@ struct Executor::Impl {
         rows.v_plane = p.vq;
         if (!p.full && p.kq.rotated) {
             rows.q      = q;
-            rows.q_rows = b * query_heads;
+            rows.q_rows = b * p.q_heads;
         }
         kernels::kv_store_rows(rows, stream);
     }
@@ -2852,8 +4134,17 @@ struct Executor::Impl {
     // Queries meeting a sliding block's rotated key plane turn with it.
     void turn_queries(const LayerPlan& p, float* q, int rows) {
         if (!p.full && kv.quantized() && p.kq.rotated) {
-            kernels::rotate_rows(q, rows * query_heads, stream);
+            kernels::rotate_rows(q, rows * p.q_heads, stream);
         }
+    }
+
+    // A tapped block is whole on rank 0 (the assistant's KV mirror). Every rank still binds and
+    // can compute its own share of it, but only rank 0 publishes a result; the other ranks publish
+    // zero bytes, which is the existing head-split path's "no attention on this rank" case.
+    [[nodiscard]] bool attn_publishes(std::size_t rank, std::size_t layer, int q_heads) const {
+        return q_heads > 0 &&
+               !(mtp_headsplit_ && rank != 0 &&
+                 assistant_tapped_layer(config, static_cast<std::uint32_t>(layer)));
     }
 
     void set_caches(kernels::DecodeAttentionArgs& da, const LayerPlan& p) {
@@ -2866,7 +4157,299 @@ struct Executor::Impl {
         }
     }
 
+    void decode_body_tp(int b, bool verifying) {
+        prompt_pass = false;
+        const bool q8 = b <= gguf::kMaxVectorColumns;
+        std::vector<WorkspaceArena::Scope> pass_scopes;
+        pass_scopes.reserve(tp_ranks_);
+        std::vector<float*> h(tp_ranks_, nullptr);
+        std::vector<Tensor> x(tp_ranks_);
+        std::vector<Q8Act> xq(tp_ranks_);
+        for (std::size_t r = 0; r < tp_ranks_; ++r) {
+            enter_rank(r);
+            workspace->reset();
+            pass_scopes.emplace_back(workspace->scope());
+            h[r] = static_cast<float*>(workspace->alloc_bytes(std::size_t(b) * hidden * 4).data);
+            if (q8) {
+                xq[r] = alloc_q8(hidden, b);
+            } else {
+                x[r] = workspace->alloc(DType::BF16, {hidden, b});
+            }
+        }
+        enter_rank(0);
+        embed(b, h[0]);
+        if (options.cuda_graphs) {
+            // A capture cannot synchronize on the host: the fork event both carries the embedded
+            // rows to the other ranks and joins their streams to rank 0's capture.
+            CUDA_CHECK(cudaEventRecord(tp_fork_, stream));
+        } else {
+            CUDA_CHECK(ninfer::wait_for_stream(stream));
+        }
+        const std::size_t h_bytes = std::size_t(b) * hidden * 4;
+        for (std::size_t r = 1; r < tp_ranks_; ++r) {
+            enter_rank(r);
+            if (options.cuda_graphs) { CUDA_CHECK(cudaStreamWaitEvent(stream, tp_fork_, 0)); }
+            if (options.cuda_graphs) {
+                // cudaMemcpyPeerAsync is rejected during capture; a kernel reads the same peer
+                // memory as a capturable node, after the fork has made the embedded rows ready.
+                kernels::copy_floats(h[0], h[r], std::int64_t(b) * hidden, stream);
+            } else {
+                CUDA_CHECK(cudaMemcpyPeerAsync(h[r], device.rank(r).device, h[0],
+                                               device.rank(0).device, h_bytes, stream));
+            }
+        }
+        for (std::size_t r = 0; r < tp_ranks_; ++r) {
+            enter_rank(r);
+            kernels::rms_norm(h[r], layers.front().input_norm, hidden, b, eps,
+                              q8 ? nullptr : static_cast<__nv_bfloat16*>(x[r].data), stream,
+                              xq[r].rows);
+        }
+        for (std::size_t li = 0; li < layers.size(); ++li) {
+            const bool last = li + 1 == layers.size();
+            std::vector<WorkspaceArena::Scope> layer_scopes;
+            layer_scopes.reserve(tp_ranks_);
+            std::vector<__nv_bfloat16*> out_buf(tp_ranks_, nullptr);
+            for (std::size_t r = 0; r < tp_ranks_; ++r) {
+                enter_rank(r);
+                layer_scopes.emplace_back(workspace->scope());
+                out_buf[r] = static_cast<__nv_bfloat16*>(
+                    workspace->alloc_bytes(std::size_t(b) * hidden * 2).data);
+            }
+            std::size_t contributors = 0;
+            for (std::size_t r = 0; r < tp_ranks_; ++r) {
+                enter_rank(r);
+                if (attn_publishes(r, li, layers[li].q_heads)) { ++contributors; }
+            }
+            const std::size_t attn_slot = tp_slot_;
+            tp_slot_ ^= 1;
+            for (std::size_t r = 0; r < tp_ranks_; ++r) {
+                enter_rank(r);
+                const LayerPlan& p = layers[li];
+                const bool has     = attn_publishes(r, li, p.q_heads);
+                if (has) {
+                    auto phase_scope = workspace->scope();
+                    const int q_floats = p.q_heads * p.head_dim;
+                    Tensor qkv = workspace->alloc(DType::BF16, {p.qkv_rows, b});
+                    if (q8) {
+                        project_qkv_q8(xq[r], p, b, qkv);
+                    } else {
+                        project_qkv(x[r], p, qkv);
+                    }
+                    auto* q = static_cast<float*>(
+                        workspace->alloc_bytes(std::size_t(b) * q_floats * 4).data);
+                    kernels::QkvArgs qa;
+                    qa.qkv         = static_cast<const __nv_bfloat16*>(qkv.data);
+                    qa.tokens      = b;
+                    qa.query_heads = p.q_heads;
+                    qa.kv_heads    = p.kv_heads;
+                    qa.head_dim    = p.head_dim;
+                    qa.has_v       = !p.full;
+                    qa.q_norm      = p.q_norm;
+                    qa.k_norm      = p.k_norm;
+                    qa.eps         = eps;
+                    qa.positions   = static_cast<const std::int32_t*>(d_positions.p);
+                    qa.inv_freq =
+                        static_cast<const float*>(p.full ? inv_freq_full.p : inv_freq_sliding.p);
+                    qa.q_scale   = p.full ? full_query_scale : 1.0f;
+                    qa.q_out     = q;
+                    qa.sequences = static_cast<const std::int32_t*>(d_sequences.p);
+                    if (kv.quantized()) {
+                        qa.k_cache     = p.full ? nullptr : static_cast<__half*>(kv_rows_k.p);
+                        qa.v_cache     = static_cast<__half*>(kv_rows_v.p);
+                        qa.head_stride = std::int64_t(kKvRows) * p.head_dim;
+                        qa.row_slots   = true;
+                        kernels::qkv_post(qa, stream);
+                        store_rows(p, b, q);
+                    } else {
+                        qa.k_cache     = p.full ? nullptr : static_cast<__half*>(p.k.p);
+                        qa.v_cache     = static_cast<__half*>(p.v.p);
+                        qa.seq_stride  = p.seq_stride;
+                        qa.head_stride = p.head_stride;
+                        qa.ring        = p.ring;
+                        kernels::qkv_post(qa, stream);
+                    }
+                    const int splits = p.full ? decode_splits_full : decode_splits_sliding;
+                    auto* partial    = static_cast<float*>(workspace->alloc_bytes(
+                                               kernels::decode_attention_workspace_floats(
+                                                   b, p.q_heads, p.head_dim, splits) * 4).data);
+                    Q8Act attn;
+                    Tensor attn_x;
+                    if (q8) {
+                        attn = alloc_q8(q_floats, b);
+                    } else {
+                        attn_x = workspace->alloc(DType::BF16, {q_floats, b});
+                    }
+                    kernels::DecodeAttentionArgs da;
+                    da.q           = q;
+                    set_caches(da, p);
+                    da.k_norm      = p.k_norm;
+                    da.rope        = static_cast<const float2*>(rope_full.p);
+                    da.rope_pairs  = int(config.rotary_pairs_full);
+                    da.seq_stride  = p.seq_stride;
+                    da.head_stride = p.head_stride;
+                    da.sequences   = static_cast<const std::int32_t*>(d_sequences.p);
+                    da.positions   = static_cast<const std::int32_t*>(d_positions.p);
+                    da.batch       = b;
+                    da.query_heads = p.q_heads;
+                    da.kv_heads    = p.kv_heads;
+                    da.head_dim    = p.head_dim;
+                    da.ring        = p.ring;
+                    da.window      = int(config.sliding_window);
+                    da.splits      = splits;
+                    da.scale       = 1.0f;
+                    da.partial     = partial;
+                    if (position_tp_ && p.full) {
+                        // Full-attention blocks are position-split: score only this rank's pages.
+                        da.page_stride  = int(tp_ranks_);
+                        da.page_residue = int(r);
+                    }
+                    if (q8) {
+                        da.out_q = attn.rows;
+                    } else {
+                        da.out = static_cast<__nv_bfloat16*>(attn_x.data);
+                    }
+                    kernels::decode_attention(da, stream);
+                    if (position_tp_) {
+                        if (p.full) {
+                            // Export this rank's LSE partial into the exchange slot and publish it.
+                            // All ranks publish before any rank gathers (the qwen3_5 positions
+                            // path's order); the merge follows in its own pass over the ranks.
+                            const std::size_t partial_floats =
+                                kernels::position_partial_floats(p.q_heads, p.head_dim, b);
+                            float* ex_partial = tp_exchange_->partial(r, attn_slot);
+                            kernels::decode_partial_export(partial, ex_partial,
+                                                           static_cast<const std::int32_t*>(
+                                                               d_positions.p),
+                                                           b, p.q_heads, splits, p.head_dim,
+                                                           stream);
+                            tp_exchange_->publish_whole(r, attn_slot,
+                                                        partial_floats * sizeof(float), stream);
+                        } else {
+                            // Sliding-window blocks stay un-split: all ranks hold the same keys and
+                            // all heads, so one rank's own projection is the whole contribution.
+                            auto* scratch = static_cast<float*>(
+                                workspace->alloc_bytes(std::size_t(b) * hidden * 4).data);
+                            if (q8) {
+                                project_q8_fp32(attn, p.output, b, scratch);
+                            } else {
+                                project_fp32(attn_x, p.output, scratch, b);
+                            }
+                            kernels::f32_to_bf16(scratch, out_buf[r],
+                                                 std::int64_t(b) * hidden, stream);
+                        }
+                    } else {
+                        float* ex_partial = tp_exchange_->partial(r, attn_slot);
+                        if (q8) {
+                            project_q8_fp32(attn, p.output, b, ex_partial);
+                        } else {
+                            project_fp32(attn_x, p.output, ex_partial, b);
+                        }
+                    }
+                }
+                if (!position_tp_) {
+                    tp_exchange_->publish(r, attn_slot,
+                                          has ? std::size_t(b) * hidden * 4 : 0, out_buf[r], stream,
+                                          TensorParallelSum::StoreBf16);
+                }
+            }
+            if (position_tp_ && layers[li].full && layers[li].q_heads > 0) {
+                // Every rank has published its whole LSE partial; now gather them all, merge with
+                // softmax over their log-sum-exps and project the complete attention output into
+                // this rank's residual. Mirrors qwen3_5's publish-all-then-gather order.
+                const std::size_t partial_bytes =
+                    kernels::position_partial_floats(layers[li].q_heads, layers[li].head_dim, b) *
+                    sizeof(float);
+                for (std::size_t r = 0; r < tp_ranks_; ++r) {
+                    enter_rank(r);
+                    std::vector<const float*> parts(tp_ranks_, nullptr);
+                    tp_exchange_->gather(r, attn_slot, partial_bytes, parts, stream);
+                    const LayerPlan& p = layers[li];
+                    // The output matrix is bound to every query head in positions mode.
+                    Tensor merged = workspace->alloc(DType::BF16, {p.q_heads * p.head_dim, b});
+                    kernels::merge_position_partials(parts.data(), int(tp_ranks_), p.q_heads, b,
+                                                     0, p.q_heads,
+                                                     static_cast<__nv_bfloat16*>(merged.data),
+                                                     stream);
+                    project_bf16(merged, p.output, out_buf[r], b);
+                }
+            }
+            if (!position_tp_) {
+                const std::size_t values = std::size_t(b) * hidden;
+                for (std::size_t r = 0; r < tp_ranks_; ++r) {
+                    enter_rank(r);
+                    tp_exchange_->reduce(r, attn_slot, out_buf[r], std::int64_t(values),
+                                         contributors, stream, TensorParallelSum::StoreBf16);
+                }
+                for (std::size_t r = 0; r < tp_ranks_; ++r) {
+                    enter_rank(r);
+                    tp_exchange_->complete(r, attn_slot, out_buf[r], std::int64_t(values), stream,
+                                           TensorParallelSum::StoreBf16);
+                }
+            }
+            std::vector<__nv_bfloat16*> next_out(tp_ranks_, nullptr);
+            std::vector<kernels::Q8Rows> next_q(tp_ranks_);
+            for (std::size_t r = 0; r < tp_ranks_; ++r) {
+                enter_rank(r);
+                if (!q8) {
+                    next_out[r] = static_cast<__nv_bfloat16*>(x[r].data);
+                } else {
+                    next_q[r] = xq[r].rows;
+                    if (last && drafting()) {
+                        next_out[r] = r == 0 ? static_cast<__nv_bfloat16*>(row_hidden.p)
+                                             : nullptr;
+                    }
+                }
+                if (last && r != 0) {
+                    next_out[r] = nullptr;
+                    next_q[r]   = {};
+                }
+            }
+            tp_tail(li, b, q8, h, out_buf, next_out, next_q, 0);
+            layer_scopes.clear();
+        }
+        if (options.cuda_graphs) {
+            // End the capture on the stream it began on: every rank's last exchange must be
+            // joined back before rank 0 runs the head.
+            for (std::size_t r = 1; r < tp_ranks_; ++r) {
+                enter_rank(r);
+                CUDA_CHECK(cudaEventRecord(tp_join_[r], stream));
+            }
+            enter_rank(0);
+            for (std::size_t r = 1; r < tp_ranks_; ++r) {
+                CUDA_CHECK(cudaStreamWaitEvent(stream, tp_join_[r], 0));
+            }
+        } else {
+            enter_rank(0);
+        }
+        if (spine && !verifying) {
+            const int step = int(std::min(options.sequences, kSpineRows));
+            for (int at = 0; at < b; at += step) {
+                const int n = std::min(step, b - at);
+                spine->commit_rows(
+                    Tensor(static_cast<std::int32_t*>(d_sequences.p) + at, DType::I32, {n}),
+                    Tensor(static_cast<std::int32_t*>(d_positions.p) + at, DType::I32, {n}),
+                    std::uint32_t(at), stream);
+            }
+        }
+        if (q8) {
+            head_logits_q8(xq[0], b, b);
+        } else {
+            head_logits(static_cast<const __nv_bfloat16*>(x[0].data), b, 0);
+        }
+        if (drafting() && !verifying) {
+            kernels::copy_rows(q8 ? static_cast<const __nv_bfloat16*>(row_hidden.p)
+                                  : static_cast<const __nv_bfloat16*>(x[0].data),
+                               nullptr, static_cast<__nv_bfloat16*>(anchor_hidden.p),
+                               static_cast<const std::int32_t*>(d_sequences.p), b, hidden, stream);
+        }
+        pass_scopes.clear();
+    }
+
     void decode_body(int b, bool verifying = false) {
+        if (tp_) {
+            decode_body_tp(b, verifying);
+            return;
+        }
         prompt_pass = false;
         workspace->reset();
         auto scope = workspace->scope();
@@ -3026,7 +4609,10 @@ struct Executor::Impl {
     // before the capture, then captured and replayed.
     template <typename Body>
     void run_graph(std::map<std::uint32_t, GraphEntry>& table, std::uint32_t key, Body&& body) {
-        if (!options.cuda_graphs) {
+        // Head-split dense TP now reaches the capture below (its streams fork and join inside the
+        // body); a position-split decode keeps graphs off in the constructor because its gather
+        // waits on the exchange's publish events, which is invalid inside a capture.
+        if (!options.cuda_graphs || position_tp_) {
             body();
             return;
         }
@@ -3314,6 +4900,9 @@ struct Executor::Impl {
     // form and receives the next block's (after the last, the final-normed rows).
     void draft_layer(std::size_t li, int n, float* h, const Q8Act& xq) {
         const DraftLayer& d = draft_layers[li];
+        // set_caches below reads this block's KV on rank 0. Under NINFER_GEMMA4_MTP_HEADSPLIT
+        // bind_attention_share gave rank 0 every KV head of the tapped block, so the drafter sees
+        // the same run the target wrote, bit for bit.
         const LayerPlan& t  = layers[d.target];
         const int a         = draft_hidden;
         auto scope          = workspace->scope();
@@ -3454,7 +5043,12 @@ struct Executor::Impl {
         for (std::uint32_t b = 1; b <= std::min<std::uint32_t>(options.sequences, 8); ++b) {
             sequences.push_back(b - 1);
             tokens.push_back(2);
-            for (int pass = 0; pass < 2; ++pass) { // eagerly, then captured
+            // The startup phase runs each decode twice: once eagerly to load the kernels, then
+            // captured. A position-split decode gathers cross-rank LSE partials with
+            // cudaStreamWaitEvent on the exchange's publish events, which cannot run inside a
+            // capture, so keep only the eager pass in that mode.
+            const int passes = position_tp_ ? 1 : 2;
+            for (int pass = 0; pass < passes; ++pass) {
                 decode(sequences, tokens);
                 for (const std::uint32_t s : sequences) { positions[s] = 0; }
             }

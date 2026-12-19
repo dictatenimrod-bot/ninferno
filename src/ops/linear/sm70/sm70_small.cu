@@ -105,6 +105,8 @@ void with_decoder(const Weight& w, F&& f) {
         return f(Quartet2Decoder<true>{row_split_view(w, 128)});
     case QType::BF16:
         return f(Bf16Decoder{static_cast<const __nv_bfloat16*>(w.qdata), w.k});
+    case QType::FP16:
+        return f(F16Decoder{static_cast<const __half*>(w.qdata), w.k});
     case QType::FP8_E4M3FN_ROW_BF16:
         return f(Fp8Decoder{static_cast<const std::uint8_t*>(w.qdata), w.k});
     case QType::NVFP4:
