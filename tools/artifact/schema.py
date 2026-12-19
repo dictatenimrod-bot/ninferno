@@ -389,7 +389,16 @@ def parse_directory(value: object, *, entry_name: str | None = None) -> Director
         )
         name = identifier(use["parameter"], "Use parameter")
         source = identifier(use["input"], f"{name} Use input")
-        if name not in bindings or (name, source) in seen_uses:
+        # A cross-component Use: an overlay's component feeds a parameter of the base
+        # artifact — a drafter calls the target's output head, as in
+        # {"parameter": "text/output_head", "input": "dflash2/final_hidden"}. That parameter
+        # belongs to the base and cannot be bound in the overlay, so accept the Use without
+        # a local binding when its input belongs to an overlay component and its parameter
+        # is a qualified name. Every other Use still names one of this directory's bindings,
+        # and a repeated (parameter, input) pair is still a duplicate.
+        cross = (overlay and name not in bindings and "/" in name
+                 and any(source.startswith(c + "/") for c in components))
+        if (name not in bindings and not cross) or (name, source) in seen_uses:
             raise ArtifactError(f"{name}@{source}: missing parameter or duplicate Use")
         seen_uses.add((name, source))
         if "activation_policy" in use:

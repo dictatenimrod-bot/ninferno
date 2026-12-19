@@ -14,7 +14,9 @@ the activation contract the target declares for its own final hidden state. The 
 is the release's ``config.json``, checked against the target's text geometry, with the feature the
 drafter reads at its taps (``--target-feature``): the mean of a tapped layer's streams for a GGUF
 release (incoai's Flash-Next drafter), the next layer's attention read of them for an SGLang
-release (as SGLang serves RadixArk's Qwen4-35B-A3B drafter).
+release (as SGLang serves RadixArk's Qwen4-35B-A3B drafter). ``--overlay`` writes a sidecar
+overlay carrying only the drafter and its cross-uses into the base's output head, leaving the
+base artifact's bytes untouched; the engine merges the overlay beside the artifact it targets.
 """
 import argparse
 import contextlib
@@ -331,32 +333,50 @@ def file_sha(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def attach(base, encoded, raw_config, output: Path, *, provenance=None, target_feature=None):
+def attach(base, encoded, raw_config, output: Path, *, provenance=None, target_feature=None,
+           overlay=False):
     report_path = Path(str(output) + ".conversion.json")
     if output.exists() or report_path.exists():
         raise FileExistsError(output)
     started = time.monotonic()
     specs, components, bindings, uses = plan(base.directory, encoded, raw_config, target_feature)
     kind = "append_dflash2_gguf" if isinstance(encoded, Encoded) else "append_dflash2_safetensors"
+    if overlay:
+        # A sidecar overlay carries only the drafter and leaves the base file untouched: the
+        # engine merges this file beside the artifact it targets. plan() has already validated
+        # the base's architecture, config and output-head contract; the overlay holds the new
+        # dflash2 objects and specs, the single dflash2 component, only the dflash2 bindings,
+        # and the uses that involve the drafter — its own uses plus the cross-uses feeding the
+        # base's text/output_head and proposal/head with dflash2/final_hidden.
+        kind = kind.replace("append_", "overlay_", 1)
+        components = {"dflash2": components["dflash2"]}
+        bindings = {k: v for k, v in bindings.items() if k.startswith("dflash2/")}
+        uses = [u for u in uses if u["parameter"].startswith("dflash2/")
+                or u["input"].startswith("dflash2/")]
+        metadata = {"overlay": True}
+    else:
+        metadata = base.directory.metadata
     transformation = {"type": kind, "parent_artifact_id": base.artifact_id.hex(),
+                      "parent_artifact_type": "artifact",
                       "source": provenance or {},
                       "dflash2_bytes": sum(len(b) for o in specs for b in encoded.iter_object(o.id))}
-    all_specs = [spec(obj, obj.id) for obj in base.objects] + specs
+    provenance_record = ({"dflash2_overlay": transformation} if overlay else
+                         {**base.directory.provenance, "dflash2_attachment": transformation})
+    all_specs = specs if overlay else [spec(obj, obj.id) for obj in base.objects] + specs
     sources = {}
     output.parent.mkdir(parents=True, exist_ok=True)
     with ArtifactWriter(output, all_specs, components=components, bindings=bindings, uses=uses,
-                        metadata=base.directory.metadata,
-                        provenance={**base.directory.provenance,
-                                    "dflash2_attachment": transformation}) as writer:
-        total = sum(obj.bytes for obj in base.objects)
-        done, last = 0, time.monotonic()
-        for obj in base.objects:
-            writer.write_object(obj.id, base.iter_object(obj.id))
-            sources[obj.id] = (base, obj.id)
-            done += obj.bytes
-            if time.monotonic() - last >= 15:
-                print(json.dumps({"stage": "base", "bytes": done, "total": total}), flush=True)
-                last = time.monotonic()
+                        metadata=metadata, provenance=provenance_record) as writer:
+        if not overlay:
+            total = sum(obj.bytes for obj in base.objects)
+            done, last = 0, time.monotonic()
+            for obj in base.objects:
+                writer.write_object(obj.id, base.iter_object(obj.id))
+                sources[obj.id] = (base, obj.id)
+                done += obj.bytes
+                if time.monotonic() - last >= 15:
+                    print(json.dumps({"stage": "base", "bytes": done, "total": total}), flush=True)
+                    last = time.monotonic()
         for object_spec in specs:
             writer.write_object(object_spec.id, encoded.iter_object(object_spec.id))
             sources[object_spec.id] = (encoded, object_spec.id)
@@ -368,7 +388,8 @@ def attach(base, encoded, raw_config, output: Path, *, provenance=None, target_f
             raise ValueError("output metadata mismatch")
     report = {"artifact_id": identity, "file": output.name, "bytes": output.stat().st_size,
               "transformation": transformation, "components": components,
-              "base_objects_verified": len(base.objects), "dflash2_objects_verified": len(specs),
+              "base_objects_verified": 0 if overlay else len(base.objects),
+              "dflash2_objects_verified": len(specs),
               "dflash2_bindings": sum(k.startswith("dflash2/") for k in bindings),
               "object_sha256": digests, "file_sha256": file_digest,
               "elapsed_seconds": time.monotonic() - started}
@@ -391,6 +412,10 @@ def main():
     parser.add_argument("--target-feature", choices=("stream_mean", "attention_read"),
                         help="what the drafter reads at its taps (default: stream_mean from "
                              "--gguf, attention_read from --safetensors)")
+    parser.add_argument("--overlay", action="store_true",
+                        help="write a sidecar overlay carrying only the drafter, instead of a "
+                             "full artifact that copies the base; the engine merges the overlay "
+                             "beside the base artifact it targets")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--source", action="append", default=[], metavar="KEY=VALUE",
                         help="provenance recorded with the attachment (repeatable)")
@@ -410,7 +435,8 @@ def main():
                 provenance["codebooks_gguf_sha256"] = file_sha(args.codebooks_gguf)
                 codebooks = stack.enter_context(GGUFFile(args.codebooks_gguf))
             report = attach(base, Encoded(gguf, codebooks), raw, args.output,
-                            provenance=provenance, target_feature=args.target_feature)
+                             provenance=provenance, target_feature=args.target_feature,
+                             overlay=args.overlay)
     else:
         if args.codebooks_gguf is not None:
             parser.error("--codebooks-gguf applies to --gguf")
@@ -419,7 +445,7 @@ def main():
         with Artifact(args.base) as base:
             encoded = SafetensorsEncoded(args.safetensors, args.matrix_format)
             report = attach(base, encoded, raw, args.output, provenance=provenance,
-                            target_feature=args.target_feature)
+                            target_feature=args.target_feature, overlay=args.overlay)
     print(json.dumps({k: report[k] for k in ("artifact_id", "file", "bytes", "file_sha256",
                                               "dflash2_objects_verified", "dflash2_bindings")}))
 
