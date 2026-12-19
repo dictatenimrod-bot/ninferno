@@ -135,11 +135,12 @@ static_assert(Shape<128, DeviceTier::Blackwell>::ncols1 == 8 &&
               Shape<512, DeviceTier::Blackwell>::ncols1 == 8);
 
 struct Launch {
-    fattn_kernel_t kernel = nullptr;
-    int threads           = 0;
-    std::size_t shared    = 0;
-    int nbatch_fa         = 0;
-    int blocks_per_sm     = 0;
+    fattn_kernel_t kernel     = nullptr;
+    fattn_kernel_t lse_kernel = nullptr;
+    int threads               = 0;
+    std::size_t shared        = 0;
+    int nbatch_fa             = 0;
+    int blocks_per_sm         = 0;
 };
 
 template <int D, DeviceTier Tier>
@@ -159,14 +160,17 @@ const Launch& launch_for() {
         const int nthreads  = config.nthreads;
         const int nbatch_fa = config.nbatch_fa;
         Launch& out = launches[device & 15];
-        out.kernel  = flash_attn_ext_f16<D, D, ncols1, ncols2, false, false, false>;
+        out.kernel  = flash_attn_ext_f16<D, D, ncols1, ncols2, false, false, false, false>;
+        out.lse_kernel = flash_attn_ext_f16<D, D, ncols1, ncols2, false, false, false, true>;
         out.threads = nthreads;
         out.shared  = shared;
         out.nbatch_fa = nbatch_fa;
-        check(cudaFuncSetAttribute(reinterpret_cast<const void*>(out.kernel),
-                                   cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                   static_cast<int>(shared)),
-              "flash attention shared memory");
+        for (const fattn_kernel_t kernel : {out.kernel, out.lse_kernel}) {
+            check(cudaFuncSetAttribute(reinterpret_cast<const void*>(kernel),
+                                       cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                       static_cast<int>(shared)),
+                  "flash attention shared memory");
+        }
         int blocks = 0;
         check(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, out.kernel, nthreads, shared),
               "flash attention occupancy");
@@ -179,11 +183,12 @@ const Launch& launch_for() {
 // the ordinary launch's: the dequantizer replaces global F16 loads with register decodes and never
 // changes the MMA/smemble layout.
 struct DequantLaunch {
-    fattn_dequant_kernel_t kernel = nullptr;
-    int threads                  = 0;
-    std::size_t shared           = 0;
-    int nbatch_fa                = 0;
-    int blocks_per_sm            = 0;
+    fattn_dequant_kernel_t kernel     = nullptr;
+    fattn_dequant_kernel_t lse_kernel = nullptr;
+    int threads                       = 0;
+    std::size_t shared                = 0;
+    int nbatch_fa                     = 0;
+    int blocks_per_sm                 = 0;
 };
 
 template <int D, DeviceTier Tier>
@@ -202,14 +207,17 @@ const DequantLaunch& launch_for_dequant() {
             config, D, ncols1, ncols2, turing_mma_available(cc), cp_async_available(cc));
         const int nthreads  = config.nthreads;
         DequantLaunch& out  = launches[device & 15];
-        out.kernel          = flash_attn_ext_f16_dequant<D, D, ncols1, ncols2, false, false, false>;
+        out.kernel          = flash_attn_ext_f16_dequant<D, D, ncols1, ncols2, false, false, false, false>;
+        out.lse_kernel      = flash_attn_ext_f16_dequant<D, D, ncols1, ncols2, false, false, false, true>;
         out.threads         = nthreads;
         out.shared          = shared;
         out.nbatch_fa       = config.nbatch_fa;
-        check(cudaFuncSetAttribute(reinterpret_cast<const void*>(out.kernel),
-                                   cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                   static_cast<int>(shared)),
-              "dequant flash attention shared memory");
+        for (const fattn_dequant_kernel_t kernel : {out.kernel, out.lse_kernel}) {
+            check(cudaFuncSetAttribute(reinterpret_cast<const void*>(kernel),
+                                       cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                       static_cast<int>(shared)),
+                  "dequant flash attention shared memory");
+        }
         int blocks = 0;
         check(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, out.kernel, nthreads, shared),
               "dequant flash attention occupancy");
@@ -368,9 +376,12 @@ void run(const FlashAttentionArgs& a, void* workspace, std::size_t workspace_byt
         dq.k_norm     = a.kv_k_norm;
         dq.rope       = a.kv_rope;
         dq.pairs      = a.kv_rope_pairs;
-        dl.kernel<<<dim3(g.blocks, 1, 1), block, dl.shared, stream>>>(NINFER_FATTN_COMMON_ARGS, dq);
+        const fattn_dequant_kernel_t kernel = a.lse != nullptr ? dl.lse_kernel : dl.kernel;
+        kernel<<<dim3(g.blocks, 1, 1), block, dl.shared, stream>>>(
+            NINFER_FATTN_COMMON_ARGS, dq);
     } else {
-        launch.kernel<<<dim3(g.blocks, 1, 1), block, launch.shared, stream>>>(NINFER_FATTN_COMMON_ARGS);
+        const fattn_kernel_t kernel = a.lse != nullptr ? launch.lse_kernel : launch.kernel;
+        kernel<<<dim3(g.blocks, 1, 1), block, launch.shared, stream>>>(NINFER_FATTN_COMMON_ARGS);
     }
 #undef NINFER_FATTN_COMMON_ARGS
     check(cudaGetLastError(), "flash attention launch");

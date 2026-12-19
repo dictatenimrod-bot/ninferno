@@ -1302,7 +1302,7 @@ template<int DKQ, int ncols> struct mma_tile_sizes {
 #endif // defined(TURING_MMA_AVAILABLE)
 
 template<int DKQ, int DV, int ncols1, int ncols2, int nwarps, bool use_logit_softcap, bool V_is_K_view, bool use_sparse, bool needs_fixup, bool is_fixup,
-         bool DequantKV = false, bool DerivedK = false>
+         bool DequantKV = false, bool DerivedK = false, bool ExportLSE = false>
 static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
         const float2 * const __restrict__ Q_f2,
         const half2  * const __restrict__ K_h2,
@@ -1657,8 +1657,9 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
             }
             // NInfer: with one whole tile per block (no stream-k) the pair is final; export its
             // log-sum-exp into the meta buffer's first ncols entries for the bridge to gather.
-            // Ordinary launches have a null meta pointer here and do no extra store.
-            if (!needs_fixup && !is_fixup && dstk_fixup && threadIdx.x < T_B_KQ::I) {
+            // Only the explicit LSE launch (ExportLSE) writes this: ordinary launches also pass a
+            // non-null meta buffer for stream-k fixup and must leave it untouched.
+            if (ExportLSE && !needs_fixup && !is_fixup && dstk_fixup && threadIdx.x < T_B_KQ::I) {
                 dstk_fixup[blockIdx.x*ncols + jc_cwm] = make_float2(KQ_cmr.x + logf(KQ_cmr.y), 0.0f);
             }
         }
@@ -1700,8 +1701,8 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
                 float2 * dstk_fixup_meta = dstk_fixup + (gridDim.x + blockIdx.x)*ncols;
                 dstk_fixup_meta[jc_cwm] = KQ_cmr;
             }
-            // NInfer: LSE export of a whole tile, as above; inert without a meta pointer.
-            if (!needs_fixup && !is_fixup && dstk_fixup && thread_should_write) {
+            // NInfer: LSE export of a whole tile, as above; only the explicit LSE launch writes it.
+            if (ExportLSE && !needs_fixup && !is_fixup && dstk_fixup && thread_should_write) {
                 dstk_fixup[blockIdx.x*ncols + jc_cwm] = make_float2(KQ_cmr.x + logf(KQ_cmr.y), 0.0f);
             }
         }
@@ -1778,8 +1779,8 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
                 dstk_fixup_meta[(threadIdx.y/np)*cols_per_warp + threadIdx.x] = make_float2(KQ_cmn, KQ_crs);
             }
             // NInfer: LSE export of a whole tile (no stream-k): KQ_cmn/KQ_crs are already
-            // combined over the parallel warps. Inert for ordinary launches (null meta).
-            if (!needs_fixup && !is_fixup && dstk_fixup &&
+            // combined over the parallel warps. Only the explicit LSE launch writes it.
+            if (ExportLSE && !needs_fixup && !is_fixup && dstk_fixup &&
                 (cols_per_warp == warp_size || threadIdx.x < cols_per_warp)) {
                 dstk_fixup[blockIdx.x*ncols + (threadIdx.y/np)*cols_per_warp + threadIdx.x] =
                     make_float2(KQ_cmn + logf(KQ_crs), 0.0f);
@@ -1934,7 +1935,7 @@ static constexpr __host__ __device__ bool ggml_cuda_flash_attn_ext_mma_f16_may_u
 }
 
 template<int DKQ, int DV, int ncols1, int ncols2, bool use_logit_softcap, bool V_is_K_view, bool use_sparse,
-         bool DequantKV = false, bool DerivedK = false>
+         bool DequantKV = false, bool DerivedK = false, bool ExportLSE = false>
 static __device__ __forceinline__ void flash_attn_ext_f16_body(
         const char * Q_ptr,
         const char * K_ptr,
@@ -2083,12 +2084,12 @@ static __device__ __forceinline__ void flash_attn_ext_f16_body(
         if constexpr (DequantKV) { dq->head = z_KV; }
         if (kb0_start == 0) {
             constexpr bool needs_fixup = false; // CUDA block is working on an entire tile.
-            flash_attn_ext_f16_process_tile<DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, use_sparse, needs_fixup, is_fixup, DequantKV, DerivedK>
+            flash_attn_ext_f16_process_tile<DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, use_sparse, needs_fixup, is_fixup, DequantKV, DerivedK, ExportLSE>
                 (Q_f2, K_h2, V_h2, mask_h, indices, sinks_f, dstk, dst_meta, scale, slope, logit_softcap,
                  ne01, ne02, gqa_ratio, ne11, stride_Q1, stride_Q2, stride_K, stride_V, stride_mask, jt, zt_gqa, kb0_start, kb0_stop, kb_shift, dq);
         } else {
             constexpr bool needs_fixup = true; // CUDA block is missing the beginning of a tile.
-            flash_attn_ext_f16_process_tile<DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, use_sparse, needs_fixup, is_fixup, DequantKV, DerivedK>
+            flash_attn_ext_f16_process_tile<DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, use_sparse, needs_fixup, is_fixup, DequantKV, DerivedK, ExportLSE>
                 (Q_f2, K_h2, V_h2, mask_h, indices, sinks_f, dstk, dst_meta, scale, slope, logit_softcap,
                  ne01, ne02, gqa_ratio, ne11, stride_Q1, stride_Q2, stride_K, stride_V, stride_mask, jt, zt_gqa, kb0_start, kb0_stop, kb_shift, dq);
         }
@@ -2136,7 +2137,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_body(
     constexpr bool is_fixup = true; // Last index writes its data to fixup buffer to avoid data races with other blocks.
     constexpr bool needs_fixup = false;
     if constexpr (DequantKV) { dq->head = z_KV; }
-    flash_attn_ext_f16_process_tile<DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, use_sparse, needs_fixup, is_fixup, DequantKV, DerivedK>
+    flash_attn_ext_f16_process_tile<DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, use_sparse, needs_fixup, is_fixup, DequantKV, DerivedK, ExportLSE>
         (Q_f2, K_h2, V_h2, mask_h, indices, sinks_f, dstk, dst_meta, scale, slope, logit_softcap,
          ne01, ne02, gqa_ratio, ne11, stride_Q1, stride_Q2, stride_K, stride_V, stride_mask, jt, zt_gqa, kb0_start, kb0_stop, kb_shift, dq);
 #else
@@ -2155,7 +2156,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_body(
 
 // NInfer: the two entry points. The original one is unchanged for every other caller; the
 // dequantized one carries the rk4v4 plane/RoPE descriptor and reads no F16 KV scratch.
-template<int DKQ, int DV, int ncols1, int ncols2, bool use_logit_softcap, bool V_is_K_view, bool use_sparse>
+template<int DKQ, int DV, int ncols1, int ncols2, bool use_logit_softcap, bool V_is_K_view, bool use_sparse, bool ExportLSE = false>
 __launch_bounds__(ggml_cuda_fattn_mma_get_nthreads(DKQ, DV, ncols1*ncols2), ggml_cuda_fattn_mma_get_occupancy(DKQ, DV, ncols1*ncols2))
 static __global__ void flash_attn_ext_f16(
         const char * Q_ptr, const char * K_ptr, const char * V_ptr, const char * mask_ptr,
@@ -2169,13 +2170,13 @@ static __global__ void flash_attn_ext_f16(
         const int32_t nb21, const int32_t nb22, const int64_t nb23,
         const int32_t ne31, const int32_t ne32, const int32_t ne33,
         const int32_t nb31, const int32_t nb32, const int64_t nb33) {
-    flash_attn_ext_f16_body<DKQ, DV, ncols1, ncols2, use_logit_softcap, V_is_K_view, use_sparse>(
+    flash_attn_ext_f16_body<DKQ, DV, ncols1, ncols2, use_logit_softcap, V_is_K_view, use_sparse, false, false, ExportLSE>(
         Q_ptr, K_ptr, V_ptr, mask_ptr, sinks_ptr, KV_max_ptr, dst_ptr, dst_meta_ptr, scale, max_bias,
         m0, m1, n_head_log2, logit_softcap, ne00, ne01, ne02, ne03, nb01, nb02, nb03, ne10, ne11,
         ne12, ne13, nb11, nb12, nb13, nb21, nb22, nb23, ne31, ne32, ne33, nb31, nb32, nb33);
 }
 
-template<int DKQ, int DV, int ncols1, int ncols2, bool use_logit_softcap, bool V_is_K_view, bool use_sparse>
+template<int DKQ, int DV, int ncols1, int ncols2, bool use_logit_softcap, bool V_is_K_view, bool use_sparse, bool ExportLSE = false>
 __launch_bounds__(ggml_cuda_fattn_mma_get_nthreads(DKQ, DV, ncols1*ncols2), ggml_cuda_fattn_mma_get_occupancy(DKQ, DV, ncols1*ncols2))
 static __global__ void flash_attn_ext_f16_dequant(
         const char * Q_ptr, const char * K_ptr, const char * V_ptr, const char * mask_ptr,
@@ -2192,7 +2193,7 @@ static __global__ void flash_attn_ext_f16_dequant(
         fattn_kv_dequant dq) {
     // A local (per-thread) copy: the body fills in `head` for the block's KV head.
     fattn_kv_dequant local = dq;
-    flash_attn_ext_f16_body<DKQ, DV, ncols1, ncols2, use_logit_softcap, V_is_K_view, use_sparse, true, true>(
+    flash_attn_ext_f16_body<DKQ, DV, ncols1, ncols2, use_logit_softcap, V_is_K_view, use_sparse, true, true, ExportLSE>(
         Q_ptr, K_ptr, V_ptr, mask_ptr, sinks_ptr, KV_max_ptr, dst_ptr, dst_meta_ptr, scale, max_bias,
         m0, m1, n_head_log2, logit_softcap, ne00, ne01, ne02, ne03, nb01, nb02, nb03, ne10, ne11,
         ne12, ne13, nb11, nb12, nb13, nb21, nb22, nb23, ne31, ne32, ne33, nb31, nb32, nb33, &local);
