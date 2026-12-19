@@ -1441,20 +1441,21 @@ struct Qwen4ExpCore::Impl {
             workspace =
                 std::max(workspace, ops::speculative_accept_coupled_drafts_workspace_capacity_bytes(
                                         static_cast<std::int32_t>(domain), 1,
-                    static_cast<std::int32_t>(verify_drafts), 1,
+                                        static_cast<std::int32_t>(verify_drafts), 1,
                                         static_cast<std::int32_t>(rows)));
             const auto plane = [&](std::size_t count) {
                 return DeviceBuffer(rows * count * sizeof(std::int32_t));
             };
-        const std::size_t inputs =
-            rows * (sizeof(ops::SamplingConfig) + (verify_drafts + 3) * sizeof(std::int32_t));
-        spec_inputs   = DeviceBuffer(inputs);
+            const std::size_t inputs =
+                rows * (sizeof(ops::SamplingConfig) + (verify_drafts + 3) * sizeof(std::int32_t));
+            spec_inputs   = DeviceBuffer(inputs);
+            spec_run      = plane(width + 2);
             spec_targets  = plane(width);
             spec_anchors  = plane(1);
             counts_backup = DeviceBuffer(rows * domain * sizeof(std::int32_t));
-        host_spec = std::make_unique<PinnedHostBuffer>(inputs + rows * (width + 2) *
-                                                               sizeof(std::int32_t));
-        spec_taken.emplace(device.rank(instance.executor->head_rank()));
+            host_spec     = std::make_unique<PinnedHostBuffer>(inputs + rows * (width + 2) *
+                                                                            sizeof(std::int32_t));
+            spec_taken.emplace(device.rank(instance.executor->head_rank()));
         }
         sample_workspace                 = std::make_unique<WorkspaceArena>(workspace);
         const ContextCacheOptions& cache = options.context_cache;
