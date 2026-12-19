@@ -835,10 +835,12 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
     }
     StartupPhaseScope inspect(options.startup_observer, StartupPhase::ArtifactInspect);
     // Shared so a suspendable model can keep its files open and upload the weights again on resume.
-    // A loop adapter overlay joins the artifact's directory: its components replace the
-    // artifact's of the same names (artifact::Reader).
+    // A loop adapter and any component overlays join the artifact's directory: each replaces
+    // the artifact's components of the same names (artifact::Reader).
     std::vector<std::filesystem::path> overlays;
     if (!options.loop_depth.adapter.empty()) { overlays.push_back(options.loop_depth.adapter); }
+    overlays.insert(overlays.end(), options.component_overlays.begin(),
+                    options.component_overlays.end());
     const auto retained_reader =
         std::make_shared<artifact::Reader>(options.artifact_path, overlays, weight_values(options));
     const artifact::Reader& reader = *retained_reader;

@@ -156,8 +156,13 @@ void merge_overlay(Directory& base, Directory overlay, const std::filesystem::pa
             const std::string prefix = name + "/";
             std::erase_if(base.bindings,
                           [&](const auto& entry) { return entry.first.starts_with(prefix); });
-            std::erase_if(base.uses,
-                          [&](const auto& entry) { return entry.first.first.starts_with(prefix); });
+            // The component's own uses, and every use that reads one of its bindings as its
+            // input: a cross-use from a base component to e.g. mtp/final_hidden must not linger
+            // once the component it reads has been replaced.
+            std::erase_if(base.uses, [&](const auto& entry) {
+                return entry.first.first.starts_with(prefix) ||
+                       entry.first.second.starts_with(prefix);
+            });
         }
     }
     const std::size_t first      = base.objects.size();
@@ -182,11 +187,21 @@ void merge_overlay(Directory& base, Directory overlay, const std::filesystem::pa
     }
     for (auto& [key, use] : overlay.uses) {
         if (!owned(key.first)) {
-            throw ArtifactError(file + ": the use of " + key.first +
-                                " lies outside the overlay's components");
+            // A cross-use: the overlay's component feeds a parameter the base artifact owns --
+            // a DFlash2 drafter calls the base's output head or proposal head with its own
+            // final hidden state. That is allowed only when the use's input belongs to the
+            // overlay (it reads what the overlay itself provides) and the base artifact stores
+            // the parameter's binding; anything else lies outside the overlay's components.
+            if (!owned(key.second) || !base.bindings.contains(key.first)) {
+                throw ArtifactError(file + ": the use of " + key.first + " -> " + key.second +
+                                    " lies outside the overlay's components");
+            }
         }
         for (auto& [role, binding] : use.auxiliaries) { shift_handles(binding, first); }
-        base.uses.emplace(key, std::move(use));
+        // Assign rather than emplace: when the use's (parameter, input) pair already exists --
+        // a second overlay replacing the first's cross-use of the same pair -- the later write
+        // wins, so repeating an overlay is deterministic.
+        base.uses.insert_or_assign(key, std::move(use));
     }
     for (auto& [name, component] : overlay.components) {
         for (auto& [role, handle] : component.resources) { handle.index += first; }

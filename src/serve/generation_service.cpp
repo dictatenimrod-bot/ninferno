@@ -307,6 +307,7 @@ ninfer::EngineOptions make_engine_options(const ServeOptions& options) {
     engine_options.kv_cache_automatic       = options.kv_cache_automatic;
     engine_options.loop_kv                  = options.loop_kv;
     engine_options.loop_depth               = options.loop_depth;
+    engine_options.component_overlays       = options.component_overlays;
     engine_options.enable_vision            = options.enable_vision;
     engine_options.grafts                   = options.grafts;
     options.steering.apply(engine_options);

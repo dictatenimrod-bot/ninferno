@@ -223,10 +223,12 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
         throw std::invalid_argument("Engine max_context must be nonzero");
     }
     StartupPhaseScope inspect(options.startup_observer, StartupPhase::ArtifactInspect);
-    // A loop adapter overlay joins the artifact's directory: its `loop` component replaces the
-    // artifact's (artifact::Reader).
+    // A loop adapter and any component overlays join the artifact's directory: each replaces
+    // the artifact's components of the same names (artifact::Reader).
     std::vector<std::filesystem::path> overlays;
     if (!options.loop_depth.adapter.empty()) { overlays.push_back(options.loop_depth.adapter); }
+    overlays.insert(overlays.end(), options.component_overlays.begin(),
+                    options.component_overlays.end());
     const artifact::Reader reader(options.artifact_path, overlays, weight_values(options));
     const auto text = models::qwen4_exp::parse_text_config(reader.directory(), options.loop_depth);
     // Qwen3.8-Flash-Next, Qwen4-35B-A3B or dense Qwen4, in messages.

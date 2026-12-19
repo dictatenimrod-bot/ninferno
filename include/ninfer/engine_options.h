@@ -810,6 +810,12 @@ struct EngineOptions {
     // `loop` component): its passes and LoopCD-Hidden. Refused for any other artifact unless
     // defaulted.
     LoopDepthOptions loop_depth;
+    // Sidecar component overlays (`.ninfer` files with metadata `overlay: true`, e.g. a DFlash2
+    // drafter, an MTP head or a vision tower): the Reader attaches each to the artifact in this
+    // order, after any loop-depth adapter. The overlay's components replace the artifact's of
+    // the same names, and its cross-uses of the artifact's parameters attach, so the artifact
+    // runs with them without being modified or rebuilt.
+    std::vector<std::filesystem::path> component_overlays;
     SpeculativeOptions speculative;
     std::size_t media_cache_bytes = kDefaultMediaCacheBytes;
     std::size_t media_live_bytes  = kDefaultMediaLiveBytes;

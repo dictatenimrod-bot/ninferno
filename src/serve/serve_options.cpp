@@ -427,6 +427,15 @@ std::string serve_usage_text(const char* argv0) {
            "                                Inkling 2 (its default)\n" +
            std::string(product::kKvResidentHelp) + std::string(product::kLoopKvHelp) +
            std::string(product::kLoopDepthHelp) +
+           "  --component-overlay PATH     sidecar component overlay (.ninfer with\n"
+           "                                metadata.overlay true: a DFlash2 drafter,\n"
+           "                                an MTP head, a vision tower); its\n"
+           "                                components replace the artifact's of the\n"
+           "                                same names and its uses of the\n"
+           "                                artifact's parameters attach, so the\n"
+           "                                artifact runs with them unchanged\n"
+           "                                (repeatable, applied in order after\n"
+           "                                --loop-adapter)\n"
            "\n"
            "CONTEXT CACHE\n"
            "  The hybrid prefix cache is the default. Pipeline --devices, --no-prefix-reuse,\n"
@@ -1527,6 +1536,13 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
         }
         if (product::parse_loop_depth_option(arg, options.loop_depth,
                                              [&] { return require_value(arg.c_str()); })) {
+            continue;
+        }
+        if (arg == "--component-overlay") {
+            options.component_overlays.emplace_back(require_value("--component-overlay"));
+            if (options.component_overlays.back().empty()) {
+                throw std::invalid_argument("--component-overlay must not be empty");
+            }
             continue;
         }
         if (arg == "--stage-layers") {

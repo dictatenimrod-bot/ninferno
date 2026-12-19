@@ -194,7 +194,19 @@ Directory parse_package(std::string_view bytes, std::string_view name, Directory
         use.parameter     = text(u32(u, 0));
         use.input         = text(u32(u, 4));
         const auto policy = u32(u, 8);
-        require(out.bindings.contains(use.parameter) && policy <= 3, "invalid v4 use");
+        // An overlay's Use may feed a parameter of the base artifact that has no local binding
+        // (e.g. a DFlash2 drafter calling the base's output head). Accept it when the
+        // parameter is qualified and the input belongs to an overlay component; the Reader's
+        // merge_overlay checks the base artifact actually stores the parameter's binding.
+        const bool cross_use = role == DirectoryRole::Overlay &&
+                               !out.bindings.contains(use.parameter) &&
+                               use.parameter.find('/') != std::string::npos &&
+                               std::any_of(out.components.begin(), out.components.end(),
+                                           [&](const auto& entry) {
+                                               return use.input.starts_with(entry.first + "/");
+                                           });
+        require((out.bindings.contains(use.parameter) || cross_use) && policy <= 3,
+                "invalid v4 use");
         if (policy) { use.activation_policy = static_cast<ActivationPolicy>(policy - 1); }
         const std::size_t first = u32(u, 12), count = u32(u, 16);
         require(first + count <= d[8].size() / 12, "invalid auxiliary range");

@@ -316,7 +316,7 @@ void parse_components(Directory& out, const Json& values, DirectoryRole role) {
     }
 }
 
-void parse_uses(Directory& out, const Json& values) {
+void parse_uses(Directory& out, const Json& values, bool overlay) {
     if (!values.is_array()) { throw ArtifactError("uses must be an array"); }
     for (const auto& value : values) {
         require_members(value, {"parameter", "input"}, {"activation_policy", "auxiliaries"}, "Use");
@@ -324,7 +324,21 @@ void parse_uses(Directory& out, const Json& values) {
         use.parameter    = require_id(value.at("parameter"), "Use parameter");
         use.input        = require_id(value.at("input"), "Use input");
         const auto label = use.parameter + "@" + use.input;
-        if (!out.bindings.contains(use.parameter)) {
+        // A cross-component Use: an overlay's component feeds a parameter of the base artifact
+        // -- a drafter calls the target's output head, as in {"parameter":
+        // "text/output_head", "input": "dflash2/final_hidden"}. That parameter belongs to the
+        // base and cannot be bound in the overlay, so an overlay accepts the Use without a
+        // local binding when its input belongs to one of the overlay's components and the
+        // parameter is a qualified name; the Reader checks the base artifact owns the
+        // parameter when it merges the overlay (merge_overlay). Every other Use still names
+        // one of this directory's bindings.
+        const bool cross = overlay && !out.bindings.contains(use.parameter) &&
+                           use.parameter.find('/') != std::string::npos &&
+                           std::any_of(out.components.begin(), out.components.end(),
+                                       [&](const auto& entry) {
+                                           return use.input.starts_with(entry.first + "/");
+                                       });
+        if (!out.bindings.contains(use.parameter) && !cross) {
             throw ArtifactError(label + ": missing parameter");
         }
         if (value.contains("activation_policy")) {
@@ -389,7 +403,7 @@ Directory parse_directory(const Json& root, std::string_view entry_name, Directo
         (void)require_id(Json(name), "parameter name");
         out.bindings.emplace(name, parse_binding(out, value, name));
     }
-    parse_uses(out, root.at("uses"));
+    parse_uses(out, root.at("uses"), role == DirectoryRole::Overlay);
     if (root.contains("metadata")) { out.metadata = root.at("metadata"); }
     if (root.contains("provenance")) { out.provenance = root.at("provenance"); }
     if (!out.metadata.is_object() || !out.provenance.is_object()) {

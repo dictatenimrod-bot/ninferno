@@ -224,10 +224,12 @@ ConstructedDeepSeekV41 construct_deepseek_v41(const EngineOptions& options, Devi
         throw std::invalid_argument("--ngram-io-depth takes 1..1024 reads");
     }
     StartupPhaseScope inspect(options.startup_observer, StartupPhase::ArtifactInspect);
-    // A loop adapter overlay joins the artifact's directory: its `loop` component replaces the
-    // artifact's (artifact::Reader).
+    // A loop adapter and any component overlays join the artifact's directory: each replaces
+    // the artifact's components of the same names (artifact::Reader).
     std::vector<std::filesystem::path> overlays;
     if (!options.loop_depth.adapter.empty()) { overlays.push_back(options.loop_depth.adapter); }
+    overlays.insert(overlays.end(), options.component_overlays.begin(),
+                    options.component_overlays.end());
     const artifact::Reader reader(options.artifact_path, overlays, weight_values(options));
     const auto text = models::deepseek_v41::parse_text_config(reader.directory(), options.loop_depth);
     if (dspark && !models::deepseek_v41::has_dspark(reader)) {
