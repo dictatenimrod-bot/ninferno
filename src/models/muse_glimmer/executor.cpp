@@ -2553,6 +2553,15 @@ struct Executor::Impl {
         return bytes;
     }
 
+    // The bytes at the start of an image that stay at the same offset in every image of the
+    // same state: rank 0's whole-block full-attention rows. The other ranks' blocks follow
+    // rank 0's rings, so they are not part of a shared prefix.
+    [[nodiscard]] std::uint64_t stable_bytes(std::uint32_t tokens) {
+        if (!tp_) { return active_full_bytes(tokens); }
+        enter_rank(0);
+        return active_full_bytes(tokens);
+    }
+
     // Over every rank (rank 0's drafter included).
     [[nodiscard]] std::uint64_t full_bytes(std::uint32_t tokens) {
         if (!tp_) { return active_full_bytes(tokens); }
@@ -2755,7 +2764,7 @@ SequenceImage Executor::save_image(std::uint32_t sequence, const SequenceSnapsho
 }
 
 std::uint64_t Executor::image_stable_bytes(std::uint32_t position) const {
-    return impl_->full_bytes(impl_->image_blocks(position) * kImageBlockTokens);
+    return impl_->stable_bytes(impl_->image_blocks(position) * kImageBlockTokens);
 }
 
 std::uint32_t Executor::take_image_floor(std::uint32_t sequence) {
