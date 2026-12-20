@@ -5344,38 +5344,46 @@ struct Executor::Impl {
     // A held sequence's rows of `position`'s slot in every sliding block's rings: into the hold
     // buffers' row `index`, or back from it.
     void copy_held(std::uint32_t sequence, std::uint32_t position, std::uint32_t index, bool save) {
-        for (const LayerPlan& p : layers) {
-            if (p.full) { continue; }
-            const auto rings = ring_buffers(p, sequence);
-            for (std::size_t i = 0; i < rings.size(); ++i) {
-                const std::size_t head = rings[i].second / std::size_t(p.kv_heads);
-                const std::size_t row  = head / std::size_t(p.ring);
-                if (row == 0) { continue; }
-                auto* ring = rings[i].first + std::size_t(position % std::uint32_t(p.ring)) * row;
-                auto* kept = static_cast<std::uint8_t*>(p.held[i].p) +
-                             (std::size_t(sequence) * hold_rows + index) * p.kv_heads * row;
-                if (save) {
-                    CUDA_CHECK(cudaMemcpy2DAsync(kept, row, ring, head, row, std::size_t(p.kv_heads),
-                                                 cudaMemcpyDeviceToDevice, stream));
-                } else {
-                    CUDA_CHECK(cudaMemcpy2DAsync(ring, head, kept, row, row, std::size_t(p.kv_heads),
-                                                 cudaMemcpyDeviceToDevice, stream));
+        for (std::size_t rank = 0; rank < tp_ranks_; ++rank) {
+            enter_rank(rank);
+            for (const LayerPlan& p : layers) {
+                if (p.full) { continue; }
+                const auto rings = ring_buffers(p, sequence);
+                for (std::size_t i = 0; i < rings.size(); ++i) {
+                    const std::size_t head = rings[i].second / std::size_t(p.kv_heads);
+                    const std::size_t row  = head / std::size_t(p.ring);
+                    if (row == 0) { continue; }
+                    auto* ring = rings[i].first + std::size_t(position % std::uint32_t(p.ring)) * row;
+                    auto* kept = static_cast<std::uint8_t*>(p.held[i].p) +
+                                 (std::size_t(sequence) * hold_rows + index) * p.kv_heads * row;
+                    if (save) {
+                        CUDA_CHECK(cudaMemcpy2DAsync(kept, row, ring, head, row, std::size_t(p.kv_heads),
+                                                     cudaMemcpyDeviceToDevice, stream));
+                    } else {
+                        CUDA_CHECK(cudaMemcpy2DAsync(ring, head, kept, row, row, std::size_t(p.kv_heads),
+                                                     cudaMemcpyDeviceToDevice, stream));
+                    }
                 }
             }
         }
+        enter_rank(0);
     }
 
     void copy_rings(std::uint32_t sequence, bool save) {
         if (!options.checkpoints) { throw std::logic_error("gemma4: an executor without checkpoints"); }
-        for (const LayerPlan& p : layers) {
-            if (p.full) { continue; }
-            const auto rings = ring_buffers(p, sequence);
-            for (std::size_t i = 0; i < rings.size(); ++i) {
-                auto* kept = static_cast<std::uint8_t*>(p.checkpoint[i].p) + sequence * rings[i].second;
-                CUDA_CHECK(cudaMemcpyAsync(save ? kept : rings[i].first, save ? rings[i].first : kept,
-                                           rings[i].second, cudaMemcpyDeviceToDevice, stream));
+        for (std::size_t rank = 0; rank < tp_ranks_; ++rank) {
+            enter_rank(rank);
+            for (const LayerPlan& p : layers) {
+                if (p.full) { continue; }
+                const auto rings = ring_buffers(p, sequence);
+                for (std::size_t i = 0; i < rings.size(); ++i) {
+                    auto* kept = static_cast<std::uint8_t*>(p.checkpoint[i].p) + sequence * rings[i].second;
+                    CUDA_CHECK(cudaMemcpyAsync(save ? kept : rings[i].first, save ? rings[i].first : kept,
+                                               rings[i].second, cudaMemcpyDeviceToDevice, stream));
+                }
             }
         }
+        enter_rank(0);
         if (spine) {
             spine->copy_lane(spine->lane(sequence, save ? 0 : 1), spine->lane(sequence, save ? 1 : 0),
                              stream);
@@ -5404,8 +5412,8 @@ struct Executor::Impl {
         return options.image_blocks ? whole_image_blocks(position) : 0;
     }
 
-    // The full-attention rows of `tokens` positions.
-    [[nodiscard]] std::uint64_t full_bytes(std::uint32_t tokens) const {
+    // The full-attention rows of `tokens` positions on the active rank.
+    [[nodiscard]] std::uint64_t active_full_bytes(std::uint32_t tokens) const {
         std::uint64_t bytes = 0;
         for (const LayerPlan& p : layers) {
             if (!p.full) { continue; }
@@ -5416,13 +5424,36 @@ struct Executor::Impl {
         return bytes;
     }
 
-    [[nodiscard]] std::uint64_t image_bytes(std::uint32_t position) const {
-        std::uint64_t bytes = full_bytes(position);
+    // The bytes at the start of an image that stay at the same offset in every image of the
+    // same state: rank 0's whole-block full-attention rows. The other ranks follow rank 0's
+    // rings and drafter, so they are not part of a shared prefix.
+    [[nodiscard]] std::uint64_t stable_bytes(std::uint32_t tokens) {
+        if (!tp_) { return active_full_bytes(tokens); }
+        enter_rank(0);
+        return active_full_bytes(tokens);
+    }
+
+    // The active rank's part of an image: its whole blocks, rings and full rows, and rank 0's
+    // drafter.
+    [[nodiscard]] std::uint64_t active_image_bytes(std::uint32_t position) const {
+        std::uint64_t bytes = active_full_bytes(position);
         for (const LayerPlan& p : layers) {
             if (p.full) { continue; }
             for (const auto& ring : ring_buffers(p, 0)) { bytes += ring.second; }
         }
-        return bytes + (spine ? spine->image_bytes(position) : 0);
+        if (active_rank_ == 0 && spine) { bytes += spine->image_bytes(position); }
+        return bytes;
+    }
+
+    [[nodiscard]] std::uint64_t image_bytes(std::uint32_t position) {
+        if (!tp_) { return active_image_bytes(position); }
+        std::uint64_t bytes = 0;
+        for (std::size_t r = 0; r < tp_ranks_; ++r) {
+            enter_rank(r);
+            bytes += active_image_bytes(position);
+        }
+        enter_rank(0);
+        return bytes;
     }
 
     // Copies a sequence's image between the device and the host pages from page `first_page` on:
@@ -5451,33 +5482,39 @@ struct Executor::Impl {
                 at += in_page;
             }
         };
-        const auto full = [&](const LayerPlan& p, std::size_t begin, std::size_t end) {
-            for (const FullRows& r : full_rows(p, sequence)) {
-                for (int h = 0; h < p.kv_heads; ++h) {
-                    copy(r.base + h * r.head + begin * r.row, (end - begin) * r.row);
+        const std::size_t whole = std::size_t(image_blocks(position)) * kImageBlockTokens;
+        for (std::size_t rank = 0; rank < tp_ranks_; ++rank) {
+            enter_rank(rank);
+            const auto full = [&](const LayerPlan& p, std::size_t begin, std::size_t end) {
+                for (const FullRows& r : full_rows(p, sequence)) {
+                    for (int h = 0; h < p.kv_heads; ++h) {
+                        copy(r.base + h * r.head + begin * r.row, (end - begin) * r.row);
+                    }
+                }
+            };
+            for (std::size_t begin = 0; begin < whole; begin += kImageBlockTokens) {
+                for (const LayerPlan& p : layers) {
+                    if (p.full) { full(p, begin, begin + kImageBlockTokens); }
                 }
             }
-        };
-        const std::size_t whole = std::size_t(image_blocks(position)) * kImageBlockTokens;
-        for (std::size_t begin = 0; begin < whole; begin += kImageBlockTokens) {
             for (const LayerPlan& p : layers) {
-                if (p.full) { full(p, begin, begin + kImageBlockTokens); }
+                if (p.full) {
+                    full(p, whole, position);
+                    continue;
+                }
+                const auto rings = ring_buffers(p, sequence);
+                for (std::size_t i = 0; i < rings.size(); ++i) {
+                    std::uint8_t* device =
+                        checkpoint ? static_cast<std::uint8_t*>(p.checkpoint[i].p) + sequence * rings[i].second
+                                   : rings[i].first;
+                    copy(device, rings[i].second);
+                }
+            }
+            if (rank == 0 && spine) {
+                spine->copy_image(spine->lane(sequence, checkpoint ? 1 : 0), position, copy);
             }
         }
-        for (const LayerPlan& p : layers) {
-            if (p.full) {
-                full(p, whole, position);
-                continue;
-            }
-            const auto rings = ring_buffers(p, sequence);
-            for (std::size_t i = 0; i < rings.size(); ++i) {
-                std::uint8_t* device =
-                    checkpoint ? static_cast<std::uint8_t*>(p.checkpoint[i].p) + sequence * rings[i].second
-                               : rings[i].first;
-                copy(device, rings[i].second);
-            }
-        }
-        if (spine) { spine->copy_image(spine->lane(sequence, checkpoint ? 1 : 0), position, copy); }
+        enter_rank(0);
     }
 
     SequenceImage save_image(std::uint32_t sequence, const SequenceSnapshot* at,
@@ -5593,7 +5630,7 @@ SequenceImage Executor::save_image(std::uint32_t sequence, const SequenceSnapsho
 }
 
 std::uint64_t Executor::image_stable_bytes(std::uint32_t position) const {
-    return impl_->full_bytes(impl_->image_blocks(position) * kImageBlockTokens);
+    return impl_->stable_bytes(impl_->image_blocks(position) * kImageBlockTokens);
 }
 
 std::uint32_t Executor::take_image_floor(std::uint32_t sequence) {
