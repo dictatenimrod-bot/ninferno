@@ -828,6 +828,7 @@ std::string format_server_start_json(
         {"vision", engine_options.enable_vision},
         {"cuda_graph", engine_options.cuda_graph_mode == ninfer::CudaGraphMode::On},
         {"lm_head_q4", engine_options.lm_head_q4},
+        {"dense_bits", engine_options.dense_bits},
         {"lm_head_q6", engine_options.lm_head_q6},
         {"embedding_q4", engine_options.embedding_q4},
         {"embedding_q6", engine_options.embedding_q6},

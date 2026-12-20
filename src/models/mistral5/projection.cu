@@ -27,10 +27,12 @@ struct Parts {
     int count = 0;
 };
 
-// A row's storage: BF16 words, their 12-bit form (ops/hyper_connection/coded_bf16.cuh), or MXFP8.
-enum class Form { Words, Coded, Mxfp8 };
+// A row's storage: BF16 words, their 12-bit form (ops/hyper_connection/coded_bf16.cuh), MXFP8,
+// or --dense-bits codes with an FP16 scale a 32-value block.
+enum class Form { Words, Coded, Mxfp8, Q8, Q6 };
 
-// Eight columns of a warp's rows: words() as BF16 words, values() (MXFP8) as four FP32 pairs.
+// Eight columns of a warp's rows: words() as BF16 words, values() (MXFP8 or dense-bits) as
+// floating-point values.
 template <Form F>
 struct Columns;
 
@@ -102,6 +104,63 @@ struct Columns<Form::Mxfp8> {
     }
 };
 
+// Dense-bits scales: a lane's eight values sit in one 32-value block (lane / 4), at values
+// (lane % 4) * 8 of it. Each row's `cols / 32` scales are consecutive FP16 words.
+template <Form F>
+struct BitsColumns {
+    float scale[kWarpRows] = {};
+
+    __device__ __forceinline__ void load_scales(const unsigned short* scales, int r, int cols,
+                                                int c, int lane) {
+        scale[r] = __half2float(
+            __ushort_as_half(scales[std::int64_t(r) * (cols / 32) + 8 * c + lane / 4]));
+    }
+};
+
+template <>
+struct Columns<Form::Q8> : BitsColumns<Form::Q8> {
+    uint2 code[kWarpRows];
+
+    __device__ __forceinline__ void load(const unsigned char* at, const unsigned short* scales,
+                                         int r, int cols, int c, int lane) {
+        code[r] = *reinterpret_cast<const uint2*>(at + std::int64_t(r) * cols + 256 * c +
+                                                  8 * lane);
+        this->load_scales(scales, r, cols, c, lane);
+    }
+
+    __device__ __forceinline__ void values(int r, int, float (&out)[8]) const {
+        const auto* bytes = reinterpret_cast<const signed char*>(&code[r]);
+#pragma unroll
+        for (int k = 0; k < 8; ++k) { out[k] = float(bytes[k]) * this->scale[r]; }
+    }
+};
+
+template <>
+struct Columns<Form::Q6> : BitsColumns<Form::Q6> {
+    uint2 word[kWarpRows];
+
+    __device__ __forceinline__ void load(const unsigned char* at, const unsigned short* scales,
+                                         int r, int cols, int c, int lane) {
+        // Eight codes occupy six bytes. The aligned words enclosing them start at byte
+        // 0, 4, 12 or 16 within a block. Neither load crosses the end of that block.
+        const auto* p = reinterpret_cast<const unsigned*>(at) +
+                        std::int64_t(r) * (cols / 32) * 6 + 48 * c + (3 * lane) / 2;
+        word[r] = make_uint2(p[0], p[1]);
+        this->load_scales(scales, r, cols, c, lane);
+    }
+
+    __device__ __forceinline__ void values(int r, int lane, float (&out)[8]) const {
+        const unsigned a = word[r].x, b = word[r].y;
+        const unsigned lo = __funnelshift_r(a, b, (lane & 1) * 16);
+        const unsigned hi = (lane & 1) ? b >> 8 : __funnelshift_r(a, b, 24);
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            out[k]     = float(int((lo >> (6 * k)) & 63u) - 31) * this->scale[r];
+            out[4 + k] = float(int((hi >> (6 * k)) & 63u) - 31) * this->scale[r];
+        }
+    }
+};
+
 // Warp w of a block holds kWarpRows rows, each as 32 partial FP32 sums; lane l multiplies columns
 // 8 l .. 8 l + 7 of every 256, the next 256 already on their way. With S the block first copies the
 // call's input rows to shared memory, where its eight warps read them: they no longer bring every
@@ -111,10 +170,16 @@ template <int N, Form F, bool S>
 __device__ __forceinline__ void project_rows(const Projection& part, int first,
                                              const B* __restrict__ x, int cols, int n) {
     const int lane = threadIdx.x & 31, chunks = cols / kChunk;
-    const std::int64_t row_bytes = F == Form::Coded ? chunks * ops::detail::kCodedBytes<kChunk>
-                                   : F == Form::Mxfp8 ? std::int64_t(cols)
-                                                      : std::int64_t(cols) * 2;
+    const std::int64_t row_bytes = F == Form::Coded    ? chunks * ops::detail::kCodedBytes<kChunk>
+                                   : F == Form::Q6     ? std::int64_t(cols / 32) * 24
+                                   : F == Form::Mxfp8 || F == Form::Q8 ? std::int64_t(cols)
+                                                                        : std::int64_t(cols) * 2;
     const auto* w = static_cast<const unsigned char*>(part.weights.data) + first * row_bytes;
+    const auto* bits_scales =
+        part.weights.bits
+            ? static_cast<const unsigned short*>(part.weights.scales) +
+                  std::int64_t(first) * (cols / 32)
+            : nullptr;
     const auto* v = reinterpret_cast<const uint4*>(x) + lane;
 
     extern __shared__ uint4 staged[]; // S: the call's n input rows
@@ -131,6 +196,8 @@ __device__ __forceinline__ void project_rows(const Projection& part, int first,
             if constexpr (F == Form::Mxfp8) {
                 z.w.load(w, static_cast<const unsigned char*>(part.weights.scales), first + r, r,
                          cols, c, lane);
+            } else if constexpr (F == Form::Q8 || F == Form::Q6) {
+                z.w.load(w, bits_scales, r, cols, c, lane);
             } else {
                 z.w.load(w, r, cols, c, lane);
             }
@@ -147,57 +214,94 @@ __device__ __forceinline__ void project_rows(const Projection& part, int first,
     const auto add = [&](const Chunk& z, int c) {
         if (c >= chunks) { return; }
         if constexpr (S) { // the weights first, then each token's input read once from shared memory
-            float2 wv[kWarpRows][4];
+            if constexpr (F == Form::Q8 || F == Form::Q6) {
+                float wv[kWarpRows][8];
 #pragma unroll
-            for (int r = 0; r < kWarpRows; ++r) {
-                if constexpr (F == Form::Mxfp8) {
-                    z.w.values(r, wv[r]);
-                } else {
-                    const uint4 words = z.w.words(r, lane);
-                    wv[r][0] = pair_of(words.x), wv[r][1] = pair_of(words.y);
-                    wv[r][2] = pair_of(words.z), wv[r][3] = pair_of(words.w);
+                for (int r = 0; r < kWarpRows; ++r) { z.w.values(r, lane, wv[r]); }
+#pragma unroll
+                for (int t = 0; t < N; ++t) {
+                    if (t >= n) { continue; }
+                    const uint4 in = staged[t * (cols / 8) + 32 * c + lane];
+                    const float2 p = pair_of(in.x), q = pair_of(in.y), s = pair_of(in.z),
+                                 u = pair_of(in.w);
+                    const float xv[8] = {p.x, p.y, q.x, q.y, s.x, s.y, u.x, u.y};
+#pragma unroll
+                    for (int r = 0; r < kWarpRows; ++r) {
+                        float f = sum[r][t];
+#pragma unroll
+                        for (int k = 0; k < 8; ++k) { f = fmaf(wv[r][k], xv[k], f); }
+                        sum[r][t] = f;
+                    }
                 }
-            }
-#pragma unroll
-            for (int t = 0; t < N; ++t) {
-                if (t >= n) { continue; }
-                const uint4 in = staged[t * (cols / 8) + 32 * c + lane];
-                const float2 p = pair_of(in.x), q = pair_of(in.y), s = pair_of(in.z),
-                             u = pair_of(in.w);
+            } else {
+                float2 wv[kWarpRows][4];
 #pragma unroll
                 for (int r = 0; r < kWarpRows; ++r) {
-                    const float2 a = wv[r][0], b = wv[r][1], d = wv[r][2], e = wv[r][3];
-                    float f = sum[r][t];
-                    f = fmaf(a.x, p.x, f), f = fmaf(a.y, p.y, f);
-                    f = fmaf(b.x, q.x, f), f = fmaf(b.y, q.y, f);
-                    f = fmaf(d.x, s.x, f), f = fmaf(d.y, s.y, f);
-                    f = fmaf(e.x, u.x, f), f = fmaf(e.y, u.y, f);
-                    sum[r][t] = f;
+                    if constexpr (F == Form::Mxfp8) {
+                        z.w.values(r, wv[r]);
+                    } else {
+                        const uint4 words = z.w.words(r, lane);
+                        wv[r][0] = pair_of(words.x), wv[r][1] = pair_of(words.y);
+                        wv[r][2] = pair_of(words.z), wv[r][3] = pair_of(words.w);
+                    }
+                }
+#pragma unroll
+                for (int t = 0; t < N; ++t) {
+                    if (t >= n) { continue; }
+                    const uint4 in = staged[t * (cols / 8) + 32 * c + lane];
+                    const float2 p = pair_of(in.x), q = pair_of(in.y), s = pair_of(in.z),
+                                 u = pair_of(in.w);
+#pragma unroll
+                    for (int r = 0; r < kWarpRows; ++r) {
+                        const float2 a = wv[r][0], b = wv[r][1], d = wv[r][2], e = wv[r][3];
+                        float f = sum[r][t];
+                        f = fmaf(a.x, p.x, f), f = fmaf(a.y, p.y, f);
+                        f = fmaf(b.x, q.x, f), f = fmaf(b.y, q.y, f);
+                        f = fmaf(d.x, s.x, f), f = fmaf(d.y, s.y, f);
+                        f = fmaf(e.x, u.x, f), f = fmaf(e.y, u.y, f);
+                        sum[r][t] = f;
+                    }
                 }
             }
-            return;
-        }
+        } else {
 #pragma unroll
-        for (int r = 0; r < kWarpRows; ++r) {
-            float2 a, b, d, e;
-            if constexpr (F == Form::Mxfp8) {
-                float2 w[4];
-                z.w.values(r, w);
-                a = w[0], b = w[1], d = w[2], e = w[3];
-            } else {
-                const uint4 words = z.w.words(r, lane);
-                a = pair_of(words.x), b = pair_of(words.y), d = pair_of(words.z), e = pair_of(words.w);
-            }
+            for (int r = 0; r < kWarpRows; ++r) {
+                if constexpr (F == Form::Q8 || F == Form::Q6) {
+                    float weight[8];
+                    z.w.values(r, lane, weight);
 #pragma unroll
-            for (int t = 0; t < N; ++t) {
-                const float2 p = pair_of(z.x[t].x), q = pair_of(z.x[t].y), s = pair_of(z.x[t].z),
-                             u = pair_of(z.x[t].w);
-                float f        = sum[r][t];
-                f = fmaf(a.x, p.x, f), f = fmaf(a.y, p.y, f);
-                f = fmaf(b.x, q.x, f), f = fmaf(b.y, q.y, f);
-                f = fmaf(d.x, s.x, f), f = fmaf(d.y, s.y, f);
-                f = fmaf(e.x, u.x, f), f = fmaf(e.y, u.y, f);
-                sum[r][t] = f;
+                    for (int t = 0; t < N; ++t) {
+                        const float2 p = pair_of(z.x[t].x), q = pair_of(z.x[t].y),
+                                     s = pair_of(z.x[t].z), u = pair_of(z.x[t].w);
+                        const float xv[8] = {p.x, p.y, q.x, q.y, s.x, s.y, u.x, u.y};
+                        float f           = sum[r][t];
+#pragma unroll
+                        for (int k = 0; k < 8; ++k) { f = fmaf(weight[k], xv[k], f); }
+                        sum[r][t] = f;
+                    }
+                } else {
+                    float2 a, b, d, e;
+                    if constexpr (F == Form::Mxfp8) {
+                        float2 w[4];
+                        z.w.values(r, w);
+                        a = w[0], b = w[1], d = w[2], e = w[3];
+                    } else {
+                        const uint4 words = z.w.words(r, lane);
+                        a = pair_of(words.x), b = pair_of(words.y), d = pair_of(words.z),
+                        e = pair_of(words.w);
+                    }
+#pragma unroll
+                    for (int t = 0; t < N; ++t) {
+                        const float2 p = pair_of(z.x[t].x), q = pair_of(z.x[t].y),
+                                     s = pair_of(z.x[t].z), u = pair_of(z.x[t].w);
+                        float f        = sum[r][t];
+                        f = fmaf(a.x, p.x, f), f = fmaf(a.y, p.y, f);
+                        f = fmaf(b.x, q.x, f), f = fmaf(b.y, q.y, f);
+                        f = fmaf(d.x, s.x, f), f = fmaf(d.y, s.y, f);
+                        f = fmaf(e.x, u.x, f), f = fmaf(e.y, u.y, f);
+                        sum[r][t] = f;
+                    }
+                }
             }
         }
     };
@@ -255,7 +359,11 @@ __global__ void __launch_bounds__(32 * kWarps<S>)
     }
     const Projection& part = parts.at[which];
     const int first        = tile * kRows + (threadIdx.x >> 5) * kWarpRows;
-    if (part.weights.coded) {
+    if (part.weights.bits == 8) {
+        project_rows<N, Form::Q8, S>(part, first, x, cols, n);
+    } else if (part.weights.bits == 6) {
+        project_rows<N, Form::Q6, S>(part, first, x, cols, n);
+    } else if (part.weights.coded) {
         project_rows<N, Form::Coded, S>(part, first, x, cols, n);
     } else if (Mxfp8 && part.weights.scales) {
         project_rows<N, Form::Mxfp8, S>(part, first, x, cols, n);
@@ -311,6 +419,66 @@ __global__ void __launch_bounds__(256)
     reinterpret_cast<uint4*>(out)[i] = {w[0], w[1], w[2], w[3]};
 }
 
+template <int Bits>
+__global__ void __launch_bounds__(256)
+    rows_decode_kernel(const unsigned char* __restrict__ codes,
+                       const unsigned short* __restrict__ scales, int cols,
+                       B* __restrict__ out, std::int64_t count) {
+    const std::int64_t i = std::int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= count) { return; }
+    const std::int64_t block = i / 32;
+    const float scale        = __half2float(__ushort_as_half(scales[block]));
+    int code;
+    if constexpr (Bits == 8) {
+        code = int(static_cast<signed char>(codes[i]));
+    } else {
+        const auto* words =
+            reinterpret_cast<const unsigned long long*>(codes + block * 24);
+        const int e = int(i & 31), bit = 6 * e, at = bit >> 6, shift = bit & 63;
+        unsigned long long bits = words[at] >> shift;
+        if (shift > 58) { bits |= words[at + 1] << (64 - shift); }
+        code = int(unsigned(bits) & 63u) - 31;
+    }
+    out[i] = __float2bfloat16_rn(scale * float(code));
+}
+
+__global__ void __launch_bounds__(256)
+    quantize_rows_kernel(const B* __restrict__ in, int bits, unsigned char* __restrict__ codes,
+                         unsigned short* __restrict__ scales, std::int64_t blocks) {
+    const std::int64_t block = std::int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (block >= blocks) { return; }
+    const B* source   = in + block * 32;
+    const float level = bits == 6 ? 31.0F : 127.0F;
+    float amax        = 0.0F;
+#pragma unroll
+    for (int j = 0; j < 32; ++j) { amax = fmaxf(amax, fabsf(__bfloat162float(source[j]))); }
+    const float scale = amax / level;
+    scales[block]     = __half_as_ushort(__float2half(scale));
+    int q[32];
+#pragma unroll
+    for (int j = 0; j < 32; ++j) {
+        const float v = scale > 0.0F ? __bfloat162float(source[j]) / scale : 0.0F;
+        q[j]          = min(max(int(lroundf(v)), -int(level)), int(level));
+    }
+    if (bits == 8) {
+        auto* out = reinterpret_cast<signed char*>(codes + block * 32);
+#pragma unroll
+        for (int j = 0; j < 32; ++j) { out[j] = static_cast<signed char>(q[j]); }
+    } else {
+        unsigned long long word[3] = {0, 0, 0};
+#pragma unroll
+        for (int j = 0; j < 32; ++j) {
+            const auto code = static_cast<unsigned long long>(q[j] + 31);
+            const int bit = 6 * j, at = bit >> 6, shift = bit & 63;
+            word[at] |= code << shift;
+            if (shift > 58) { word[at + 1] |= code >> (64 - shift); }
+        }
+        auto* out = reinterpret_cast<unsigned long long*>(codes + block * 24);
+#pragma unroll
+        for (int k = 0; k < 3; ++k) { out[k] = word[k]; }
+    }
+}
+
 } // namespace
 
 void project(const Projection* list, int count, const B* x, int cols, int n, cudaStream_t stream) {
@@ -334,6 +502,21 @@ void project(const Projection* list, int count, const B* x, int cols, int n, cud
 }
 
 void decode(const Matrix& matrix, int first, int rows, int cols, B* out, cudaStream_t stream) {
+    if (matrix.bits == 8 || matrix.bits == 6) {
+        const auto* codes = static_cast<const unsigned char*>(matrix.data) +
+                            rows_code_bytes(matrix.bits, first, cols);
+        const auto* scales = static_cast<const unsigned short*>(matrix.scales) +
+                             std::int64_t(first) * (cols / 32);
+        const std::int64_t count = std::int64_t(rows) * cols;
+        const auto grid          = static_cast<unsigned>((count + 255) / 256);
+        if (matrix.bits == 8) {
+            rows_decode_kernel<8><<<grid, 256, 0, stream>>>(codes, scales, cols, out, count);
+        } else {
+            rows_decode_kernel<6><<<grid, 256, 0, stream>>>(codes, scales, cols, out, count);
+        }
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
     const auto* codes =
         static_cast<const unsigned char*>(matrix.data) + matrix_bytes(matrix, first, cols);
     const std::int64_t values = std::int64_t(rows) * cols;
@@ -346,6 +529,19 @@ void decode(const Matrix& matrix, int first, int rows, int cols, B* out, cudaStr
     mxfp8_words<<<unsigned((eights + 255) / 256), 256, 0, stream>>>(
         codes, static_cast<const unsigned char*>(matrix.scales) + std::int64_t(first) * cols / 32,
         eights, out);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void quantize_rows(const B* in, int rows, int cols, int bits, void* packed,
+                   cudaStream_t stream) {
+    if (cols % 32 || (bits != 6 && bits != 8)) {
+        throw std::invalid_argument("Mistral 5 row quantization: bad shape or width");
+    }
+    auto* codes  = static_cast<unsigned char*>(packed);
+    auto* scales = reinterpret_cast<unsigned short*>(codes + rows_scale_offset(bits, rows, cols));
+    const std::int64_t blocks = std::int64_t(rows) * (cols / 32);
+    quantize_rows_kernel<<<static_cast<unsigned>((blocks + 255) / 256), 256, 0, stream>>>(
+        in, bits, codes, scales, blocks);
     CUDA_CHECK(cudaGetLastError());
 }
 

@@ -48,6 +48,7 @@ struct ExecutorOptions {
     std::uint32_t draft_tokens  = 0;
     bool checkpoints            = true;
     std::optional<std::uint64_t> expert_cache_bytes;
+    bool expert_lock = false; // ExpertDeliveryOptions::lock_primed
     std::optional<ExpertRouteCounts> expert_profile;
     std::optional<float> expert_dma_share;
     std::uint32_t expert_cpu_threads = 0;

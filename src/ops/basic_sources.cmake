@@ -117,7 +117,7 @@ set_source_files_properties(
 set_source_files_properties("${CMAKE_CURRENT_LIST_DIR}/moe_experts/gguf_expert_cpu.cpp"
   PROPERTIES COMPILE_OPTIONS "${gguf_cpu_no_contract}")
 
-if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
+if(NOT NINFER_FORCE_SCALAR_CPU AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
   set(cpu_expert_dir "${CMAKE_CURRENT_LIST_DIR}/moe_experts")
   target_sources(ninfer_ops PRIVATE
     "${cpu_expert_dir}/moe_expert_cpu_avx2.cpp"

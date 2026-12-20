@@ -1,14 +1,116 @@
 #include "models/mistral5/model.h"
 #include "artifact/views.h"
+#include "core/device_buffer.h"
+#include "core/device_launch.h"
 #include "core/tensor_split.h"
 #include "core/weight_view.h"
+#include "models/expert_pinning.h"
+#include "models/mistral5/kernels.h"
 #include "models/qwen3_5/frontend/tokenizer.h"
 
 #include <algorithm>
+#include <bit>
+#include <cmath>
+#include <cstring>
+#include <cstdio>
 #include <stdexcept>
+#include <string_view>
 #include <tuple>
 #include <type_traits>
 #include <utility>
+
+namespace {
+
+// BF16 bits to FP32.
+[[nodiscard]] float bf16_float(std::uint16_t bits) {
+    const std::uint32_t wide = std::uint32_t(bits) << 16;
+    float out;
+    std::memcpy(&out, &wide, sizeof(out));
+    return out;
+}
+
+// FP32 to FP16 bits, round to nearest even. Quantization scales are small positive values far
+// from the overflow and underflow edges, where this stays exact to <0.1%.
+[[nodiscard]] std::uint16_t float_half(float value) {
+    std::uint32_t x;
+    std::memcpy(&x, &value, sizeof(x));
+    const std::uint32_t sign = (x & 0x80000000U) >> 16;
+    int exponent             = int((x >> 23) & 0xffU) - 127 + 15;
+    std::uint32_t mantissa   = x & 0x7fffffU;
+    if (exponent >= 31) { return static_cast<std::uint16_t>(sign | 0x7c00U); }
+    if (exponent <= 0) {
+        if (exponent < -10) { return static_cast<std::uint16_t>(sign); }
+        mantissa |= 0x800000U;
+        const std::uint32_t shift = static_cast<std::uint32_t>(14 - exponent);
+        const std::uint32_t add = ((1U << (shift - 1)) - 1U) + ((mantissa >> shift) & 1U);
+        return static_cast<std::uint16_t>(sign | ((mantissa + add) >> shift));
+    }
+    const std::uint32_t add = 0xfffU + ((mantissa >> 13) & 1U);
+    return static_cast<std::uint16_t>(sign | (std::uint32_t(exponent) << 10) +
+                                       ((mantissa + add) >> 13));
+}
+
+// A 12-bit block (QType::BF16_C12_G256) of 256 values in 400 bytes to its BF16 words, exactly
+// (the layout in core/qtype.h; the device decoder is ops/hyper_connection/coded_bf16.cuh).
+void decode_c12_block(const std::byte* block, std::uint16_t* out) {
+    const auto* bytes = reinterpret_cast<const unsigned char*>(block);
+    std::uint32_t tail[4];
+    std::memcpy(tail, bytes + 384, 16);
+    const unsigned base = tail[0] & 0xffU;
+    for (int i = 0; i < 256; ++i) {
+        const unsigned code_byte = bytes[256 + (i / 8) * 4 + (i % 8) % 4];
+        const unsigned nibble    = (i % 8) < 4 ? code_byte & 0xfU : code_byte >> 4;
+        const unsigned high      = (base + (nibble & 7U)) | ((nibble & 8U) << 4);
+        out[i]                   = static_cast<std::uint16_t>((high << 8) | bytes[i]);
+    }
+    const int fixes = int((tail[0] >> 8) & 0xffU);
+    for (int k = 0; k < fixes; ++k) {
+        const unsigned word   = tail[(k + 1) >> 1];
+        const unsigned record = (word >> (16 * ((k + 1) & 1))) & 0xffffU;
+        const int index       = int(record & 511U);
+        if (index < 256) {
+            out[index] = static_cast<std::uint16_t>((out[index] & 0x80ffU) | ((record >> 9) << 8));
+        }
+    }
+}
+
+// BF16 words [rows, cols] to the --dense-bits layout kernels::quantize_rows writes, on the host:
+// codes block by block (32 values), then every block's FP16 scale.
+void quantize_rows_host(const std::uint16_t* source, std::int64_t rows, int cols, int bits,
+                        std::byte* packed) {
+    const std::size_t blocks  = std::size_t(rows) * std::size_t(cols / 32);
+    const std::size_t scale_at =
+        std::size_t(ninfer::models::mistral5::kernels::rows_scale_offset(bits, rows, cols));
+    const float levels = bits == 6 ? 31.0F : 127.0F;
+    for (std::size_t block = 0; block < blocks; ++block) {
+        const std::uint16_t* in = source + block * 32;
+        float amax              = 0.0F;
+        for (int j = 0; j < 32; ++j) { amax = std::max(amax, std::fabs(bf16_float(in[j]))); }
+        const float scale  = amax / levels;
+        const auto half    = float_half(scale);
+        std::memcpy(packed + scale_at + block * 2, &half, 2);
+        int q[32];
+        for (int j = 0; j < 32; ++j) {
+            const float v = scale > 0.0F ? bf16_float(in[j]) / scale : 0.0F;
+            q[j]          = std::clamp(int(std::lround(v)), -int(levels), int(levels));
+        }
+        if (bits == 8) {
+            auto* out = reinterpret_cast<std::int8_t*>(packed + block * 32);
+            for (int j = 0; j < 32; ++j) { out[j] = static_cast<std::int8_t>(q[j]); }
+        } else {
+            std::uint64_t word[3] = {0, 0, 0};
+            for (int j = 0; j < 32; ++j) {
+                const auto code = std::uint64_t(q[j] + 31);
+                const int bit = 6 * j, at = bit >> 6, shift = bit & 63;
+                word[at] |= code << shift;
+                if (shift > 58) { word[at + 1] |= code >> (64 - shift); }
+            }
+            std::memcpy(packed + block * 24, word, 24);
+        }
+    }
+}
+
+} // namespace
 
 namespace ninfer::models::mistral5 {
 
@@ -25,7 +127,10 @@ namespace {
 template <class G>
 std::unique_ptr<Model> load_as(const artifact::Reader& reader, const std::filesystem::path& path,
                                ExpertResidency placement, std::optional<std::uint64_t> host_bytes,
-                               std::optional<std::uint64_t> locked_bytes, bool mtp,
+                               std::optional<std::uint64_t> locked_bytes,
+                               const std::filesystem::path& routing_profile,
+                               std::optional<std::uint64_t> expert_cache_bytes,
+                               std::uint32_t max_context, int dense_bits, bool head_q6, bool mtp,
                                bool draft_head, bool vision, bool stream_vision,
                                bool host_embedding, DeviceContext& device,
                                const StartupObserver* observer,
@@ -134,10 +239,98 @@ std::unique_ptr<Model> load_as(const artifact::Reader& reader, const std::filesy
         if (where == artifact::Residency::Pinned) { pinned.emplace_back(data, object); }
         return ref;
     };
+    // --dense-bits: a dense Matrix requantized at load. Its BF16 words (the artifact's own, or
+    // its 12-bit blocks decoded here) are read from the files as it is bound, encoded, uploaded
+    // and dropped: no BF16 device or host copy stays. `kind` selects the mix's width.
+    const auto bind_dense = [&](Matrix& slot, const std::string& name, artifact::Shape shape,
+                                const char* kind, int head_bits = 0) {
+        int bits = &slot == &out.head ? head_bits : dense_bits;
+        if (bits == -1) { // the mix: the wide readers at 8, the rest at 6
+            bits = std::string_view(kind) == "mixer" || std::string_view(kind) == "index" ||
+                           std::string_view(kind) == "mtp"
+                       ? 8
+                       : 6;
+        }
+        const std::int64_t rows = std::int64_t(shape[0]), cols = std::int64_t(shape[1]);
+        if (bits == 0 || cols % 32 != 0) {
+            bind(slot, name, std::move(shape));
+            return;
+        }
+        const auto& binding = reader.directory().bindings.at(component + name);
+        if (binding.parts.size() != 1 || binding.parts[0].begin != 0) {
+            throw artifact::ArtifactError(name +
+                                          " needs a contiguous weight at the start of its object");
+        }
+        const auto object  = binding.parts.front().object;
+        const QType stored = reader.geometry(object).format;
+        std::vector<std::uint16_t> words;
+        words.resize(std::size_t(rows * cols));
+        if (stored == QType::BF16) {
+            auto ref = binder.parameter(component + name, shape, artifact::Residency::Values,
+                                        std::nullopt);
+            const auto values = binder.values(ref.binding, QType::BF16);
+            std::memcpy(words.data(), values.data.data(), values.data.size());
+        } else if (stored == QType::BF16_C12_G256) {
+            const auto& tensor = reader.directory().tensor(object);
+            std::vector<std::byte> coded(tensor.bytes);
+            reader.read_into(tensor.offset, coded);
+            const std::size_t blocks = std::size_t(rows * cols) / 256;
+            if (coded.size() != blocks * 400) {
+                throw artifact::ArtifactError(name + " needs whole 12-bit blocks");
+            }
+            for (std::size_t block = 0; block < blocks; ++block) {
+                decode_c12_block(coded.data() + block * 400, words.data() + block * 256);
+            }
+        } else if (stored == QType::MXFP8) {
+            // MXFP8 rows: an E4M3 code a value, then one E8M0 exponent a row's 32 values
+            // (RowSplit, scales after the codes). Decode to BF16 words exactly, then requantize.
+            const auto& tensor = reader.directory().tensor(object);
+            std::vector<std::byte> raw(tensor.bytes);
+            reader.read_into(tensor.offset, raw);
+            const std::size_t codes = std::size_t(rows * cols);
+            const std::size_t scales_at = std::size_t(reader.geometry(object).scale_offset);
+            if (raw.size() < scales_at + codes / 32) {
+                throw artifact::ArtifactError(name + " needs whole MXFP8 rows");
+            }
+            const auto* code = reinterpret_cast<const unsigned char*>(raw.data());
+            const auto* scale = code + scales_at;
+            for (std::size_t i = 0; i < codes; ++i) {
+                const unsigned char c = code[i];
+                const int sign = (c >> 7) & 1, exp = (c >> 3) & 15, mant = c & 7;
+                float v;
+                if (exp == 0) { v = std::ldexp(float(mant) / 8.0F, -6); }
+                else if (exp == 15 && mant == 7) { v = 0.0F; } // NaN code: never stored
+                else { v = std::ldexp(1.0F + float(mant) / 8.0F, exp - 7); }
+                if (sign) { v = -v; }
+                v = std::ldexp(v, int(scale[i / 32]) - 127);
+                const unsigned bits32 = std::bit_cast<unsigned>(v);
+                words[i] = std::uint16_t(bits32 >> 16);
+            }
+        } else {
+            throw artifact::ArtifactError(name + " needs BF16 words, plain or in 12 bits each");
+        }
+        std::vector<std::byte> packed(std::size_t(kernels::rows_bytes(bits, rows, int(cols))));
+        quantize_rows_host(words.data(), rows, int(cols), bits, packed.data());
+        DeviceBuffer storage(packed.size());
+        storage.copy_from_host(packed.data(), packed.size());
+        slot.data   = storage.p;
+        slot.scales = static_cast<const std::byte*>(storage.p) +
+                      kernels::rows_scale_offset(bits, rows, int(cols));
+        slot.bits   = bits;
+        slot.values = rows * cols;
+        out.coded   = true; // a wide call decodes it like a coded matrix (executor's words)
+        if (&slot != &out.head) { out.coded_values = std::max(out.coded_values, slot.values); }
+        out.dense_storage.push_back(std::move(storage));
+    };
     const auto table =
         bind(out.embedding, "tok_embeddings/weight", {vocab, hidden}, QType::BF16,
              host_embedding ? artifact::Residency::Mapped : artifact::Residency::Device);
-    bind(out.head, "output/weight", {vocab, hidden});
+    const int head_bits = head_q6 ? 6 : 0;
+    bind_dense(out.head, "output/weight", {vocab, hidden}, "head", head_bits);
+    if (head_bits) {
+        std::fprintf(stderr, "Mistral 5: output head %d bits, %.0f MiB\n", head_bits,
+                     double(kernels::rows_bytes(head_bits, vocab, hidden)) / 1048576);
+    }
     bind(out.norm, "norm/weight", {hidden});
     bind(out.readout, "wide_residual_readout/read_logit", {3});
     std::vector<ExpertBankReferences> banks;
@@ -179,7 +372,7 @@ std::unique_ptr<Model> load_as(const artifact::Reader& reader, const std::filesy
             bind(d.norm_e, "norm_e/weight", {hidden});
             bind(d.norm_h, "norm_h/weight", {hidden});
             bind(d.norm, "norm/weight", {hidden});
-            bind(d.linear, "linear/weight", {hidden, hidden * 2});
+            bind_dense(d.linear, "linear/weight", {hidden, hidden * 2}, "mtp");
         }
         if (pattern[i] == 'E') { continue; }
         auto& l               = drafting ? out.mtp->layer : out.layers.emplace_back();
@@ -196,35 +389,35 @@ std::unique_ptr<Model> load_as(const artifact::Reader& reader, const std::filesy
         };
         if (l.kind == '-') {
             connection(l.ffn, "ffn");
-            bind(l.up, p + "ffn/ffn/w1/weight", {G::mlp, hidden});
-            bind(l.down, p + "ffn/ffn/w2/weight", {hidden, G::mlp});
+            bind_dense(l.up, p + "ffn/ffn/w1/weight", {G::mlp, hidden}, "dense");
+            bind_dense(l.down, p + "ffn/ffn/w2/weight", {hidden, G::mlp}, "dense");
             continue;
         }
         connection(l.mixer, "attention");
         const auto a = p + "attention/";
         if (l.kind == 'M') {
             l.state = out.recurrent++;
-            bind(l.q, a + "wq/weight", {gdp_q, hidden});
-            bind(l.k, a + "wk/weight", {gdp_k, hidden});
-            bind(l.v, a + "wv/weight", {gdp_v, hidden});
+            bind_dense(l.q, a + "wq/weight", {gdp_q, hidden}, "mixer");
+            bind_dense(l.k, a + "wk/weight", {gdp_k, hidden}, "mixer");
+            bind_dense(l.v, a + "wv/weight", {gdp_v, hidden}, "mixer");
             bind(l.q_conv, a + "q_conv1d/weight", {gdp_q, 4});
             bind(l.k_conv, a + "k_conv1d/weight", {gdp_k, 4});
             bind(l.v_conv, a + "v_conv1d/weight", {gdp_v, 4});
             bind(l.decay, a + "w_decay/weight", {heads, hidden});
             bind(l.beta, a + "w_beta/weight", {3 * heads, hidden});
-            bind(l.gate, a + "wo_gate/weight", {gdp_out, hidden});
+            bind_dense(l.gate, a + "wo_gate/weight", {gdp_out, hidden}, "mixer");
             bind(l.a_log, a + "decay/A_log", {heads});
             bind(l.dt, a + "decay/dt_bias", {heads});
             bind(l.o_norm, a + "o_norm/weight", {gdp_out});
-            bind(l.out, a + "wo/weight", {hidden, gdp_out});
+            bind_dense(l.out, a + "wo/weight", {hidden, gdp_out}, "mixer");
         } else {
             l.state = out.attention++;
-            bind(l.q, a + "wq/weight", {attention_width, hidden});
-            bind(l.k, a + "wk/weight", {256, hidden});
-            bind(l.v, a + "wv/weight", {256, hidden});
-            bind(l.out, a + "wo/weight", {hidden, attention_width});
+            bind_dense(l.q, a + "wq/weight", {attention_width, hidden}, "attn");
+            bind_dense(l.k, a + "wk/weight", {256, hidden}, "attn");
+            bind_dense(l.v, a + "wv/weight", {256, hidden}, "attn");
+            bind_dense(l.out, a + "wo/weight", {hidden, attention_width}, "attn");
             const auto j = a + "indexer/";
-            bind(l.idx_q, j + "wq_b/weight", {index_q, hidden});
+            bind_dense(l.idx_q, j + "wq_b/weight", {index_q, hidden}, "index");
             bind(l.idx_k, j + "wk/weight", {128, hidden});
             bind(l.idx_w, j + "weights_proj/weight", {G::index_heads, hidden});
             bind(l.idx_norm, j + "q_input_norm/weight", {hidden});
@@ -241,11 +434,11 @@ std::unique_ptr<Model> load_as(const artifact::Reader& reader, const std::filesy
         }
         bind(l.router, p + "gate/weight", {experts, hidden});
         bind(l.bias, p + "router_biases", {experts}, QType::FP32);
-        bind(l.compress, p + "routed_expert_down_proj/weight", {latent, hidden});
+        bind_dense(l.compress, p + "routed_expert_down_proj/weight", {latent, hidden}, "latent");
         bind(l.latent_norm, p + "routed_expert_norm/weight", {latent});
-        bind(l.expand, p + "routed_expert_up_proj/weight", {hidden, latent});
-        bind(l.up, p + "shared_experts/w1/weight", {width, hidden});
-        bind(l.down, p + "shared_experts/w2/weight", {hidden, width});
+        bind_dense(l.expand, p + "routed_expert_up_proj/weight", {hidden, latent}, "latent");
+        bind_dense(l.up, p + "shared_experts/w1/weight", {width, hidden}, "shared");
+        bind_dense(l.down, p + "shared_experts/w2/weight", {hidden, width}, "shared");
         const auto where = placement == ExpertResidency::Device ? artifact::Residency::Device
                            : placement == ExpertResidency::Host ? artifact::Residency::PinnedOrFiles
                                                                 : artifact::Residency::Values;
@@ -330,8 +523,40 @@ std::unique_ptr<Model> load_as(const artifact::Reader& reader, const std::filesy
     }
     StoredExpertBanks stored(reader, banks,
                              {.experts = experts, .width = width, .input = latent, .gated = false});
-    out.backing = artifact::materialize(reader, std::move(binder).finish(), device, observer,
-                                        nullptr,
+    auto plan = std::move(binder).finish();
+    if (placement == ExpertResidency::Host) {
+        // The device cache the pinning may assume, since it leaves those experts out of host
+        // memory: what is free after the plan's device weights, less what the executor then takes
+        // (KV, workspace, the layer banks and the cache's reserve). An expert assumed cached that
+        // finds no slot is read from the files at every miss, so this stays under the cache the
+        // executor logs; a lower figure only duplicates experts in host memory.
+        std::optional<std::uint64_t> assumed = expert_cache_bytes;
+        if (!assumed) {
+            std::size_t free = 0, total = 0;
+            CUDA_CHECK(cudaMemGetInfo(&free, &total));
+            const std::uint64_t planned = plan.device_capacity(0);
+            // What the executor then takes: a fixed part (workspace, layer banks, the cache's
+            // reserve) and the sequence state, which grows with the context. Measured on an
+            // RTX 3090: the state was 382 MiB at 64K tokens and 1366 MiB at 256K (5248 bytes a
+            // token and 54 MiB), and 5632 MiB in all left no hot expert without a place at 64K.
+            // Free memory already excludes the re-packed dense weights. The two prefill
+            // banks can lend slots during decode, but are not permanent homes. Allow for
+            // allocation rounding, and never subtract the short-context KV loan here.
+            constexpr std::uint64_t kFixed = 5344ULL << 20, kStateBytesPerToken = 5248;
+            const std::uint64_t after = kFixed + kStateBytesPerToken * max_context +
+                                        (mtp ? (64ULL << 20) + 1280ULL * max_context : 0);
+            assumed = free > planned + after ? free - planned - after : 0;
+            std::fprintf(stderr,
+                         "Mistral 5: pinning assumes a %.0f MiB expert cache (%.0f MiB free, "
+                         "%.0f MiB of device weights planned)\n",
+                         double(*assumed) / 1048576, double(free) / 1048576,
+                         double(planned) / 1048576);
+        }
+        // The most routed experts first across every layer, not the artifact's first banks whole.
+        order_pinned_experts(plan, device, reader, "mistral5", stored.pieces(),
+                             {.profile = routing_profile, .cache_bytes = assumed});
+    }
+    out.backing = artifact::materialize(reader, std::move(plan), device, observer, nullptr,
                                         {.files_after_bytes  = host_bytes,
                                          .locked_after_bytes = locked_bytes});
     for (const auto& [slot, id] : pending) { *slot = out.backing.device_parent(id).data; }
@@ -374,15 +599,19 @@ std::unique_ptr<Model> load_as(const artifact::Reader& reader, const std::filesy
 
 std::unique_ptr<Model> load(const artifact::Reader& reader, const std::filesystem::path& path,
                             ExpertResidency placement, std::optional<std::uint64_t> host_bytes,
-                            std::optional<std::uint64_t> locked_bytes, bool mtp, bool draft_head,
-                            bool vision, bool stream_vision, bool host_embedding,
-                            DeviceContext& device,
+                            std::optional<std::uint64_t> locked_bytes,
+                            const std::filesystem::path& routing_profile,
+                            std::optional<std::uint64_t> expert_cache_bytes,
+                            std::uint32_t max_context, int dense_bits, bool head_q6, bool mtp,
+                            bool draft_head, bool vision, bool stream_vision,
+                            bool host_embedding, DeviceContext& device,
                             const StartupObserver* observer, std::span<const double> expert_split,
                             const ExpertRouteCounts& expert_counts) {
     const auto& c = reader.directory().component("text").config;
     const auto as = c.at("dim") == Flash::hidden ? &load_as<Flash> : &load_as<Nano>;
-    return as(reader, path, placement, host_bytes, locked_bytes, mtp, draft_head, vision,
-              stream_vision, host_embedding, device, observer, expert_split, expert_counts);
+    return as(reader, path, placement, host_bytes, locked_bytes, routing_profile, expert_cache_bytes,
+              max_context, dense_bits, head_q6, mtp, draft_head, vision, stream_vision,
+              host_embedding, device, observer, expert_split, expert_counts);
 }
 
 } // namespace ninfer::models::mistral5

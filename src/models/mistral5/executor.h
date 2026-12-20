@@ -26,6 +26,7 @@ struct Options {
     // Sequence images start with their whole blocks of positions (core/image_blocks.h), so later
     // images of the same state share them in the context cache (--host-cache-sharing).
     bool image_blocks{};
+    bool expert_lock{}; // ExpertDeliveryOptions::lock_primed
     std::optional<std::uint64_t> expert_cache_bytes;
     std::optional<ExpertRouteCounts> profile;
     // The share of a narrow call's missing experts copied to the GPU while CPU threads compute the

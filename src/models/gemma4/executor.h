@@ -79,6 +79,7 @@ struct ExecutorOptions {
     // One checkpoint of every sequence's rings (snapshot/restore), allocated with the caches.
     bool checkpoints = true;
     std::optional<std::uint64_t> expert_cache_bytes;
+    bool expert_lock = false; // ExpertDeliveryOptions::lock_primed
     // Host or disk experts: the cache's first contents, the most routed of these counts
     // ([expert layer][expert]) once warm-up is done; none leaves the cache empty then.
     std::optional<ExpertRouteCounts> expert_profile;

@@ -407,6 +407,27 @@ int run_tests() {
                                            "--expert-locked-mib", "1.5"});
                           }),
                       "CLI did not parse --expert-locked-mib");
+    {
+        const auto locked = parse({"ninfer-cli", "model.ninfer", "--prompt", "x",
+                                   "--expert-residency", "host", "--expert-lock"});
+        failures += check(locked.hybrid_experts.lock_cache &&
+                              !parse({"ninfer-cli", "model.ninfer", "--prompt", "x"})
+                                   .hybrid_experts.lock_cache,
+                          "CLI did not preserve --expert-lock");
+    }
+    {
+        const auto six   = parse({"ninfer-cli", "model.ninfer", "--prompt", "x", "--dense-bits", "6"});
+        const auto eight = parse({"ninfer-cli", "model.ninfer", "--prompt", "x", "--dense-bits", "8"});
+        const auto mixed = parse({"ninfer-cli", "model.ninfer", "--prompt", "x", "--dense-bits", "mixed"});
+        failures += check(six.dense_bits == 6 && eight.dense_bits == 8 && mixed.dense_bits == -1 &&
+                              parse({"ninfer-cli", "model.ninfer", "--prompt", "x"}).dense_bits == 0,
+                          "CLI did not parse --dense-bits");
+        for (const auto* value : {"0", "4", "16", "Mixed", "6x"}) {
+            failures += check(rejects([&] {
+                (void)parse({"ninfer-cli", "model.ninfer", "--prompt", "x", "--dense-bits", value});
+            }), "CLI accepted an invalid --dense-bits");
+        }
+    }
     for (const auto* share : {"-0.1", "1.1", "nan", "inf", "0.5x", "Auto"}) {
         failures += check(rejects([&] {
             (void)parse({"ninfer-cli", "model.ninfer", "--prompt", "x", "--expert-dma-share", share});

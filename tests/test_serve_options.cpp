@@ -500,6 +500,21 @@ int main() {
                           (8192ULL << 20) &&
                           !parse({"ninfer-serve", "model.ninfer"}).hybrid_experts.locked_bytes,
                       "server did not preserve --expert-locked-mib");
+    failures += check(parse({"ninfer-serve", "model.ninfer", "--expert-residency", "host",
+                             "--expert-lock"}).hybrid_experts.lock_cache &&
+                          !parse({"ninfer-serve", "model.ninfer"}).hybrid_experts.lock_cache,
+                      "server did not preserve --expert-lock");
+    failures += check(parse({"ninfer-serve", "model.ninfer", "--dense-bits", "6"}).dense_bits == 6 &&
+                          parse({"ninfer-serve", "model.ninfer", "--dense-bits", "8"}).dense_bits == 8 &&
+                          parse({"ninfer-serve", "model.ninfer", "--dense-bits", "mixed"}).dense_bits == -1 &&
+                          parse({"ninfer-serve", "model.ninfer"}).dense_bits == 0,
+                      "server did not parse --dense-bits");
+    {
+        bool rejected = false;
+        try { (void)parse({"ninfer-serve", "model.ninfer", "--dense-bits", "4"}); }
+        catch (const std::invalid_argument&) { rejected = true; }
+        failures += check(rejected, "server accepted an invalid --dense-bits");
+    }
     {
         bool rejected = false;
         try { (void)parse({"ninfer-serve", "model.ninfer", "--expert-locked-mib", "-1"}); }

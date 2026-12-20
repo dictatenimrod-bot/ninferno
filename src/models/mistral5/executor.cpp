@@ -559,7 +559,8 @@ struct Core {
         if (options.expert_parallel) { plan_ranges(); }
         span_tokens = plan_span();
         if (m.coded) {
-            const std::int64_t band = m.head.coded ? std::int64_t(kHeadRows) * hidden : 0;
+            const std::int64_t band =
+                (m.head.coded || m.head.bits) ? std::int64_t(kHeadRows) * hidden : 0;
             const std::int64_t span = span_tokens > n ? layer_values() : 0;
             reserve(words, std::max({m.coded_values, band, span}) * sizeof(B));
         }
@@ -614,6 +615,7 @@ struct Core {
             // to give memory back.
             transport.keep_free_bytes = launch_reserve() + (growing ? kKvHeadroom : 0);
             transport.elastic = growing;
+            transport.lock_primed   = options.expert_lock;
             transport.disk          = options.disk;
             transport.device_waits  = options.cuda_graphs;
             const float dma_share   = options.expert_dma_share.value_or(0.F);
@@ -1379,7 +1381,7 @@ struct Core {
                                        routes, on);
             from.await(on);
             kernels::narrow_experts<G>(l, table, count, c.missing_ids, x, intermediate, products, n,
-                                       routes, on);
+                                       routes, on, true);
         } else {
             from.await(on);
             kernels::expert_products<G>(l, table, count, ids, x, intermediate, products, workspace,

@@ -709,6 +709,7 @@ struct Executor::Impl {
             dopts.pair_capacity = static_cast<std::uint32_t>(max_pairs);
             dopts.top_k         = cfg.top_k_experts;
             dopts.cache_bytes   = options.expert_cache_bytes;
+            dopts.lock_primed   = options.expert_lock;
             dopts.disk          = options.expert_disk;
             if (any_cpu && (!options.expert_dma_share || *options.expert_dma_share < 1.0F)) {
                 cpu_experts = std::make_unique<CpuExperts>(

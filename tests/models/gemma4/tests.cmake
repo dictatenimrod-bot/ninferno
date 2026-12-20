@@ -26,7 +26,7 @@ set_tests_properties(ninfer_gemma4_vision_real_test PROPERTIES SKIP_RETURN_CODE 
 ninfer_add_test(ninfer_gemma4_vision_cpu_kernels_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_vision_cpu_kernels.cpp"
   LIBRARIES ninfer_model_runtime)
-if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
+if(NOT NINFER_FORCE_SCALAR_CPU AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
   target_compile_definitions(ninfer_gemma4_vision_cpu_kernels_test PRIVATE NINFER_VISION_CPU_X86=1)
 endif()
 

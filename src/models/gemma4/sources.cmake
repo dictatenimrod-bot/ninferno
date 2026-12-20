@@ -15,7 +15,7 @@ target_sources(ninfer_model_runtime PRIVATE
 )
 
 # The CPU vision tower's AVX2/FMA kernels, chosen at run time on CPUs that have them.
-if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
+if(NOT NINFER_FORCE_SCALAR_CPU AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
   set(gemma4_vision_cpu_avx2 "${CMAKE_CURRENT_LIST_DIR}/vision_cpu_kernels_avx2.cpp")
   target_sources(ninfer_model_runtime PRIVATE "${gemma4_vision_cpu_avx2}")
   set_source_files_properties("${CMAKE_CURRENT_LIST_DIR}/vision_cpu_kernels.cpp"

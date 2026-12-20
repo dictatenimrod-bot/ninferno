@@ -16,7 +16,7 @@ if(NOT MSVC)
 endif()
 set_source_files_properties("${CMAKE_CURRENT_LIST_DIR}/cpu_experts.cpp"
   PROPERTIES COMPILE_OPTIONS "${mistral5_cpu_flags}")
-if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
+if(NOT NINFER_FORCE_SCALAR_CPU AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
   target_sources(ninfer_model_runtime PRIVATE
     "${CMAKE_CURRENT_LIST_DIR}/cpu_rows_avx2.cpp" "${CMAKE_CURRENT_LIST_DIR}/cpu_rows_avx512.cpp")
   set_source_files_properties("${CMAKE_CURRENT_LIST_DIR}/cpu_experts.cpp"

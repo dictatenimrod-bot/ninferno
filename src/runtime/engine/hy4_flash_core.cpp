@@ -251,6 +251,7 @@ ConstructedHy4Flash construct_hy4_flash(const EngineOptions& options, DeviceCont
     executor.cuda_graphs               = resolve_cuda_graphs(options, !model->expert_banks().empty());
     executor.draft_tokens              = lookup_drafts;
     executor.expert_cache_bytes        = options.expert_cache_bytes;
+    executor.expert_lock               = hybrid.lock_cache;
     executor.expert_dma_share          = hybrid.dma_share;
     executor.nvfp4_a4                  = !options.nvfp4_w4a16 && !options.nvfp4_w4a8_int;
     executor.expert_cpu_threads        = hybrid.cpu_threads;

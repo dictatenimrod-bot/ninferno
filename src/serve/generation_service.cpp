@@ -320,6 +320,7 @@ ninfer::EngineOptions make_engine_options(const ServeOptions& options) {
     engine_options.gpu_clock_floor_mhz      = options.gpu_clock_floor_mhz;
     engine_options.memory_plan              = options.memory_plan;
     engine_options.lm_head_q4               = options.lm_head_q4;
+    engine_options.dense_bits               = options.dense_bits;
     engine_options.lm_head_q6               = options.lm_head_q6;
     engine_options.embedding_q4             = options.embedding_q4;
     engine_options.embedding_q6             = options.embedding_q6;

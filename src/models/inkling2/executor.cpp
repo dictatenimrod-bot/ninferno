@@ -1781,6 +1781,7 @@ struct Executor::Impl {
         transport.pair_capacity   = options.prefill_chunk * config.top_k_experts;
         transport.top_k           = config.top_k_experts;
         transport.cache_bytes     = options.expert_cache_bytes;
+        transport.lock_primed     = options.expert_lock;
         transport.keep_free_bytes = launch_reserve() + (growing ? kKvHeadroom : 0);
         transport.elastic         = growing;
         transport.disk            = options.expert_disk;

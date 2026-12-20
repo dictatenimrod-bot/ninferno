@@ -75,6 +75,8 @@ struct Model {
     ExpertOwners owners;
     std::vector<std::uint64_t> ends;
     std::vector<std::vector<Piece>> pieces;
+    // The --dense-bits matrices' device buffers (codes, then their scales).
+    std::vector<DeviceBuffer> dense_storage;
 
     int hidden() const { return flash ? Flash::hidden : Nano::hidden; }
 
@@ -92,9 +94,12 @@ struct Model {
 bool is_mistral5(const artifact::Reader& reader);
 std::unique_ptr<Model> load(const artifact::Reader& reader, const std::filesystem::path& path,
                             ExpertResidency placement, std::optional<std::uint64_t> host_bytes,
-                            std::optional<std::uint64_t> locked_bytes, bool mtp, bool draft_head,
-                            bool vision, bool stream_vision, bool host_embedding,
-                            DeviceContext& device,
+                            std::optional<std::uint64_t> locked_bytes,
+                            const std::filesystem::path& routing_profile,
+                            std::optional<std::uint64_t> expert_cache_bytes,
+                            std::uint32_t max_context, int dense_bits, bool head_q6,
+                            bool mtp, bool draft_head, bool vision, bool stream_vision,
+                            bool host_embedding, DeviceContext& device,
                             const StartupObserver* observer,
                             std::span<const double> expert_split = {},
                             const ExpertRouteCounts& expert_counts = {});

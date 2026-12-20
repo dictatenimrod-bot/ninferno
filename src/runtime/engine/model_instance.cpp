@@ -1296,7 +1296,8 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
         experts          = std::make_unique<models::qwen3_5::execution::NativeExpertRuntime>(
             *instance->model, device, reserved, options.expert_cache_bytes, std::move(profile),
             models::qwen3_5::execution::NativeExpertCpu{options.hybrid_experts.dma_share,
-                                                        options.hybrid_experts.cpu_threads},
+                                                        options.hybrid_experts.cpu_threads,
+                                                        options.hybrid_experts.lock_cache},
             ExpertDiskReads{options.hybrid_experts.mirror, options.hybrid_experts.direct},
             options.cuda_graph_mode == CudaGraphMode::On);
         experts->set_route_bias(options.hybrid_experts.route_bias,

@@ -559,11 +559,12 @@ __global__ void __launch_bounds__(128)
 // 3090 and 599 instead of 795 ms on a Quadro RTX 6000, the same answers; an up product's whole row
 // and 16 blocks of a down product's at a time took 283 ms on the 3090. The CPU's rows (cpu_rows.h)
 // are these bit for bit: every weight is exact, and each sum one fused operation a column.
-template <int K, int N, bool Up>
-__global__ void __launch_bounds__(128)
+template <int K, int N, bool Up, int Tile = 32>
+__global__ void __launch_bounds__(32 * (Tile / 8))
     narrow_kernel(Weight base, const void* const* table, int count, const int* __restrict__ ids,
                   const B* __restrict__ x, B* __restrict__ y, int routes) {
-    constexpr int kSteps = K / kCols, kStride = kSteps * kBlock, kAhead = 8, kTile = 32, kTogether = 2;
+    constexpr int kSteps = K / kCols, kStride = kSteps * kBlock, kAhead = 8, kTile = Tile,
+                  kTogether = 2, kThreads = 32 * (Tile / 8);
     // A row's kAhead blocks: kWords eight-byte words, at kRowPitch bytes a row in shared memory (36
     // words: the eight rows' four quarters read 32 different banks).
     constexpr int kWords = kAhead * kBlock / 8, kRowPitch = 144, kLoads = (8 * kWords + 31) / 32;
@@ -575,7 +576,7 @@ __global__ void __launch_bounds__(128)
     const int tid = threadIdx.x, pair = blockIdx.y, pairs = int(gridDim.y), e = ids[pair];
     if (e < 0) { return; }
     bool seen = false;
-    for (int q = tid; q < pair; q += 128) { seen |= ids[q] == e; }
+    for (int q = tid; q < pair; q += kThreads) { seen |= ids[q] == e; }
     if (__syncthreads_or(seen)) { return; } // an earlier pair's block computes this one
     if (tid < 32) {
         int c = 0;
@@ -624,7 +625,7 @@ __global__ void __launch_bounds__(128)
         for (int g = 0; g < now; ++g) {
             const int p      = list[done + g];
             const auto* from = reinterpret_cast<const uint4*>(x + std::int64_t(Up ? p / routes : p) * K);
-            for (int i = tid; i < K / 8; i += 128) { reinterpret_cast<uint4*>(xs[g])[i] = from[i]; }
+            for (int i = tid; i < K / 8; i += kThreads) { reinterpret_cast<uint4*>(xs[g])[i] = from[i]; }
         }
         __syncthreads();
         float acc[kTogether][2][4] = {};
@@ -801,12 +802,19 @@ void map_ids(int* ids, const int* map, int count, cudaStream_t stream) {
 template <class G>
 void narrow_experts(const Layer& l, const void* const* table, int count, const int* ids,
                     const B* input, B* intermediate, B* products, int n, int routes,
-                    cudaStream_t stream) {
+                    cudaStream_t stream, bool sparse_stage) {
     constexpr int latent = G::latent, width = G::width;
     narrow_kernel<latent, width, true><<<dim3(width / 32, n * routes), 128, 0, stream>>>(
         l.w1, table, count, ids, input, intermediate, routes);
-    narrow_kernel<width, latent, false><<<dim3(latent / 32, n * routes), 128, 0, stream>>>(
-        l.w2, table, count, ids, intermediate, products, routes);
+    // The sparse missing-expert stage has only a few live pairs: spread its 768-row down
+    // projection across more SMs. The resident stage keeps the wider tile.
+    if (n == 1 && sparse_stage) {
+        narrow_kernel<width, latent, false, 16><<<dim3(latent / 16, routes), 64, 0, stream>>>(
+            l.w2, table, count, ids, intermediate, products, routes);
+    } else {
+        narrow_kernel<width, latent, false><<<dim3(latent / 32, n * routes), 128, 0, stream>>>(
+            l.w2, table, count, ids, intermediate, products, routes);
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -908,7 +916,7 @@ void grouped_experts(const Layer& l, const void* const* table, int count, const 
                                cudaStream_t);                                                     \
     template void gather_rows<G>(const B*, B*, const int*, int, int, int, int, cudaStream_t);     \
     template void narrow_experts<G>(const Layer&, const void* const*, int, const int*, const B*,  \
-                                    B*, B*, int, int, cudaStream_t);                              \
+                                    B*, B*, int, int, cudaStream_t, bool);                         \
     template std::size_t expert_workspace_bytes<G>(int, int);                                     \
     template void grouped_experts<G>(const Layer&, const void* const*, int, const int*,           \
                                      const B*, B*, B*, void*, int, int, cudaStream_t);

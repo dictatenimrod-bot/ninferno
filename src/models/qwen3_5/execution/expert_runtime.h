@@ -26,6 +26,7 @@ struct NativeExpertProfile {
 struct NativeExpertCpu {
     std::optional<float> dma_share;
     std::uint32_t threads = 0;
+    bool lock_cache       = false; // ExpertDeliveryOptions::lock_primed
 };
 
 // Program-owned service. Immutable sources are borrowed from Model. No service or slot is shared

@@ -54,6 +54,7 @@ NativeExpertRuntime::NativeExpertRuntime(const Model& model, DeviceContext& devi
         options.keep_free_bytes = expert_add(keep_free_by_rank[rank], 512ULL << 20);
         options.elastic = elastic_;
         options.disk            = disk;
+        options.lock_primed     = cpu.lock_cache;
         options.device_waits    = device_waits;
         const bool computes = std::any_of(cpu_layers[rank].begin(), cpu_layers[rank].end(),
                                           ops::detail::SparseMoeStreamCpu::computes);

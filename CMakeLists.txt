@@ -164,6 +164,11 @@ if(NINFER_PDL)
   endif()
   add_compile_definitions(NINFER_PDL=1)
 endif()
+# NINFER_FORCE_SCALAR_CPU=ON builds the CPU expert paths scalar-only, even on an x86 host: no
+# x86-only units, no -mavx* flags and no NINFER_CPU_EXPERT_X86/NINFER_VISION_CPU_X86 definitions,
+# so every runtime dispatch picks its scalar backend. For CPUs without AVX (POWER9/AC922) and for
+# checking the scalar fallback path on x86.
+option(NINFER_FORCE_SCALAR_CPU "Build CPU expert paths scalar-only, never x86 AVX/SSE" OFF)
 # Every build with 120a keeps the FP8 A8 and NVFP4 W4A4 units, the compatibility path included:
 # without them an NVFP4 weight has no route wider than 16 columns, so an NVFP4 artifact could not
 # start, and FP8 weights prefill through their dequantizing A16 route. They are selected only by FP8

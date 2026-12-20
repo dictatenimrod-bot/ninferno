@@ -377,6 +377,45 @@ void decoded(int rows, int cols) {
            "decoded 12-bit rows differ from the BF16 words");
 }
 
+// --dense-bits rows: quantized at load, decoded for wide calls, read in place by project().
+void rows_quantized(int rows, int cols) {
+    Array<B> m(std::size_t(rows) * cols), back(std::size_t(rows) * cols);
+    m.random(.1f);
+    for (int bits : {8, 6}) {
+        DeviceBuffer packed(std::size_t(k::rows_bytes(bits, rows, cols)));
+        k::quantize_rows(m.p(), rows, cols, bits, packed.p, nullptr);
+        Matrix matrix{};
+        matrix.data   = packed.p;
+        matrix.scales = static_cast<const std::byte*>(packed.p) +
+                        k::rows_scale_offset(bits, rows, cols);
+        matrix.bits   = bits;
+        matrix.values = std::int64_t(rows) * cols;
+        k::decode(matrix, 0, rows, cols, back.p(), nullptr);
+        back.load();
+        double worst = 0;
+        for (std::size_t i = 0; i < m.host.size(); ++i) {
+            worst = std::max(worst, std::abs(double(back[i]) - double(m[i])));
+        }
+        expect(worst <= (bits == 8 ? .004 : .02), "row-quantized decode drifts");
+        const int n = 3;
+        Array<B> x(std::size_t(n) * cols), out(std::size_t(n) * rows);
+        x.random();
+        const k::Projection one{matrix, out.p(), rows, false};
+        k::project(&one, 1, x.p(), cols, n, nullptr);
+        out.load();
+        for (int t = 0; t < n; ++t) {
+            for (int r = 0; r < rows; ++r) {
+                double z = 0;
+                for (int c = 0; c < cols; ++c) {
+                    z += double(back[std::size_t(r) * cols + c]) *
+                         double(x[std::size_t(t) * cols + c]);
+                }
+                close(double(out[std::size_t(t) * rows + r]), z, 2e-2, "row projection", 1e-2);
+            }
+        }
+    }
+}
+
 // BF16 rows as ggml Q8_0 blocks for --fast-prefill, byte for byte as ggml's reference rounds them
 // (a zero block's scale is zero), against the codes the bridge's dequantizer reads back.
 void q8_rows(int values) {
@@ -1276,6 +1315,8 @@ int main() {
         decoded(64, 12288);
         decoded8(1001, 3072);
         decoded8(64, 12288);
+        rows_quantized(33, 3072);
+        rows_quantized(64, 768);
         q8_rows(4096 * 33);
         wide_products(1400, 3072, 9, true);
         wide_products(3001, 3072, 70, false);

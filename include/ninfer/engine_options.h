@@ -537,6 +537,9 @@ struct HybridExpertOptions {
     // fall back to one when half the free memory does not hold them.
     std::uint32_t prefill_buffers = 0;
     bool adaptive_cache = false;
+    // Host or disk experts: profile experts placed in the device cache without a host copy keep
+    // their slot for good, so later misses do not evict them and read them back from the files.
+    bool lock_cache = false;
     std::filesystem::path routing_profile; // initial per-layer expert counts for this artifact
     std::filesystem::path record_profile; // write accumulated counts at request boundaries
     // Disk experts: a directory on a second drive holding byte-identical copies of the artifact's
@@ -836,6 +839,11 @@ struct EngineOptions {
     // +0.01% perplexity; embedding_q4 halves the token embedding with no measurable perplexity
     // change. lm_head_q4 and lm_head_q6 are mutually exclusive.
     bool lm_head_q6                        = false;
+    // Mistral 5 Nano: store the dense (non-expert) matrices at 8 or 6 bits a weight while the
+    // weights load (--dense-bits 8|6), freeing device memory for the expert cache; -1 is the
+    // measured mix (6 for dense, shared, latent and attention matrices, 8 for the mixer, the
+    // index and the MTP linear). 0 (default): as stored. Lossy: it costs perplexity.
+    std::int32_t dense_bits                 = 0;
     bool embedding_q4                      = false;
     // Q6G64 token embedding: the narrower-model option where Q4 costs measurable perplexity
     // (the 35B-A3B's 2048-wide table). Mutually exclusive with embedding_q4.

@@ -166,8 +166,10 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
         }
     }
     auto model = load(reader, options.artifact_path, options.expert_residency, hybrid.host_bytes,
-                      hybrid.locked_bytes, mtp, draft_head, options.enable_vision, stream_vision,
-                      host_embedding, device, &options.startup_observer, split, counts);
+                      hybrid.locked_bytes, hybrid.routing_profile, options.expert_cache_bytes,
+                      options.max_context, options.dense_bits, options.lm_head_q6, mtp, draft_head,
+                      options.enable_vision, stream_vision, host_embedding, device,
+                      &options.startup_observer, split, counts);
     device.synchronize();
     materialize.complete();
     const auto free_bytes = [] {
@@ -213,6 +215,7 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
     run.cuda_graphs = resolve_cuda_graphs(options, !model->banks.empty());
     run.experts_per_token = hybrid.experts_per_token.value_or(0);
     run.holds = options.structured_output;
+    run.expert_lock = hybrid.lock_cache;
     run.expert_cache_bytes = options.expert_cache_bytes;
     run.expert_dma_share   = hybrid.dma_share;
     run.expert_cpu_threads = hybrid.cpu_threads;

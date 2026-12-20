@@ -343,6 +343,10 @@ std::string serve_usage_text(const char* argv0) {
            "                                Off by default\n"
            "  --mlp-a8-decode               integer-activation MLP gate_up at decode and\n"
            "                                verify widths\n"
+           "  --dense-bits 6|8|mixed        Mistral 5 Nano: store the dense matrices at 6 or 8\n"
+           "                                bits a weight while loading (mixed: 6 for the wide\n"
+           "                                matrices, 8 for the rest); frees device memory for\n"
+           "                                the expert cache at some perplexity\n"
            "  --lm-head-q4 | --lm-head-q6   store the output head as Q4 or Q6 while loading\n"
            "                                (Q4 costs +0.69% perplexity, Q6 +0.01%)\n"
            "  --embedding-q4 | --embedding-q6\n"
@@ -1825,6 +1829,19 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
             continue;
         }
         if (product::switch_option(arg, "lm-head-q4", [&](bool on) { options.lm_head_q4 = on; })) {
+            continue;
+        }
+        if (arg == "--dense-bits") {
+            const std::string text = require_value("--dense-bits");
+            if (text == "6") {
+                options.dense_bits = 6;
+            } else if (text == "8") {
+                options.dense_bits = 8;
+            } else if (text == "mixed") {
+                options.dense_bits = -1;
+            } else {
+                throw std::invalid_argument("--dense-bits takes 6, 8 or mixed (Mistral 5 Nano)");
+            }
             continue;
         }
         if (product::switch_option(arg, "lm-head-q6", [&](bool on) { options.lm_head_q6 = on; })) {

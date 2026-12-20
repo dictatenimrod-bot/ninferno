@@ -116,6 +116,7 @@ struct ExecutorOptions {
     // image has, which sizes the tower's scratch. 0: text only.
     std::uint32_t vision_max_patches = 0;
     std::optional<std::uint64_t> expert_cache_bytes;
+    bool expert_lock = false; // ExpertDeliveryOptions::lock_primed
     // Host or disk experts: the cache's first contents, the most routed of these counts
     // ([expert layer][expert]) once warm-up is done; none leaves the cache empty then.
     std::optional<ExpertRouteCounts> expert_profile;

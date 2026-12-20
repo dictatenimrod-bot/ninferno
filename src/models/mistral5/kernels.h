@@ -101,7 +101,7 @@ std::size_t expert_workspace_bytes(int n, int routes);
 template <class G>
 void narrow_experts(const Layer& layer, const void* const* table, int count, const int* ids,
                     const B* input, B* intermediate, B* products, int n, int routes,
-                    cudaStream_t stream);
+                    cudaStream_t stream, bool sparse_stage = false);
 // The products of a call, narrow or grouped by its pairs.
 template <class G>
 void expert_products(const Layer& layer, const void* const* table, int count, const int* ids,
@@ -232,14 +232,32 @@ inline constexpr int projection_parts = 6, projection_tokens = 8;
 void project(const Projection* list, int count, const B* x, int cols, int n, cudaStream_t stream);
 
 // The bytes of `rows` rows of a matrix (an MXFP8 one's codes), and the BF16 words of rows
-// [first, first + rows) of an encoded one, for the products of a wide call.
+// [first, first + rows) of an encoded one, for the products of a wide call. A --dense-bits
+// matrix stores 32-value blocks as int8 or offset six bits with an FP16 scale a block.
+inline constexpr std::int64_t rows_code_bytes(int bits, std::int64_t rows, int cols) {
+    return rows * (cols / 32) * (bits == 6 ? 24 : 32);
+}
+
+inline constexpr std::int64_t rows_scale_offset(int bits, std::int64_t rows, int cols) {
+    const std::int64_t bytes = rows_code_bytes(bits, rows, cols);
+    return (bytes + 255) & ~std::int64_t(255);
+}
+
+inline constexpr std::int64_t rows_bytes(int bits, std::int64_t rows, int cols) {
+    return rows_scale_offset(bits, rows, cols) + rows * (cols / 32) * 2;
+}
+
 inline constexpr std::int64_t matrix_bytes(const Matrix& m, std::int64_t rows, int cols) {
+    if (m.bits) { return rows_bytes(m.bits, rows, cols); }
     return m.coded    ? rows * (cols / 256) * 400
            : m.scales ? rows * cols
                       : rows * cols * std::int64_t(sizeof(B));
 }
 
 void decode(const Matrix& matrix, int first, int rows, int cols, B* out, cudaStream_t stream);
+
+// BF16 rows [rows][cols] to the --dense-bits layout in `packed` (rows_bytes of it), at load.
+void quantize_rows(const B* in, int rows, int cols, int bits, void* packed, cudaStream_t stream);
 
 // out <- `values` BF16 values (a whole number of 32-value blocks) as ggml Q8_0 blocks of 34 bytes,
 // for --fast-prefill's integer products.
