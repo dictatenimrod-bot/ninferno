@@ -4,8 +4,9 @@
 #include "ops/common/memory.cuh"
 #include "ops/linear/nvfp4/nvfp4_e4m3_scale.h"
 
+#include "ops/common/cuda_fp4_compat.cuh"
+
 #include <cuda_bf16.h>
-#include <cuda_fp4.h>
 #include <cuda_fp8.h>
 
 #include <cstdint>

@@ -73,7 +73,7 @@ if (-not $Nvcc) {
     throw @"
 No CUDA 12.8+ toolkit found. Looked in:
 $($CudaCandidates -join "`n")
-CMakeLists requires CUDA >= 12.8. Set CUDACXX yourself if your toolkit lives elsewhere.
+CMakeLists requires CUDA >= 12.4 (12.8+ recommended for the vendor FP4 header). Set CUDACXX yourself if your toolkit lives elsewhere.
 "@
 }
 

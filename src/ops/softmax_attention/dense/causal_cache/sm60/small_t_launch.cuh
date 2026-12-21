@@ -61,7 +61,8 @@ template <typename Geometry, typename CacheInput>
 void launch_small_t_i8_sm60(const SmallTI8Launch& launch, CacheInput input) {
     if (launch.load_module_only) {
         cudaKernel_t kernel = nullptr;
-        CUDA_CHECK(cudaGetKernel(&kernel, small_t_i8_sm60_module_anchor<Geometry, CacheInput>));
+        CUDA_CHECK(cudaGetKernel(
+            &kernel, reinterpret_cast<const void*>(small_t_i8_sm60_module_anchor<Geometry, CacheInput>)));
         return;
     }
     using sm60_attention::Coding;

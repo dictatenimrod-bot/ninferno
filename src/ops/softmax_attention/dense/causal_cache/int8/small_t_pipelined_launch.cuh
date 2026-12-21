@@ -24,7 +24,8 @@ void launch_small_t_i8_pipelined(const SmallTI8Launch& launch, CacheInput input)
     if (launch.load_module_only) {
         cudaKernel_t kernel = nullptr;
         CUDA_CHECK(cudaGetKernel(
-            &kernel, small_t_i8_pipelined_module_anchor<Geometry, TokenTile, CacheInput>));
+            &kernel, reinterpret_cast<const void*>(
+                         small_t_i8_pipelined_module_anchor<Geometry, TokenTile, CacheInput>)));
         return;
     }
     const dim3 grid(launch.q_heads / Geometry::GroupSize, launch.splits, launch.batch_size);

@@ -43,9 +43,10 @@
 #include "ops/softmax_attention/dense/causal_cache/prompt_common.cuh"
 #include "ops/softmax_attention/dense/causal_cache/nvfp4/prompt_q_terms.cuh"
 
+#include "ops/common/cuda_fp4_compat.cuh"
+
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
-#include <cuda_fp4.h>
 #include <cuda_fp8.h>
 #include <math_constants.h>
 

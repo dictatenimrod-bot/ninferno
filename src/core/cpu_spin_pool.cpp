@@ -241,6 +241,12 @@ void spin_hint() noexcept {
     YieldProcessor();
 #elif defined(__x86_64__) || defined(__i386__)
     __builtin_ia32_pause();
+#elif defined(__powerpc__) || defined(__powerpc64__)
+    // POWER's SMT yield hint (a nop outside SMT): a sched_yield syscall in every spin turn
+    // costs more than the wait it eases, especially with the CPU expert pool on POWER9/AC922.
+    asm volatile("or 27,27,27" ::: "memory");
+#elif defined(__aarch64__)
+    asm volatile("yield" ::: "memory");
 #else
     std::this_thread::yield();
 #endif

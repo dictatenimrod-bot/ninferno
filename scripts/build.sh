@@ -63,9 +63,9 @@ if [[ -z "${CUDACXX:-}" ]]; then
 fi
 if [[ -z "${CUDACXX:-}" ]]; then
   cat >&2 <<'MISSING'
-No nvcc found. CMakeLists requires CUDA >= 12.8. Looked in /usr/local/cuda-12.8/bin,
-/usr/local/cuda-12.9/bin, /usr/local/cuda/bin and PATH. Install the toolkit, or set CUDACXX
-to its nvcc if it lives elsewhere.
+No nvcc found. CMakeLists requires CUDA >= 12.4 (12.8+ recommended for the vendor FP4 header).
+Looked in /usr/local/cuda-12.8/bin, /usr/local/cuda-12.9/bin, /usr/local/cuda/bin and PATH.
+Install the toolkit, or set CUDACXX to its nvcc if it lives elsewhere.
 MISSING
   exit 1
 fi

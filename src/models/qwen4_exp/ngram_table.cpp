@@ -756,7 +756,7 @@ private:
 
 bool NgramTableReader::warm(std::uint64_t reserve_bytes) {
 #ifdef __linux__
-    if (warmer_ || options_.zero_rows || options_.residency == NgramResidency::Ram ||
+    if (warmer_ || options_.zero_rows || options_.residency != NgramResidency::Disk ||
         options_.io != NgramIo::Buffered ||
         !Warmer::fits(layout_.stored_bytes(), reserve_bytes)) {
         return false;

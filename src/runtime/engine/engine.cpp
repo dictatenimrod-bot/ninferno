@@ -132,7 +132,12 @@ EngineOptions with_family_embedding(EngineOptions options) {
 EngineOptions with_family_vision(EngineOptions options) {
     if (options.vision_residency != VisionResidency::Auto) { return options; }
     if (options.enable_vision && options.expert_residency == ExpertResidency::Device &&
-        options.devices.size() <= 1 && runtime::is_qwen4_exp_artifact(options.artifact_path)) {
+        runtime::is_qwen4_exp_artifact(options.artifact_path)) {
+        if (options.devices.size() <= 1) { return options; }
+        // A pipeline's Vision tower lives on the entry rank and its weights do not fit beside
+        // that rank's stage on 16 GB cards; choosing resident first makes the loader reject the
+        // attempt and reload the whole model. Stream it through the workspace window directly.
+        options.vision_residency = VisionResidency::Overlay;
         return options;
     }
     const bool streams = options.enable_vision &&

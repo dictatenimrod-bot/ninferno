@@ -9,7 +9,7 @@
 
 #include "ops/kv_cache/nvfp4_group16_codec.cuh"
 
-#include <cuda_fp4.h>
+#include "ops/common/cuda_fp4_compat.cuh"
 #include <cuda_fp8.h>
 
 #include <cstdint>

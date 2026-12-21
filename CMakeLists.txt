@@ -377,9 +377,13 @@ if(CMAKE_GENERATOR MATCHES "Ninja")
   set(CMAKE_JOB_POOL_LINK ninfer_link)
 endif()
 
-if(CMAKE_CUDA_COMPILER_VERSION VERSION_LESS 12.8)
+# sm_60..sm_89 images predate Blackwell's FP4 header; src/ops/common/cuda_fp4_compat.cuh
+# supplies the E2M1 types/conversions when the toolkit is older than CUDA 12.8, so the
+# compatibility path still builds on CUDA 12.4 (the AC922/POWER9 + sm_70 stack). Blackwell
+# builds are refused below unless the toolkit is CUDA 13.1 or newer.
+if(CMAKE_CUDA_COMPILER_VERSION VERSION_LESS 12.4)
   message(FATAL_ERROR
-    "NInfer requires CUDA 12.8 or newer; found CUDA compiler "
+    "NInfer requires CUDA 12.4 or newer; found CUDA compiler "
     "${CMAKE_CUDA_COMPILER_VERSION}")
 endif()
 

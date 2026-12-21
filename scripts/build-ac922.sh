@@ -4,6 +4,7 @@
 # This is scaffolding for a machine that is not available yet: it configures a cross build
 # with the scalar CPU path (no AVX; POWER9 VSX backend can come later) and CUDA 12.4-era
 # features only. The resulting build-ac922 tree is meant to be debugged on the target.
+# Missing <cuda_fp4.h> (CUDA <12.8) is covered by src/ops/common/cuda_fp4_compat.cuh.
 #
 # Usage:
 #   CUDA_HOME=/path/to/cuda-12.4 scripts/build-ac922.sh [extra cmake args...]

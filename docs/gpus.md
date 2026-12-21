@@ -22,8 +22,8 @@ and verification status.
 | Ampere | 8.6 | `86` (the default) | 12.8 or newer | both | measured (the reference card); built-in device profiles |
 | Ampere, A100 class | 8.0 | `80` | 12.8 or newer | both | measured; built-in device profiles |
 | Turing | 7.5 | `75` | 12.8 or newer | both | measured; built-in device profiles |
-| Volta | 7.0 | `70` | 12.8 or 12.9 | `cuda12.9` | measured; built-in device profiles |
-| Pascal | 6.0, 6.1 | `60`, `61` | 12.8 or 12.9 | `cuda12.9` | `sm_61` measured (built-in device profiles); `sm_60` compile-verified |
+| Volta | 7.0 | `70` | 12.8 or 12.9 (12.4+ via fp4 compat header) | `cuda12.9` | measured; built-in device profiles |
+| Pascal | 6.0, 6.1 | `60`, `61` | 12.8 or 12.9 (12.4+ via fp4 compat header) | `cuda12.9` | `sm_61` measured (built-in device profiles); `sm_60` compile-verified |
 | Hopper; data-center Blackwell; GB10 | 9.0; 10.x; 12.1 | none | | | no build |
 | Maxwell and older | 5.x and older | none | | | no build |
 

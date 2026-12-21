@@ -8,6 +8,10 @@ machine appears. The target is a preliminary raw build that can then be debugged
 - `cmake/toolchains/ac922-power9-ppc64le.cmake` — cross toolchain: `powerpc64le-linux-gnu-g++`,
   `-mcpu=power9 -mvsx`, CUDA host compiler, `sm_70`.
 - `scripts/build-ac922.sh` — prerequisite checks + configure + build of `ninfer`/`ninfer-serve`.
+- `src/ops/common/cuda_fp4_compat.cuh` — when the toolkit predates CUDA 12.8 (which added
+  `<cuda_fp4.h>`), supplies the E2M1 types and saturating round-to-nearest-even conversions the
+  NVFP4 codecs use, so `sm_70` still builds on CUDA 12.4; CUDA 12.8+ uses the vendor header.
+  CMakeLists accepts CUDA 12.4+ for non-Blackwell tiers (120a still needs CUDA 13.1+).
 - `NINFER_FORCE_SCALAR_CPU=ON` (CMake option, default OFF) — skips all x86 AVX/SSE units and
   flags; every CPU-expert dispatch falls back to the scalar backend (the path AC922 uses until a
   VSX backend exists). Validated on V100: `build-sm70-scalar` passes the CPU/MoE test set.
@@ -23,7 +27,9 @@ machine appears. The target is a preliminary raw build that can then be debugged
    (Debian/Ubuntu package names). Verify: `powerpc64le-linux-gnu-g++ --version`.
 2. CUDA 12.4 toolkit **with ppc64le target libs** (`$CUDA_HOME/targets/ppc64le-linux/...`).
    Current NVIDIA docs no longer list ppc64le — check the CUDA 12.4 archive/driver support before
-   downloading. `nvcc` runs on the build host; its host compiler must be the cross g++.
+   downloading. The tree accepts CUDA 12.4+ (`cuda_fp4_compat.cuh` covers the missing FP4 header)
+   while `sm_70` stays on the 12.x branch; CUDA 12.8+ is the primary tested toolchain.
+   `nvcc` runs on the build host; its host compiler must be the cross g++.
 3. CMake ≥ 3.20, Ninja, `meson` (dav1d media dep is cross-built through meson on any arch;
    `nasm` is x86-only and not required here), `pkg-config`, zlib dev headers for the target.
 4. Optional for smoke runs without hardware: `qemu-ppc64le` (user-mode) — CPU-only paths only,
@@ -67,4 +73,7 @@ CUDA target libs, or meson are missing.
 - No VSX/AltiVec CPU-expert backend yet (scalar only).
 - Media deps (ffmpeg/dav1d) cross-build is the most likely first failure; `NINFER_CI_MEDIA` is the
   documented escape hatch.
-- CUDA 12.4 ppc64le availability is unverified — this is the biggest external blocker.
+- CUDA 12.4 ppc64le toolkit/driver availability is unverified — this is the biggest external blocker.
+  The source side builds an `sm_70` image with CUDA 12.4.131 on the x86 host (`ninfer`/`ninfer-serve`);
+  the compat header's E2M1 encode/decode is bit-identical to CUDA 12.8's native header (216-value
+  host comparison), but a real ppc64le cross-build still has to be done on the target.

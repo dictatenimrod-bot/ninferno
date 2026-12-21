@@ -3,7 +3,9 @@
 NInfer builds from its source tree with CMake 3.28+ and C++/CUDA 20.
 `CMAKE_CUDA_ARCHITECTURES` lists one or more of `60`, `61`, `70`, `75`, `80`, `86` (the default), `89` and
 `120a` ([several architectures](#builds-of-several-architectures)); configure refuses anything
-else. CUDA 12.8 or newer builds `75` and the `sm_8x` targets, a build with `60`, `61` or `70` needs CUDA 12.x
+else. CUDA 12.4 or newer builds the non-Blackwell targets (`src/ops/common/cuda_fp4_compat.cuh`
+covers toolkits older than 12.8 for the FP4 header; 12.8 or newer uses the vendor one), a build
+with `60`, `61` or `70` needs CUDA 12.x
 ([Pascal](https://iamwavecut.github.io/ninfer-all/docs/build-linux.html#pascal-sm_60-sm_61), [Tesla V100](https://iamwavecut.github.io/ninfer-all/docs/build-linux.html#tesla-v100-sm_70)), and a build with `120a` needs CUDA 13.1 or
 newer except 13.2.0 and 13.2.1, so Pascal/Volta and `120a` cannot share a build.
 

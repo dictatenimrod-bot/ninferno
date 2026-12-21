@@ -35,7 +35,8 @@ void launch_small_t_i8_tiled(const SmallTI8Launch& launch, CacheInput input) {
     if (launch.load_module_only) {
         cudaKernel_t kernel = nullptr;
         CUDA_CHECK(cudaGetKernel(
-            &kernel, small_t_i8_tiled_module_anchor<Geometry, TokenTile, CacheInput, Tier>));
+            &kernel, reinterpret_cast<const void*>(
+                         small_t_i8_tiled_module_anchor<Geometry, TokenTile, CacheInput, Tier>)));
         return;
     }
     constexpr SmallTI8TierShape kShape = kSmallTI8TierShape<Tier>;

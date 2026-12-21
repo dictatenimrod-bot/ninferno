@@ -6,6 +6,7 @@
 #include "artifact/reader.h"
 #include "core/device_wait.h"
 #include "core/host_memory.h"
+#include "core/host_worker_pool.h"
 #include "core/pinned_memory.h"
 #include "core/qtype.h"
 #include "core/startup.h"
@@ -33,12 +34,12 @@
 namespace ninfer::artifact {
 namespace {
 
-// Device weights stream through up to four 8 MiB slots with two direct reads in flight. A
+// Device weights stream through up to four 8 MiB slots with four direct reads in flight. A
 // Samsung 970 EVO (PCIe 3.0) read 0.6-1.0 GiB/s with 64 MiB slots and four or two reads in flight,
 // and 3.2 GiB/s, its rated sequential read, with this shape.
 constexpr std::size_t kSlotBytes        = 8ULL * 1024 * 1024;
 constexpr std::size_t kMaximumSlotCount = 4;
-constexpr std::size_t kReadsInFlight    = 2;
+constexpr std::size_t kReadsInFlight    = 4;
 
 void check_cuda(cudaError_t status, const char* operation) {
     if (status != cudaSuccess) {
@@ -598,6 +599,11 @@ UploadTotals upload_device_bytes(const Reader& reader, std::span<const DevicePla
         // waits for CUDA events. A reader writes the aligned buffer while the previous
         // slot uploads. Drain all reads before releasing the slots, even on an error.
         std::vector<std::future<std::size_t>> reads(slot_count);
+        // One persistent reader per in-flight slot instead of a fresh std::async thread per
+        // 8 MiB chunk: a 7 GiB model used to create and join ~900 OS threads while loading.
+        // Declared after `reads` and `slots`, so on an error it joins its workers while both
+        // the futures and the slots are still alive.
+        std::unique_ptr<HostWorkerPool> read_pool;
         std::size_t next_slot  = 0;
         std::size_t next_range = 0;
         LineBatch lines;
@@ -615,7 +621,11 @@ UploadTotals upload_device_bytes(const Reader& reader, std::span<const DevicePla
                     const auto index = issue++ % slot_count;
                     auto& slot       = *slots[index];
                     slot.wait();
-                    reads[index] = std::async(
+                    if (!read_pool) {
+                        read_pool = std::make_unique<HostWorkerPool>(
+                            static_cast<std::uint32_t>(kReadsInFlight), kMaximumSlotCount);
+                    }
+                    reads[index] = read_pool->submit(
                         [&reader, file = span.file, at = ahead, destination = slot.data(),
                          bytes = request_at(ahead)] {
                             return reader.read_direct(file, at, {destination, bytes});
