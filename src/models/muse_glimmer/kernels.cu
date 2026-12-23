@@ -213,6 +213,10 @@ __global__ void tail_kernel(TailArgs a) {
     const std::int64_t row = std::int64_t(blockIdx.x) * a.hidden;
     float4 y[kRowSteps], g[kRowSteps];
     load_row(a.y + row, y);
+    if (a.y_scale != 1.0f) {
+#pragma unroll
+        for (int s = 0; s < kRowSteps; ++s) { y[s] = scale4(y[s], a.y_scale); }
+    }
     load_gain(a.post_norm, g);
     if (a.direction != nullptr) {
         float4 d[kRowSteps];

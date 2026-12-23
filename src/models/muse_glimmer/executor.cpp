@@ -201,6 +201,13 @@ struct Executor::Impl {
     std::unique_ptr<WorkspaceArena> workspace;
     std::size_t workspace_bytes = 0;
     std::uint64_t kv_bytes      = 0;
+    // Per-rank image geometry, fixed at construction so image_bytes()/stable_bytes() can be called
+    // from any thread without switching ranks or touching CUDA.
+    struct ImageSizing {
+        std::uint64_t full_per_token = 0;
+        std::uint64_t ring_bytes     = 0;
+    };
+    std::vector<ImageSizing> image_sizing_;
     int decode_splits_full = 1, decode_splits_sliding = 1;
     // Dense tensor parallelism: every rank runs its share of each block; the residuals stay
     // replicated and the ranks add their output and FFN partials with the exchange.
@@ -208,6 +215,9 @@ struct Executor::Impl {
     std::size_t tp_ranks_    = 1;
     std::size_t active_rank_ = 0;
     std::size_t tp_slot_     = 0;
+    // 1/(ranks sharing an attention share), for TP with more ranks than KV heads (replicated
+    // heads): each rank's attention output partial is scaled by it before the exchange sum.
+    float attn_tail_scale_   = 1.0f;
     std::vector<TPRankState> rank_states_;
     std::unique_ptr<TensorParallelExchange> tp_exchange_;
     cudaEvent_t tp_fork_ = nullptr;
@@ -282,6 +292,21 @@ struct Executor::Impl {
                                             : "Muse Glimmer runs on one device");
         }
         tp_ranks_ = tp_ ? device.size() : 1;
+        if (tp_) {
+            std::map<std::pair<std::uint32_t, std::uint32_t>, std::size_t> replicas;
+            for (const TensorShare& share : model.tensor_shares()) {
+                ++replicas[{share.kv_head_begin, share.kv_head_end}];
+            }
+            std::size_t count = 0;
+            for (const auto& [share, n] : replicas) {
+                if (count == 0) { count = n; }
+                else if (n != count) {
+                    throw std::invalid_argument(
+                        "Muse Glimmer TP: attention shares must have equal replica counts");
+                }
+            }
+            if (count > 1) { attn_tail_scale_ = 1.0f / float(count); }
+        }
         if (const char* text = std::getenv("NINFER_MUSE_NVFP4_INT8_MAX_TOKENS")) {
             char* end  = nullptr;
             const long v = std::strtol(text, &end, 10);
@@ -348,6 +373,18 @@ struct Executor::Impl {
                 stream      = device.rank(r).stream;
             }
             build_rank(r);
+            {
+                ImageSizing sizing;
+                for (const LayerPlan& p : layers) {
+                    if (p.full) {
+                        sizing.full_per_token +=
+                            std::uint64_t(kv_heads) * std::uint64_t(full_row_bytes());
+                    }
+                    for (const auto& ring : ring_buffers(p, 0)) { sizing.ring_bytes += ring.second; }
+                }
+                if (r == 0) { image_sizing_.assign(tp_ranks_, ImageSizing{}); }
+                image_sizing_[r] = sizing;
+            }
             if (tp_) {
                 device.activate_rank(r);
                 swap_rank_state(rank_states_[r]);
@@ -1181,6 +1218,7 @@ struct Executor::Impl {
         a.next_norm = p.ffn_norm;
         a.next_eps  = eps;
         a.next_out  = mlp_x;
+        a.y_scale   = attn_tail_scale_;
         kernels::tail(a, stream);
     }
 
@@ -2556,41 +2594,26 @@ struct Executor::Impl {
     // The bytes at the start of an image that stay at the same offset in every image of the
     // same state: rank 0's whole-block full-attention rows. The other ranks' blocks follow
     // rank 0's rings, so they are not part of a shared prefix.
-    [[nodiscard]] std::uint64_t stable_bytes(std::uint32_t tokens) {
-        if (!tp_) { return active_full_bytes(tokens); }
-        enter_rank(0);
-        return active_full_bytes(tokens);
+    [[nodiscard]] std::uint64_t stable_bytes(std::uint32_t tokens) const noexcept {
+        return image_sizing_[0].full_per_token * tokens;
     }
 
     // Over every rank (rank 0's drafter included).
-    [[nodiscard]] std::uint64_t full_bytes(std::uint32_t tokens) {
-        if (!tp_) { return active_full_bytes(tokens); }
+    [[nodiscard]] std::uint64_t full_bytes(std::uint32_t tokens) const noexcept {
         std::uint64_t total = 0;
-        for (std::size_t r = 0; r < tp_ranks_; ++r) {
-            enter_rank(r);
-            total += active_full_bytes(tokens);
+        for (const ImageSizing& sizing : image_sizing_) {
+            total += sizing.full_per_token * tokens;
         }
-        enter_rank(0);
         return total;
     }
 
-    [[nodiscard]] std::uint64_t image_bytes(std::uint32_t position) {
-        const auto rank_bytes = [&] {
-            std::uint64_t bytes = active_full_bytes(position);
-            for (const LayerPlan& p : layers) {
-                for (const auto& rings : ring_buffers(p, 0)) { bytes += rings.second; }
-            }
-            if ((!tp_ || active_rank_ == 0) && spine) { bytes += spine->image_bytes(position); }
-            return bytes;
-        };
-        if (!tp_) { return rank_bytes(); }
-        std::uint64_t total = 0;
-        for (std::size_t r = 0; r < tp_ranks_; ++r) {
-            enter_rank(r);
-            total += rank_bytes();
+    [[nodiscard]] std::uint64_t image_bytes(std::uint32_t position) const noexcept {
+        std::uint64_t bytes = 0;
+        for (const ImageSizing& sizing : image_sizing_) {
+            bytes += sizing.full_per_token * position + sizing.ring_bytes;
         }
-        enter_rank(0);
-        return total;
+        if (spine) { bytes += spine->image_bytes(position); }
+        return bytes;
     }
 
     // Copies one rank's sequence image into the host pages from page `first_page` on, at the
@@ -2843,7 +2866,7 @@ Tensor Executor::logits(std::uint32_t rows) const {
                   {impl_->vocab, static_cast<std::int32_t>(rows)});
 }
 
-cudaStream_t Executor::head_stream() const noexcept { return impl_->stream; }
+cudaStream_t Executor::head_stream() const noexcept { return impl_->device.rank(0).stream; }
 
 std::uint32_t Executor::draft_tokens() const noexcept { return impl_->options.draft_tokens; }
 

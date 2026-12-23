@@ -166,6 +166,9 @@ struct TailArgs {
     float next_eps         = 1e-5f;
     __nv_bfloat16* next_out = nullptr;
     float* next_f32         = nullptr;
+    // Multiplies y before the ablation/norm/residual: tensor-parallel ranks that replicate an
+    // attention share (more ranks than KV heads) pass 1/replicas so the summed output is exact.
+    float y_scale = 1.0f;
 };
 void tail(const TailArgs& args, cudaStream_t stream);
 

@@ -118,12 +118,37 @@ std::vector<TensorShare> plan_tensor_shares(Bindings& b, const TextConfig& confi
             return !(gate[r] && up[r] && down[r]);
         });
     }
-    const auto kv_parts  = split_shares(kvh, kv_allowed, weights);
+    // More ranks than KV heads: replicate whole KV heads across the extra ranks instead of
+    // splitting a head. Ranks are mapped round-robin onto the heads, so every head has the same
+    // number of replicas only when the rank count is a multiple of the KV head count. The
+    // executor then scales attention partials by 1/replicas before summing them. A rank holding
+    // one head has the same geometry as a TP2 rank (one KV head per rank for Muse's 2 heads).
+    const bool replicated_attention = ranks > kvh;
+    if (replicated_attention && ranks % kvh != 0) {
+        throw std::invalid_argument(
+            "Muse Glimmer: tensor parallel with more ranks than KV heads needs a rank count "
+            "divisible by the KV head count (" + std::to_string(kvh) + "); got " +
+            std::to_string(ranks));
+    }
+    std::vector<std::uint64_t> kv_parts;
+    if (replicated_attention) {
+        if (kv_allowed.size() + 1 != kvh) {
+            throw std::invalid_argument("Muse Glimmer: tensor parallel can only replicate "
+                                        "whole KV heads when every head boundary is a legal cut");
+        }
+    } else {
+        kv_parts = split_shares(kvh, kv_allowed, weights);
+    }
     const auto ffn_parts = split_shares(width, ffn_allowed, weights);
     std::vector<TensorShare> out(ranks);
     for (std::size_t rank = 0; rank < ranks; ++rank) {
-        out[rank] = {.kv_head_begin = static_cast<std::uint32_t>(kv_parts[rank]),
-                     .kv_head_end   = static_cast<std::uint32_t>(kv_parts[rank + 1]),
+        const std::uint32_t head_begin =
+            replicated_attention ? static_cast<std::uint32_t>(rank % kvh)
+                                 : static_cast<std::uint32_t>(kv_parts[rank]);
+        const std::uint32_t head_end =
+            replicated_attention ? head_begin + 1 : static_cast<std::uint32_t>(kv_parts[rank + 1]);
+        out[rank] = {.kv_head_begin = head_begin,
+                     .kv_head_end   = head_end,
                      .ffn_begin     = static_cast<std::uint32_t>(ffn_parts[rank]),
                      .ffn_end       = static_cast<std::uint32_t>(ffn_parts[rank + 1])};
     }
