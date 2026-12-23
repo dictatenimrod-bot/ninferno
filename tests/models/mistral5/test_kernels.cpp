@@ -377,45 +377,6 @@ void decoded(int rows, int cols) {
            "decoded 12-bit rows differ from the BF16 words");
 }
 
-// --dense-bits rows: quantized at load, decoded for wide calls, read in place by project().
-void rows_quantized(int rows, int cols) {
-    Array<B> m(std::size_t(rows) * cols), back(std::size_t(rows) * cols);
-    m.random(.1f);
-    for (int bits : {8, 6}) {
-        DeviceBuffer packed(std::size_t(k::rows_bytes(bits, rows, cols)));
-        k::quantize_rows(m.p(), rows, cols, bits, packed.p, nullptr);
-        Matrix matrix{};
-        matrix.data   = packed.p;
-        matrix.scales = static_cast<const std::byte*>(packed.p) +
-                        k::rows_scale_offset(bits, rows, cols);
-        matrix.bits   = bits;
-        matrix.values = std::int64_t(rows) * cols;
-        k::decode(matrix, 0, rows, cols, back.p(), nullptr);
-        back.load();
-        double worst = 0;
-        for (std::size_t i = 0; i < m.host.size(); ++i) {
-            worst = std::max(worst, std::abs(double(back[i]) - double(m[i])));
-        }
-        expect(worst <= (bits == 8 ? .004 : .02), "row-quantized decode drifts");
-        const int n = 3;
-        Array<B> x(std::size_t(n) * cols), out(std::size_t(n) * rows);
-        x.random();
-        const k::Projection one{matrix, out.p(), rows, false};
-        k::project(&one, 1, x.p(), cols, n, nullptr);
-        out.load();
-        for (int t = 0; t < n; ++t) {
-            for (int r = 0; r < rows; ++r) {
-                double z = 0;
-                for (int c = 0; c < cols; ++c) {
-                    z += double(back[std::size_t(r) * cols + c]) *
-                         double(x[std::size_t(t) * cols + c]);
-                }
-                close(double(out[std::size_t(t) * rows + r]), z, 2e-2, "row projection", 1e-2);
-            }
-        }
-    }
-}
-
 // BF16 rows as ggml Q8_0 blocks for --fast-prefill, byte for byte as ggml's reference rounds them
 // (a zero block's scale is zero), against the codes the bridge's dequantizer reads back.
 void q8_rows(int values) {
@@ -529,11 +490,32 @@ void routing(int routes) {
     }
 }
 
+// One expert's [latent][width] rows of 17-byte blocks in column tiles, code by code from the
+// layout's description (docs/maintainer/storage-layouts.md): a tile's block has 64 scales, then a
+// column after the other, 32 bytes of which byte 4 g + i holds row 8 g + i in its low nibble and
+// row 8 g + 4 + i in its high one.
+void tile_columns(const unsigned char* rows, unsigned char* tiles, int latent, int width) {
+    const std::int64_t stride = std::int64_t(width / 32) * 17;
+    std::fill_n(tiles, latent * stride, static_cast<unsigned char>(0));
+    for (int r = 0; r < latent; ++r) {
+        for (int k = 0; k < width; ++k) {
+            const auto* from   = rows + r * stride + k / 32 * 17;
+            auto* to           = tiles + r / 64 * 64 * stride + k / 32 * 64 * 17;
+            const int row      = r % 64, column = k % 32;
+            const unsigned two = from[1 + column % 16];
+            const unsigned code = column < 16 ? two & 15 : two >> 4;
+            to[row]             = from[0];
+            to[64 + column * 32 + row / 8 * 4 + row % 4] |=
+                static_cast<unsigned char>(row % 8 < 4 ? code : code << 4);
+        }
+    }
+}
+
 // One token runs the pair-at-a-time products, many tokens the ones grouped by expert.
 // The CPU's products of every pair, of every backend this machine has, are the GPU's bit for bit.
 template <class G>
 void cpu_rows(Array<unsigned char>& up, Array<unsigned char>& down, Array<int>& ids, Array<B>& x,
-              const Array<B>& rows, int routes) {
+              const Array<B>& rows, int routes, bool tiled = false) {
     constexpr int bytes = G::latent * G::width / 32 * 17;
     std::vector<int> used(ids.host);
     std::sort(used.begin(), used.end());
@@ -546,9 +528,10 @@ void cpu_rows(Array<unsigned char>& up, Array<unsigned char>& down, Array<int>& 
     using Backend = ops::GgufCpuBackend;
     for (auto backend : {Backend::Scalar, Backend::Avx2, Backend::Avx512Vnni}) {
         if (!ops::gguf_cpu_backend_available(backend)) { continue; }
-        for (unsigned threads : {1U, 5U}) {
+        for (unsigned threads : {1U, 5U, 12U, 16U}) {
+            if (threads > 5 && ids.host.size() != std::size_t(routes)) { continue; }
             CpuSpinPool pool(threads, false);
-            CpuExperts cpu(G::latent, G::width, routes, backend);
+            CpuExperts cpu(G::latent, G::width, routes, tiled, backend);
             std::vector<B> out(rows.host.size());
             const auto done = cpu.compute({0, used, blobs, ids.host,
                                            reinterpret_cast<const std::byte*>(x.host.data()),
@@ -558,6 +541,32 @@ void cpu_rows(Array<unsigned char>& up, Array<unsigned char>& down, Array<int>& 
                    std::string("CPU expert rows differ from the GPU's, ") +
                        ops::gguf_cpu_backend_name(backend));
         }
+    }
+}
+
+// The up product is one in lanes 0 and 31. The clamped tanh rounds to one in BF16.
+// Read one of those lanes per down row, with scales outside the finite nonzero half range.
+void single_expert_scales() {
+    using Backend = ops::GgufCpuBackend;
+    if (!ops::gguf_cpu_backend_available(Backend::Avx2)) { return; }
+    constexpr float magnitudes[] = {0, 0.5F, 1, 1.5F, 2, 3, 4, 6};
+    std::vector<std::byte> up(32 * 17), down(32 * 17);
+    for (int r = 0; r < 32; ++r) {
+        up[17 * r] = std::byte{157};
+        if (r == 0 || r == 31) { up[17 * r + 1] = std::byte{2}; }
+        down[17 * r]                     = std::byte(r < 16 ? 97 : 157);
+        down[17 * r + (r < 16 ? 1 : 16)] = std::byte((r % 16) << (r < 16 ? 0 : 4));
+    }
+    const std::vector<std::vector<const std::byte*>> blobs{{up.data(), down.data()}};
+    const std::int32_t ids[] = {0};
+    std::vector<B> x(32, B(0.0F)), y(32);
+    x[0] = B(0x1p-30F);
+    CpuExperts cpu(32, 32, 1, false, Backend::Avx2);
+    cpu.compute({0, ids, blobs, ids, reinterpret_cast<const std::byte*>(x.data()),
+                 reinterpret_cast<std::byte*>(y.data()), nullptr});
+    for (int r = 0; r < 32; ++r) {
+        const float value = std::ldexp(magnitudes[r % 8], r < 16 ? -30 : 30);
+        expect(float(y[r]) == ((r & 8) ? -value : value), "MXFP4 single-input scale or sign");
     }
 }
 
@@ -635,12 +644,213 @@ void wide_products(int rows, int cols, int n, bool fp32, bool half = false) {
     }
 }
 
+double e4m3_value(unsigned char code);
+
+// The code of the E4M3 value nearest z, ties to even, at most 448 in magnitude (the vendor's
+// saturating conversion).
+unsigned char e4m3_rounded(double z) {
+    const unsigned char sign = std::signbit(z) ? 0x80 : 0;
+    const double a           = std::min(448., std::abs(z));
+    int e;
+    std::frexp(a, &e); // a in [2^(e - 1), 2^e)
+    const double step = std::exp2(std::max(-9, e - 4));
+    const double v    = std::nearbyint(a / step) * step;
+    if (v < 0x1p-6) { return sign | static_cast<unsigned char>(v * 512); }
+    const int x = int(std::floor(std::log2(v)));
+    return sign | static_cast<unsigned char>((x + 7) << 3 | int((v / std::exp2(x) - 1) * 8));
+}
+
+// --fast-prefill's grouped call on the other cards of the Ampere tier: each weight block's E2M1
+// magnitudes doubled, times 2^(its exponent - its group's largest + 3), rounded half up below and
+// signed (a group: an up row, 128 columns of a down row); each token's inputs as int8 codes of
+// its largest magnitude over 127; the int32 sums of a group times its factor 2^(largest - 131) and
+// its input's scale, in FP32 as the kernels sum them; the up sums' activated BF16 values as u8
+// codes of one scale a pair and 128 rows, their largest over 255. The up products' tanh within
+// 1e-6 bounds their codes; the down rows are exact from the middle the call stored.
+template <class G>
+void int8_products(const Layer& layer, const void* const* table, Array<unsigned char>& up,
+                   Array<unsigned char>& down, Array<int>& ids, Array<float>& w, Array<B>& x,
+                   DeviceBuffer& workspace, int n, int routes) {
+    constexpr int latent = G::latent, width = G::width;
+    constexpr int bytes  = latent * width / 32 * 17;
+    const int pairs      = n * routes;
+    Array<B> mid(pairs * width), y(pairs * latent), out(n * latent);
+    k::moe<G>(layer, table, ids.p(), w.p(), x.p(), mid.p(), y.p(), out.p(), workspace.p, n, routes,
+              nullptr, true);
+    mid.load();
+    y.load();
+    const auto* middle = reinterpret_cast<const unsigned char*>(mid.host.data());
+    const auto* codes  = reinterpret_cast<const signed char*>(middle + std::size_t(pairs) * width);
+    std::vector<float> scales(std::size_t(n) + std::size_t(pairs) * (width / 128));
+    std::memcpy(scales.data(), codes + std::size_t(n) * latent, scales.size() * sizeof(float));
+    const float* middle_scales = scales.data() + n;
+    // The tokens' codes and scales, exactly.
+    for (int t = 0; t < n; ++t) {
+        float most = 0;
+        for (int i = 0; i < latent; ++i) { most = std::max(most, std::abs(float(x[t * latent + i]))); }
+        const float scale = most > 0 ? most / 127.f : 1.f, inverse = 1.f / scale;
+        expect(scales[t] == scale, "int8 expert input scale");
+        for (int i = 0; i < latent; ++i) {
+            const float want = std::nearbyint(float(x[t * latent + i]) * inverse);
+            if (codes[std::size_t(t) * latent + i] != int(want)) {
+                close(codes[std::size_t(t) * latent + i], want, 0, "int8 expert input code");
+            }
+        }
+    }
+    // Row `row` of expert e's matrix as int8 values and each group's factor.
+    auto decode = [&](Array<unsigned char>& a, int e, int row, int cols, int group,
+                      std::vector<int>& q, std::vector<float>& factor) {
+        static constexpr int doubled[] = {0, 1, 2, 3, 4, 6, 8, 12};
+        const auto* r = a.host.data() + std::size_t(e) * bytes + std::size_t(row) * cols / 32 * 17;
+        q.assign(cols, 0);
+        factor.assign(cols / group, 0.f);
+        for (int g = 0; g < cols / group; ++g) {
+            int ref = 0;
+            for (int b = g * group / 32; b < (g + 1) * group / 32; ++b) { ref = std::max(ref, int(r[17 * b])); }
+            factor[g] = std::ldexp(1.f, ref - 131);
+            for (int c = g * group; c < (g + 1) * group; ++c) {
+                const auto* block = r + 17 * (c / 32);
+                const int code    = (block[1 + c % 16] >> (c % 32 >= 16 ? 4 : 0)) & 15;
+                const int s = int(block[0]) - ref + 3, m = doubled[code & 7];
+                const int v = s >= 0 ? m << s : s >= -4 ? (m + (1 << (-s - 1))) >> -s : 0;
+                q[c]        = code & 8 ? -v : v;
+            }
+        }
+    };
+    std::vector<int> q;
+    std::vector<float> factor;
+    // Pair p's up sum of row i as the kernel's FP32 value.
+    auto up_sum = [&](int p, int i) {
+        decode(up, ids[p], i, latent, latent, q, factor);
+        const int t     = p / routes;
+        long long whole = 0;
+        for (int c = 0; c < latent; ++c) { whole += (long long)q[c] * codes[std::size_t(t) * latent + c]; }
+        return std::fma(float(whole), factor[0] * scales[t], 0.f);
+    };
+    // Its activated BF16 value, the tanh 1e-6 to the `side`.
+    auto act = [](float s, double side) {
+        const double v = 16 * std::tanh(std::max(0., rounded(s)) / 16);
+        const double c = rounded(v * (1 + side * 1e-6));
+        return float(rounded(c * c));
+    };
+    auto code_of = [](float v, float scale) { return int(std::nearbyint(v * (1.f / scale))); };
+    const int stride = 61;
+    for (int p = 0; p < pairs; ++p) {
+        // The first and last pairs' whole middle: every scale, every code.
+        const bool whole = p == 0 || p == pairs - 1;
+        for (int part = 0; whole && part < width / 128; ++part) {
+            float most = 0;
+            std::vector<float> low(128), high(128);
+            for (int i = 0; i < 128; ++i) {
+                const float sum = up_sum(p, 128 * part + i);
+                low[i]          = act(sum, -1);
+                high[i]         = act(sum, 1);
+                most            = std::max(most, high[i]);
+            }
+            const float scale = middle_scales[std::size_t(p) * (width / 128) + part];
+            const float least = *std::max_element(low.begin(), low.end());
+            expect(scale >= (least > 0 ? least / 255.f : 1.f) && scale <= (most > 0 ? most / 255.f : 1.f),
+                   "int8 expert middle scale");
+            for (int i = 0; i < 128; ++i) {
+                const int got = middle[std::size_t(p) * width + 128 * part + i];
+                if (!(got >= code_of(low[i], scale) && got <= code_of(high[i], scale))) {
+                    close(got, code_of(low[i], scale), 0, "int8 expert up");
+                }
+            }
+        }
+        for (int i = p % stride; !whole && i < width; i += stride) {
+            const float scale = middle_scales[std::size_t(p) * (width / 128) + i / 128];
+            const int got     = middle[std::size_t(p) * width + i];
+            const float sum   = up_sum(p, i);
+            if (!(got >= code_of(act(sum, -1), scale) && got <= code_of(act(sum, 1), scale))) {
+                close(got, code_of(act(sum, 0), scale), 0, "int8 expert up");
+            }
+        }
+        for (int i = p % stride; i < latent; i += stride) {
+            decode(down, ids[p], i, width, 128, q, factor);
+            float s = 0;
+            for (int g = 0; g < width / 128; ++g) {
+                long long part = 0;
+                for (int c = 128 * g; c < 128 * (g + 1); ++c) {
+                    part += (long long)q[c] * middle[std::size_t(p) * width + c];
+                }
+                s = std::fma(float(part), factor[g] * middle_scales[std::size_t(p) * (width / 128) + g], s);
+            }
+            const B want(s);
+            if (std::memcmp(&want, &y.host[std::size_t(p) * latent + i], sizeof(B)) != 0) {
+                close(y[p * latent + i], float(want), 0, "int8 expert down");
+            }
+        }
+    }
+}
+
+// The down weights in column tiles give the rows' products bit for bit, on the GPU and the CPU, and
+// with --fast-prefill too, whose routed products read rows. Once as the bank stands, where about
+// half of the up products are zero, and once with seven rows in eight of w1 and the first token
+// zero, so that a lane's columns lie far apart and some pairs have none.
+template <class G>
+void column_tiles(Layer layer, const Array<unsigned char>& up, Array<unsigned char>& down,
+                  Array<int>& ids, const Array<B>& input, Array<float>& weights,
+                  void* workspace, int n, int used, bool tabled, int routes) {
+    constexpr int latent = G::latent, width = G::width;
+    constexpr std::size_t bytes = std::size_t(latent) * width / 32 * 17;
+    constexpr int row_bytes     = latent / 32 * 17;
+    const int pairs             = n * routes;
+    Array<unsigned char> tiles(down.host.size()), sparse(up.host.size());
+    for (int e = 0; e < used; ++e) {
+        tile_columns(down.host.data() + e * bytes, tiles.host.data() + e * bytes, latent, width);
+    }
+    tiles.upload();
+    Array<B> x(n * latent);
+    x.host      = input.host;
+    sparse.host = up.host;
+    std::mt19937 pick(5);
+    for (const bool zeros : {false, true}) {
+        if (zeros) {
+            for (std::int64_t r = 0; r < std::int64_t(used) * width; ++r) {
+                if (pick() % 8 == 0) { continue; }
+                for (int i = 0; i < row_bytes; ++i) {
+                    if (i % 17) { sparse.host[std::size_t(r * row_bytes + i)] = 0; }
+                }
+            }
+            std::fill_n(x.host.begin(), latent, B{});
+        }
+        sparse.upload();
+        x.upload();
+        Array<B> middle(pairs * width), rows(pairs * latent), sums(n * latent);
+        const auto run = [&](Array<unsigned char>& bank, bool tiled, bool fast, Array<B>& out) {
+            Layer l = layer;
+            l.w1    = sparse.p();
+            l.w2    = bank.p();
+            l.tiled = tiled;
+            Array<const void*> own(4 * experts);
+            for (int e = 0; tabled && e < used; ++e) {
+                own[e]               = sparse.p() + e * bytes;
+                own[3 * experts + e] = bank.p() + e * bytes;
+            }
+            own.upload();
+            k::moe<G>(l, tabled ? own.p() : nullptr, ids.p(), weights.p(), x.p(), middle.p(),
+                      out.p(), sums.p(), workspace, n, routes, nullptr, fast);
+            out.load();
+        };
+        run(down, false, false, rows);
+        for (const bool fast : {false, true}) {
+            Array<B> out(pairs * latent);
+            run(tiles, true, fast, out);
+            const auto size = rows.host.size() * sizeof(B);
+            expect(std::memcmp(out.host.data(), rows.host.data(), size) == 0,
+                   "down weights in column tiles give other rows");
+        }
+        if (pairs < k::grouped_pairs) { cpu_rows<G>(sparse, tiles, ids, x, rows, routes, true); }
+    }
+}
+
 // The routed experts of n tokens over the first `used` experts, `routes` of them a token (the
 // trained ten, or --experts-per-token's), from one bank or (`tabled`) through a table of expert
 // pointers, as host and disk placements reach them (on Volta, the GGUF matrix kernel's FP16
 // products).
 template <class G>
-void products(int n, int used, bool tabled = false, int routes = selected) {
+void products(int n, int used, bool tabled = false, int routes = selected, int spread = 3) {
     constexpr int latent = G::latent, width = G::width;
     constexpr int bytes  = latent * width / 32 * 17;
     const int pairs      = n * routes;
@@ -652,7 +862,7 @@ void products(int n, int used, bool tabled = false, int routes = selected) {
     Array<B> x(n * latent), norm(latent), mid(pairs * width), y(pairs * latent), out(n * latent);
     for (auto* u : {&up, &down}) {
         for (std::size_t i = 0; i < u->host.size(); ++i) {
-            u->host[i] = static_cast<unsigned char>(i % 17 ? rng() % 256 : 119 + rng() % 3);
+            u->host[i] = static_cast<unsigned char>(i % 17 ? rng() % 256 : 119 + rng() % spread);
         }
         u->upload();
     }
@@ -730,6 +940,11 @@ void products(int n, int used, bool tabled = false, int routes = selected) {
         return rounded(c * c);
     };
     if (n * routes < k::grouped_pairs) { cpu_rows<G>(up, down, ids, x, y, routes); }
+    if constexpr (G::down_tiles) {
+        if (ops::current_device_tier() == ops::DeviceTier::Ampere) {
+            column_tiles<G>(layer, up, down, ids, x, w, workspace.p, n, used, tabled, routes);
+        }
+    }
     // Many pairs: a few rows of each, the down products from the stored up products.
     const int stride = n == 1 ? 1 : 61;
     for (int p = 0; p < pairs; ++p) {
@@ -757,6 +972,67 @@ void products(int n, int used, bool tabled = false, int routes = selected) {
             std::sqrt(std::inner_product(sum.begin(), sum.end(), sum.begin(), 0.) / latent + 1e-5);
         for (int i = 0; i < latent; ++i) {
             close(out[t * latent + i], sum[i] / rms * float(norm[i]), .002, "latent RMS", .01);
+        }
+    }
+    if (pairs < k::grouped_pairs) { return; }
+    if (!ops::current_device_fp8_mma()) {
+        if (ops::current_device_tier() == ops::DeviceTier::Ampere) {
+            int8_products<G>(layer, tabled ? table.p() : nullptr, up, down, ids, w, x, workspace,
+                             n, routes);
+        }
+        return;
+    }
+    // --fast-prefill's grouped call on a card with E4M3 tensor cores: each token's inputs as the
+    // nearest E4M3 values times its largest magnitude over 448, the up sums' activated BF16 values
+    // as the nearest E4M3 ones, and the down sums of those, from the same banks. The tensor cores'
+    // sums of E4M3 products may keep fewer bits than FP32: within 1e-3 of the magnitudes' sum.
+    Array<B> fast_mid(pairs * width), fast_y(pairs * latent), fast_out(n * latent);
+    k::moe<G>(layer, tabled ? table.p() : nullptr, ids.p(), w.p(), x.p(), fast_mid.p(), fast_y.p(),
+              fast_out.p(), workspace.p, n, routes, nullptr, true);
+    fast_mid.load();
+    fast_y.load();
+    const auto* middle = reinterpret_cast<const unsigned char*>(fast_mid.host.data());
+    std::vector<double> inputs(std::size_t(n) * latent);
+    for (int t = 0; t < n; ++t) {
+        float most = 0;
+        for (int i = 0; i < latent; ++i) { most = std::max(most, std::abs(float(x[t * latent + i]))); }
+        const float scale = most > 0 ? most / 448.f : 1.f, inverse = 1.f / scale;
+        for (int i = 0; i < latent; ++i) {
+            inputs[t * latent + i] =
+                e4m3_value(e4m3_rounded(float(x[t * latent + i]) * inverse)) * scale;
+        }
+    }
+    auto sum = [&](Array<unsigned char>& a, int expert, int row, int cols, auto value,
+                   double* size) {
+        double z = 0;
+        for (int i = 0; i < cols; ++i) {
+            auto* q  = a.host.data() + std::size_t(expert) * bytes + 17 * ((row * cols + i) / 32);
+            int code = (q[1 + i % 16] >> (i % 32 >= 16 ? 4 : 0)) & 15;
+            const double term = std::ldexp(mag[code % 8], int(q[0]) - 127) * value(i);
+            z += code >= 8 ? -term : term;
+            *size += std::abs(term);
+        }
+        return z;
+    };
+    for (int p = 0; p < pairs; ++p) {
+        const double* in = &inputs[std::size_t(p / routes) * latent];
+        for (int i = p % stride; i < width; i += stride) {
+            double size    = 0;
+            const double s = sum(up, ids[p], i, latent, [&](int c) { return in[c]; }, &size);
+            const int got  = middle[std::size_t(p) * width + i];
+            const int low  = e4m3_rounded(activated(s, 1e-3 * size, -1));
+            const int high = e4m3_rounded(activated(s, 1e-3 * size, 1));
+            if (!(got >= low && got <= high)) {
+                close(e4m3_value(got), e4m3_value(e4m3_rounded(activated(s, 0, 0))), 0,
+                      "E4M3 expert up");
+            }
+        }
+        for (int i = p % stride; i < latent; i += stride) {
+            double size    = 0;
+            const double s = sum(down, ids[p], i, width, [&](int c) {
+                return e4m3_value(middle[std::size_t(p) * width + c]);
+            }, &size);
+            close(fast_y[p * latent + i], rounded(s), 1e-3 * size, "E4M3 expert down", .008);
         }
     }
 }
@@ -1250,11 +1526,101 @@ void pixtral() {
 }
 
 // The kernels each geometry compiles; `wide`: Nano's widest expert call too.
+// A write that removes LoRA directions (kernels::Directions): the rows of a sequence with a
+// nonzero scale write u' + extra for u' = u - sum_e scale(owner_e) f_e (d_e . u) d_e, u the
+// update and extra the routed experts' sum, which keeps its directions; the rows of a sequence
+// whose scales are all zero write what the plain write writes, bit for bit, and a read in the same
+// pass reads the written streams. `owners` gives each direction's adapter.
+template <class G>
+void steered_write(const std::vector<int>& owners, int adapters, int n, int row_width,
+                   unsigned routed = 0) {
+    constexpr int hidden = G::hidden;
+    const int count      = int(owners.size());
+    // A generator of its own, so that the tests after this one draw what they drew without it.
+    std::mt19937 own(std::uint32_t(count * 1000 + n));
+    Array<B> logit(3), write(3), keep(3), norm(hidden), x(n * hidden), y(n * hidden),
+        plain_out(n * hidden), steered_out(n * hidden);
+    Array<float> streams(3 * hidden * n), unit(count * hidden), factor(count), scales(3 * adapters);
+    Array<int> owner(count), rows((n + row_width - 1) / row_width);
+    for (Array<B>* a : {&logit, &write, &keep, &norm, &x, &y}) { a->random(1.f, own); }
+    streams.random(1.f, own);
+    unit.random(.03f, own);
+    factor.random(1.5f, own);
+    for (int e = 0; e < count; ++e) { owner[e] = owners[std::size_t(e)]; }
+    owner.upload();
+    // Sequence 0 runs adapter 0 at 1 and the others at -0.5, sequence 1 nothing, sequence 2
+    // adapter 0 at 0.5 and the others at 1.25.
+    for (int a = 0; a < adapters; ++a) {
+        scales[a]                = a == 0 ? 1.f : -.5f;
+        scales[adapters + a]     = 0.f;
+        scales[2 * adapters + a] = a == 0 ? .5f : 1.25f;
+    }
+    scales.upload();
+    for (std::size_t r = 0; r < rows.host.size(); ++r) { rows[int(r)] = int(r % 3); }
+    rows.upload();
+    Array<float> plain(streams.host.size()), steered(streams.host.size());
+    plain.host = steered.host = streams.host;
+    plain.upload();
+    steered.upload();
+    Connection c{logit.p(), write.p(), keep.p(), norm.p()};
+    const k::Directions d{unit.p(), factor.p(), owner.p(), count, scales.p(),
+                          adapters, rows.p(),   row_width, routed};
+    k::connect<G>(plain.p(), {&c, x.p(), y.p()}, {{logit.p(), norm.p(), plain_out.p()}}, n,
+                  nullptr);
+    k::connect<G>(steered.p(), {&c, x.p(), y.p(), &d}, {{logit.p(), norm.p(), steered_out.p()}},
+                  n, nullptr);
+    plain.load();
+    steered.load();
+    plain_out.load();
+    steered_out.load();
+    for (int t = 0; t < n; ++t) {
+        const std::size_t row = std::size_t(t) * 3 * hidden;
+        const int sequence    = rows[t / row_width];
+        if (sequence == 1) {
+            expect(std::memcmp(&plain.host[row], &steered.host[row], 3 * hidden * sizeof(float)) ==
+                           0 &&
+                       std::memcmp(&plain_out.host[std::size_t(t) * hidden],
+                                   &steered_out.host[std::size_t(t) * hidden],
+                                   hidden * sizeof(B)) == 0,
+                   "a row whose scales are zero writes and reads what the plain write does");
+            continue;
+        }
+        std::vector<double> coefficient(std::size_t(count), 0.0);
+        for (int e = 0; e < count; ++e) {
+            double dot = 0.0;
+            for (int i = 0; i < hidden; ++i) {
+                dot += double(unit[e * hidden + i]) *
+                       (double(x[t * hidden + i]) +
+                        ((routed & (1U << e)) ? double(y[t * hidden + i]) : 0.0));
+            }
+            coefficient[std::size_t(e)] =
+                double(scales[sequence * adapters + owner[e]]) * double(factor[e]) * dot;
+        }
+        for (int i = 0; i < hidden; ++i) {
+            double v = double(x[t * hidden + i]);
+            for (int e = 0; e < count; ++e) {
+                v -= coefficient[std::size_t(e)] * double(unit[e * hidden + i]);
+            }
+            v += double(y[t * hidden + i]);
+            for (int s = 0; s < 3; ++s) {
+                const double expected = streams[int(row) + s * hidden + i] *
+                                            (1 - .1 * sigmoid(-float(keep[s]))) +
+                                        2 * sigmoid(float(write[s])) * v;
+                close(steered[int(row) + s * hidden + i], expected, 2e-5, "steered write", 2e-5);
+            }
+        }
+    }
+}
+
 template <class G>
 void geometry(bool wide_calls) {
     wide<G>(1, true);
     wide<G>(5, true);
     wide<G>(3, false);
+    steered_write<G>({0, 0, 0, 1}, 2, 6, 1, 7U);      // full Nano edit plus a shared-only direction
+    steered_write<G>({0, 0, 0}, 1, 5, 1);             // the rank-3 edit of one adapter
+    steered_write<G>({0, 0, 0, 1, 1, 1, 1}, 2, 7, 2); // two adapters at one site
+    steered_write<G>({0}, 1, 4, 4);                   // one prompt chunk's rows of one sequence
     recurrent<G>({3, 2});
     recurrent<G>({130, 5, 97});
     for (int routes : {1, 4, selected, most_selected}) { routing<G>(routes); }
@@ -1263,6 +1629,9 @@ void geometry(bool wide_calls) {
     products<G>(190, 14);
     products<G>(6, 14, true);
     products<G>(190, 14, true);
+    // Blocks four to seven binades below their group's largest, which the int8 route rounds, and
+    // lower ones, which it drops.
+    products<G>(190, 14, true, selected, 12);
     products<G>(wide_calls ? 2048 : 400, 40, true);
     // --experts-per-token: fewer and more experts a token than the trained ten.
     products<G>(1, 6, false, 4);
@@ -1315,8 +1684,6 @@ int main() {
         decoded(64, 12288);
         decoded8(1001, 3072);
         decoded8(64, 12288);
-        rows_quantized(33, 3072);
-        rows_quantized(64, 768);
         q8_rows(4096 * 33);
         wide_products(1400, 3072, 9, true);
         wide_products(3001, 3072, 70, false);
@@ -1335,6 +1702,7 @@ int main() {
         if (const std::string why = fp8_rows_mismatch(); !why.empty()) {
             throw std::runtime_error(why);
         }
+        single_expert_scales();
         geometry<Nano>(true);
         geometry<Flash>(false);
         pixtral();
