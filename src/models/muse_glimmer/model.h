@@ -53,14 +53,20 @@ struct TextWeights {
 // query heads that read them) and its rows of the dense FFN.
 struct TensorShare {
     std::uint32_t kv_head_begin = 0, kv_head_end = 0;
+    // The query heads (absolute, 0..num_attention_heads) this rank projects. They lie inside the
+    // rank's KV heads' group; with more ranks than KV heads the group's query heads divide
+    // between the replicas of that KV head instead of being replicated with it.
+    std::uint32_t query_head_begin = 0, query_head_end = 0;
     std::uint32_t ffn_begin = 0, ffn_end = 0;
 };
 
-// One tensor-parallel rank's text weights beyond the token table and head (which stay on rank 0):
-// its layer pieces, a replica of the final norm, and the replicas of the ablation directions.
+// One tensor-parallel rank's text weights beyond the token table: its layer pieces, its rows of
+// the vocabulary head, a replica of the final norm, and the replicas of the ablation directions.
 struct RankTextWeights {
     std::vector<LayerWeights> layers;
     WeightId final_norm;
+    // This rank's rows of the vocabulary head, for decode and verification.
+    WeightId output_head;
     std::vector<WeightId> attention_directions, mlp_directions;
 };
 
@@ -110,6 +116,10 @@ public:
     [[nodiscard]] std::span<const BoundWeight> weight_data() const noexcept { return bound_; }
     [[nodiscard]] bool tensor_parallel() const noexcept { return tensor_parallel_; }
     [[nodiscard]] std::span<const TensorShare> tensor_shares() const noexcept { return shares_; }
+    // Tensor parallelism: the output head's row boundaries per rank (empty on one device).
+    [[nodiscard]] std::span<const std::uint64_t> output_head_rows() const noexcept {
+        return output_head_rows_;
+    }
     [[nodiscard]] const RankTextWeights& rank_text(std::size_t rank) const {
         return rank_text_.at(rank);
     }
@@ -166,6 +176,7 @@ private:
     std::optional<AblationWeights> ablation_;
     bool tensor_parallel_ = false;
     std::vector<TensorShare> shares_;
+    std::vector<std::uint64_t> output_head_rows_;
     std::vector<RankTextWeights> rank_text_;
 };
 

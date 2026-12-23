@@ -67,6 +67,16 @@ struct QkvArgs {
 };
 void qkv_post(const QkvArgs& args, cudaStream_t stream);
 
+// A quantized full block's decode: qkv_post's query heads (with the rotated-query Hadamard when
+// the key plane is rotated) and its KV heads encoded straight into the block's K and V planes.
+// The K and V rows round through F16 as they did through the staging rows.
+struct QkvQuantizedArgs {
+    QkvArgs qkv;
+    KvPlaneView k_plane, v_plane;
+    const std::int32_t* sequences = nullptr; // [tokens]
+};
+void qkv_post_quantized(const QkvQuantizedArgs& args, cudaStream_t stream);
+
 // The gated attention output, the o-projection's input: out[t][j] = bf16(attn[t][j] *
 // sigmoid(qkvg[t][gate + j])) for j < width, the attention rows FP32 [T][width] or BF16 (in place
 // when out == attn_bf16).
@@ -169,6 +179,9 @@ struct TailArgs {
     // Multiplies y before the ablation/norm/residual: tensor-parallel ranks that replicate an
     // attention share (more ranks than KV heads) pass 1/replicas so the summed output is exact.
     float y_scale = 1.0f;
+    // A drafter tap: row t's updated residual h as BF16 at tap + t * tap_stride.
+    __nv_bfloat16* tap = nullptr;
+    int tap_stride     = 0;
 };
 void tail(const TailArgs& args, cudaStream_t stream);
 
@@ -178,7 +191,7 @@ void swiglu(const float* x, int tokens, int width, __nv_bfloat16* out, cudaStrea
 // The capped logits of `columns` head planes (FP32 [columns][stride]):
 // out[c][i] = bf16(cap * tanh(plane[c][i] * multiplier / cap)) for i < vocab.
 void softcap(const float* plane, int stride, int vocab, int columns, float multiplier, float cap,
-             __nv_bfloat16* out, cudaStream_t stream);
+             __nv_bfloat16* out, int out_stride, cudaStream_t stream);
 
 // The uncapped logits of `columns` head planes (FP32 [columns][stride]) as FP32 rows of
 // `out_rows`: out[c][i] = plane[c][i] * multiplier for i < vocab, 0 past it.

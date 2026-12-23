@@ -97,6 +97,7 @@ std::vector<TensorShare> plan_tensor_shares(Bindings& b, const TextConfig& confi
     const auto group  = heads / kvh;
     std::vector<std::uint64_t> kv_allowed;
     for (std::uint32_t k = 1; k < kvh; ++k) { kv_allowed.push_back(k); }
+    std::vector<bool> qh_allowed(heads + 1, true);
     std::vector<std::uint64_t> ffn_allowed;
     for (std::uint64_t r = 1; r < width; ++r) { ffn_allowed.push_back(r); }
     for (std::uint32_t i = 0; i < config.num_hidden_layers; ++i) {
@@ -107,6 +108,9 @@ std::vector<TensorShare> plan_tensor_shares(Bindings& b, const TextConfig& confi
         const auto vr = b.row_ends(a + "value", {kv, h});
         const auto gr = b.row_ends(a + "gate", {q, h});
         const auto oc = b.column_ends(a + "output", {h, q}, {a + "gated_output"});
+        for (std::uint32_t k = 1; k < heads; ++k) {
+            qh_allowed[k] = qh_allowed[k] && qr[k * d] && gr[k * d] && oc[k * d];
+        }
         std::erase_if(kv_allowed, [&](std::uint64_t k) {
             return !(qr[k * group * d] && gr[k * group * d] && kr[k * d] && vr[k * d] &&
                      oc[k * group * d]);
@@ -118,11 +122,11 @@ std::vector<TensorShare> plan_tensor_shares(Bindings& b, const TextConfig& confi
             return !(gate[r] && up[r] && down[r]);
         });
     }
-    // More ranks than KV heads: replicate whole KV heads across the extra ranks instead of
-    // splitting a head. Ranks are mapped round-robin onto the heads, so every head has the same
-    // number of replicas only when the rank count is a multiple of the KV head count. The
-    // executor then scales attention partials by 1/replicas before summing them. A rank holding
-    // one head has the same geometry as a TP2 rank (one KV head per rank for Muse's 2 heads).
+    // More ranks than KV heads: replicate the KV heads across the extra ranks instead of
+    // splitting a head, and divide each KV head's query heads between its replicas. Ranks are
+    // mapped round-robin onto the heads and then the sub-groups, so every replicate count and
+    // query-head slice matches only when the rank count is a multiple of the KV head count. The
+    // group's query heads must divide evenly between the replicas.
     const bool replicated_attention = ranks > kvh;
     if (replicated_attention && ranks % kvh != 0) {
         throw std::invalid_argument(
@@ -136,6 +140,11 @@ std::vector<TensorShare> plan_tensor_shares(Bindings& b, const TextConfig& confi
             throw std::invalid_argument("Muse Glimmer: tensor parallel can only replicate "
                                         "whole KV heads when every head boundary is a legal cut");
         }
+        if (group % (ranks / kvh) != 0) {
+            throw std::invalid_argument(
+                "Muse Glimmer: " + std::to_string(group) + " query heads per KV head do not "
+                "divide over " + std::to_string(ranks / kvh) + " tensor-parallel replicas");
+        }
     } else {
         kv_parts = split_shares(kvh, kv_allowed, weights);
     }
@@ -147,10 +156,25 @@ std::vector<TensorShare> plan_tensor_shares(Bindings& b, const TextConfig& confi
                                  : static_cast<std::uint32_t>(kv_parts[rank]);
         const std::uint32_t head_end =
             replicated_attention ? head_begin + 1 : static_cast<std::uint32_t>(kv_parts[rank + 1]);
-        out[rank] = {.kv_head_begin = head_begin,
-                     .kv_head_end   = head_end,
-                     .ffn_begin     = static_cast<std::uint32_t>(ffn_parts[rank]),
-                     .ffn_end       = static_cast<std::uint32_t>(ffn_parts[rank + 1])};
+        std::uint32_t q_begin = head_begin * static_cast<std::uint32_t>(group);
+        std::uint32_t q_end   = head_end * static_cast<std::uint32_t>(group);
+        if (replicated_attention) {
+            const std::uint32_t replicas = static_cast<std::uint32_t>(ranks / kvh);
+            const std::uint32_t per      = static_cast<std::uint32_t>(group) / replicas;
+            q_begin += static_cast<std::uint32_t>(rank / kvh) * per;
+            q_end = q_begin + per;
+            if (!qh_allowed[q_begin] || (q_end < heads && !qh_allowed[q_end])) {
+                throw std::invalid_argument(
+                    "Muse Glimmer: tensor parallel cannot split the query heads between the "
+                    "KV-head replicas at legal stored cuts");
+            }
+        }
+        out[rank] = {.kv_head_begin    = head_begin,
+                     .kv_head_end      = head_end,
+                     .query_head_begin = q_begin,
+                     .query_head_end   = q_end,
+                     .ffn_begin        = static_cast<std::uint32_t>(ffn_parts[rank]),
+                     .ffn_end          = static_cast<std::uint32_t>(ffn_parts[rank + 1])};
     }
     return out;
 }
@@ -166,8 +190,8 @@ LayerWeights bind_layer_share(Bindings& b, const TextConfig& config, std::uint32
     const std::uint64_t kv    = config.key_width();
     const std::uint64_t width = config.intermediate_size;
     const std::uint64_t group = config.num_attention_heads / config.num_key_value_heads;
-    const std::uint64_t q_begin = std::uint64_t(share.kv_head_begin) * group * d;
-    const std::uint64_t q_end   = std::uint64_t(share.kv_head_end) * group * d;
+    const std::uint64_t q_begin = std::uint64_t(share.query_head_begin) * d;
+    const std::uint64_t q_end   = std::uint64_t(share.query_head_end) * d;
     const std::uint64_t kv_begin = std::uint64_t(share.kv_head_begin) * d;
     const std::uint64_t kv_end   = std::uint64_t(share.kv_head_end) * d;
     const std::string p = "text/layers/" + std::to_string(i) + "/";
@@ -281,6 +305,7 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     weights.final_norm      = b.direct("text/final_norm", {h}, QType::FP32);
     std::vector<TensorShare> shares;
     std::vector<RankTextWeights> rank_text;
+    std::vector<std::uint64_t> head_rows;
     if (options.tensor_parallel) {
         shares = plan_tensor_shares(b, config, options, device.size());
         rank_text.resize(device.size());
@@ -288,6 +313,22 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
         for (std::size_t rank = 1; rank < device.size(); ++rank) {
             rank_text[rank].final_norm =
                 bind_vector_replica(b, "text/final_norm", h, QType::FP32, rank);
+        }
+        // The head's rows divided in proportion to the split, ending on stored 128-row tiles: each
+        // rank projects its rows for decode and verification (rank 0 keeps the full head too, as
+        // the DFlash2 drafter reads every row).
+        std::vector<double> head_weights = options.tensor_split;
+        if (head_weights.empty()) { head_weights.assign(device.size(), 1.0); }
+        const std::vector<bool> head_allowed = b.row_ends("text/output_head", {rows, h});
+        std::vector<std::uint64_t> head_ends;
+        for (std::uint64_t row = 128; row < rows; row += 128) {
+            if (head_allowed[row]) { head_ends.push_back(row); }
+        }
+        head_rows = split_shares(rows, head_ends, head_weights);
+        for (std::size_t rank = 0; rank < device.size(); ++rank) {
+            rank_text[rank].output_head =
+                b.piece("text/output_head", {rows, h}, {"text/final_hidden"}, {}, rank,
+                        rows_range(head_rows[rank], head_rows[rank + 1]));
         }
         for (std::uint32_t i = 0; i < config.num_hidden_layers; ++i) {
             weights.layers.push_back(bind_layer_share(b, config, i, 0, shares[0]));
@@ -475,6 +516,7 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     model->ablation_        = std::move(ablation);
     model->tensor_parallel_ = options.tensor_parallel;
     model->shares_          = std::move(shares);
+    model->output_head_rows_ = std::move(head_rows);
     model->rank_text_       = std::move(rank_text);
     if (dflash2_ids) {
         const auto tensor = [&](WeightId id, std::initializer_list<std::int32_t> extents) {

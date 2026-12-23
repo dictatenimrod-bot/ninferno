@@ -147,6 +147,7 @@ struct TPRankState {
     std::size_t workspace_bytes = 0;
     std::uint64_t kv_bytes      = 0;
     const float* final_norm     = nullptr;
+    ops::SingleProjectionWeight head_local;
 };
 
 } // namespace
@@ -181,7 +182,8 @@ struct Executor::Impl {
     float eps = 1e-5f, post_eps = 1e-8f, q_scale = 1.0f, multiplier = 1.0f, cap = 1.0f;
     std::vector<LayerPlan> layers;
     kernels::Nvfp4Rows embedding;
-    ops::SingleProjectionWeight head;
+    ops::SingleProjectionWeight head;       // rank 0: the whole head (prompt logits and drafter)
+    ops::SingleProjectionWeight head_local; // this rank's rows of the head (decode/verification)
     const float* final_norm = nullptr;
     DeviceBuffer inv_freq;
     std::vector<std::uint32_t> positions;
@@ -292,21 +294,6 @@ struct Executor::Impl {
                                             : "Muse Glimmer runs on one device");
         }
         tp_ranks_ = tp_ ? device.size() : 1;
-        if (tp_) {
-            std::map<std::pair<std::uint32_t, std::uint32_t>, std::size_t> replicas;
-            for (const TensorShare& share : model.tensor_shares()) {
-                ++replicas[{share.kv_head_begin, share.kv_head_end}];
-            }
-            std::size_t count = 0;
-            for (const auto& [share, n] : replicas) {
-                if (count == 0) { count = n; }
-                else if (n != count) {
-                    throw std::invalid_argument(
-                        "Muse Glimmer TP: attention shares must have equal replica counts");
-                }
-            }
-            if (count > 1) { attn_tail_scale_ = 1.0f / float(count); }
-        }
         if (const char* text = std::getenv("NINFER_MUSE_NVFP4_INT8_MAX_TOKENS")) {
             char* end  = nullptr;
             const long v = std::strtol(text, &end, 10);
@@ -350,6 +337,9 @@ struct Executor::Impl {
                                         std::max<std::uint64_t>(decode_rows(),
                                                                 ops::kMaximumDecodeRows));
             exchange_options.slot_bytes = max_tokens * std::size_t(hidden) * sizeof(float);
+            // Decode and verification exchanges carry up to 8 rows (208 KiB); let the startup
+            // measurement weigh the single-kernel words route there, not only at one row.
+            exchange_options.words_bytes = 256U << 10U;
             tp_exchange_ = std::make_unique<TensorParallelExchange>(device, exchange_options);
             device.activate_rank(0);
             CUDA_CHECK(cudaEventCreateWithFlags(&tp_fork_, cudaEventDisableTiming));
@@ -367,7 +357,7 @@ struct Executor::Impl {
                 active_rank_ = r;
                 const TensorShare& share = model.tensor_shares()[r];
                 kv_heads    = int(share.kv_head_end - share.kv_head_begin);
-                query_heads = kv_heads * int(config.num_attention_heads / config.num_key_value_heads);
+                query_heads = int(share.query_head_end - share.query_head_begin);
                 width       = int(share.ffn_end - share.ffn_begin);
                 qkvg_rows   = 2 * (query_heads + kv_heads) * head_dim;
                 stream      = device.rank(r).stream;
@@ -419,6 +409,18 @@ struct Executor::Impl {
                 throw std::invalid_argument("muse_glimmer: the head must be [" +
                                             std::to_string(padded_vocab) + ", " +
                                             std::to_string(hidden) + "]");
+            }
+        }
+        if (tp_) {
+            const auto& spans = model.output_head_rows();
+            if (spans.size() != tp_ranks_ + 1) {
+                throw std::invalid_argument("muse_glimmer: the head's rank shares are missing");
+            }
+            head_local = projection(model, {model.rank_text(r).output_head}, true);
+            if (head_local.weight.n != std::int32_t(spans[r + 1] - spans[r]) ||
+                head_local.weight.k != hidden) {
+                throw std::invalid_argument("muse_glimmer: a rank's head share has the wrong "
+                                            "shape");
             }
         }
         final_norm = fp32(model, tp_ ? model.rank_text(r).final_norm : w.final_norm, hidden);
@@ -701,6 +703,7 @@ struct Executor::Impl {
         swap(workspace_bytes, s.workspace_bytes);
         swap(kv_bytes, s.kv_bytes);
         swap(final_norm, s.final_norm);
+        swap(head_local, s.head_local);
     }
 
     // Makes rank `r` active: its layers, caches, workspace, stream and buffers become the active
@@ -1043,6 +1046,11 @@ struct Executor::Impl {
         add(gguf::flash_attention_workspace_bytes(head_dim, query_heads, kv_heads, int(t)));
         const bool head_here = !tp_ || active_rank_ == 0;
         if (head_here) { add(std::size_t(kHeadRows) * padded_vocab * 4); } // head FP32 plane
+        if (tp_) {
+            const auto& spans = model.output_head_rows();
+            add(std::size_t(decode_rows()) *
+                std::size_t(spans[active_rank_ + 1] - spans[active_rank_]) * 4); // slice plane
+        }
         const auto projection_bytes = [&](const ops::SingleProjectionWeight& w, int columns) {
             std::size_t bytes = linear_bytes(w, columns);
             if (nvfp4_int8_max_tokens_ > 0 && w.policy == ops::LinearPolicy::AllowNvfp4Int8 &&
@@ -1062,6 +1070,9 @@ struct Executor::Impl {
                                projection_bytes(p.gate_up, int(mlp_rows)),
                                projection_bytes(p.down, int(t))});
             if (head_here) { linear = std::max(linear, linear_bytes(head, kHeadRows)); }
+            if (tp_) {
+                linear = std::max(linear, linear_bytes(head_local, decode_rows()));
+            }
         }
         add(linear);
         if (kv.quantized()) { // a decode call's F16 rows of a quantized full block
@@ -1287,7 +1298,28 @@ struct Executor::Impl {
             kernels::softcap(plane, padded_vocab, vocab, n, multiplier, cap,
                              static_cast<__nv_bfloat16*>(logits_bf16.p) +
                                  std::int64_t(first + at) * vocab,
-                             stream);
+                             vocab, stream);
+        }
+    }
+
+    // One rank's rows of the head for decode or verification rows x: softcap'ed BF16 written into
+    // rank 0's logits_bf16 at this rank's vocabulary columns (peer access).
+    void head_slice_logits(const __nv_bfloat16* rows_x, int rows, int first) {
+        const auto& spans = model.output_head_rows();
+        const int begin   = int(spans[active_rank_]);
+        const int end     = int(spans[active_rank_ + 1]);
+        const int real    = std::min(end, vocab) - begin;
+        if (real <= 0) { return; }
+        const int share = int(head_local.weight.n);
+        auto* out       = static_cast<__nv_bfloat16*>(logits_bf16.p);
+        for (int at = 0; at < rows; at += kHeadRows) {
+            const int n = std::min(kHeadRows, rows - at);
+            auto scope  = workspace->scope();
+            auto* plane =
+                static_cast<float*>(workspace->alloc_bytes(std::size_t(n) * share * 4).data);
+            project(rows_x + std::int64_t(at) * hidden, head_local, plane, n);
+            kernels::softcap(plane, share, real, n, multiplier, cap,
+                             out + std::int64_t(first + at) * vocab + begin, vocab, stream);
         }
     }
 
@@ -2164,27 +2196,24 @@ struct Executor::Impl {
                 a.next_eps  = eps;
                 a.next_out  = x[r];
                 a.next_f32  = (last && r == 0) ? final_f32[0] : nullptr;
-                kernels::tail(a, stream);
-                if (r == 0) {
-                    store_tap(spine ? spine_tap_after[li] : -1, h[r], 0, b);
+                if (r == 0 && spine && spine_tap_after[li] >= 0) {
+                    a.tap        = spine->tap_column(std::uint32_t(spine_tap_after[li]), 0);
+                    a.tap_stride = int(spine->tap_stride());
                 }
+                kernels::tail(a, stream);
             }
             layer_scopes.clear();
         }
-        if (options.cuda_graphs) {
-            for (std::size_t r = 1; r < tp_ranks_; ++r) {
-                enter_rank(r);
-                CUDA_CHECK(cudaEventRecord(tp_join_[r], stream));
-            }
-            enter_rank(0);
-            for (std::size_t r = 1; r < tp_ranks_; ++r) {
-                CUDA_CHECK(cudaStreamWaitEvent(stream, tp_join_[r], 0));
-            }
-        } else {
-            enter_rank(0);
+        for (std::size_t r = 0; r < tp_ranks_; ++r) {
+            enter_rank(r);
+            head_slice_logits(x[r], b, 0);
+            if (r > 0) { CUDA_CHECK(cudaEventRecord(tp_join_[r], stream)); }
         }
+        enter_rank(0);
         if (final_f32[0] != nullptr) { store_tap(spine_final_tap, final_f32[0], 0, b); }
-        head_logits(x[0], b, 0);
+        for (std::size_t r = 1; r < tp_ranks_; ++r) {
+            CUDA_CHECK(cudaStreamWaitEvent(stream, tp_join_[r], 0));
+        }
         if (spine && keep) {
             const int step = int(std::min(options.sequences, kSpineRows));
             for (int at = 0; at < b; at += step) {
@@ -2256,36 +2285,37 @@ struct Executor::Impl {
         qa.sequences   = static_cast<const std::int32_t*>(d_sequences.p);
         const bool quantized = p.full && kv.quantized();
         const bool seals     = p.full && kv.sealed();
-        if (seals || quantized) {
-            // Row r's K and V at a workspace staging: a sealed call's rows [r][KV heads][D], a
-            // quantized block's [KV heads][r][D], then into the planes at its sequence and
-            // position.
-            auto* rows = static_cast<__half*>(
-                workspace->alloc_bytes(std::size_t(b) * 2 * kv_heads * head_dim * sizeof(__half))
-                    .data);
-            qa.k_cache     = rows;
-            qa.v_cache     = rows + std::int64_t(b) * kv_heads * head_dim;
-            qa.sequences   = nullptr;
-            qa.sequence    = 0;
-            qa.seq_stride  = 0;
-            qa.head_stride = seals ? head_dim : std::int64_t(b) * head_dim;
-            qa.ring        = 0;
-            qa.slots = static_cast<const std::int32_t*>(seals ? d_row_slots.p : d_identity.p);
-        } else {
-            qa.k_cache     = static_cast<__half*>(p.k.p);
-            qa.v_cache     = static_cast<__half*>(p.v.p);
-            qa.seq_stride  = p.seq_stride;
-            qa.head_stride = p.head_stride;
-            qa.ring        = p.ring;
-        }
-        kernels::qkv_post(qa, stream);
         if (quantized) {
-            store_rows(p, qa.k_cache, qa.v_cache, qa.head_stride, 0, b, 0, 0,
-                       static_cast<const std::int32_t*>(d_positions.p),
-                       static_cast<const std::int32_t*>(d_sequences.p));
-            if (p.k_plane.rotated) {
-                ops::kv128::rotate_queries(q, std::int64_t(b) * query_heads, stream);
+            kernels::QkvQuantizedArgs qq;
+            qq.qkv       = qa;
+            qq.k_plane   = p.k_plane;
+            qq.v_plane   = p.v_plane;
+            qq.sequences = static_cast<const std::int32_t*>(d_sequences.p);
+            kernels::qkv_post_quantized(qq, stream);
+        } else {
+            if (seals) {
+                // Row r's K and V at a workspace staging: a sealed call's rows [r][KV heads][D],
+                // then into its pages at its sequence and position.
+                auto* rows = static_cast<__half*>(
+                    workspace->alloc_bytes(std::size_t(b) * 2 * kv_heads * head_dim *
+                                           sizeof(__half))
+                        .data);
+                qa.k_cache     = rows;
+                qa.v_cache     = rows + std::int64_t(b) * kv_heads * head_dim;
+                qa.sequences   = nullptr;
+                qa.sequence    = 0;
+                qa.seq_stride  = 0;
+                qa.head_stride = head_dim;
+                qa.ring        = 0;
+                qa.slots       = static_cast<const std::int32_t*>(d_row_slots.p);
+            } else {
+                qa.k_cache     = static_cast<__half*>(p.k.p);
+                qa.v_cache     = static_cast<__half*>(p.v.p);
+                qa.seq_stride  = p.seq_stride;
+                qa.head_stride = p.head_stride;
+                qa.ring        = p.ring;
             }
+            kernels::qkv_post(qa, stream);
         }
         auto* gated =
             static_cast<__nv_bfloat16*>(workspace->alloc_bytes(std::size_t(b) * q_floats * 2).data);
@@ -2867,6 +2897,10 @@ Tensor Executor::logits(std::uint32_t rows) const {
 }
 
 cudaStream_t Executor::head_stream() const noexcept { return impl_->device.rank(0).stream; }
+
+std::string Executor::exchange_description() const {
+    return impl_->tp_exchange_ ? impl_->tp_exchange_->describe() : std::string();
+}
 
 std::uint32_t Executor::draft_tokens() const noexcept { return impl_->options.draft_tokens; }
 

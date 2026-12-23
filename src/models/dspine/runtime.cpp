@@ -364,6 +364,12 @@ void Runtime::prepare(cudaStream_t stream) {
     work_->reset();
 }
 
+__nv_bfloat16* Runtime::tap_column(std::uint32_t tap, std::uint32_t column) const noexcept {
+    if (tap >= taps() || column >= options_.feature_columns) { return nullptr; }
+    return static_cast<__nv_bfloat16*>(features_.p) +
+           (std::size_t(column) * taps() + tap) * geometry_.hidden;
+}
+
 void Runtime::store_tap(std::uint32_t tap, const Tensor& rows, std::uint32_t column,
                         cudaStream_t stream) {
     const std::int32_t h  = static_cast<std::int32_t>(geometry_.hidden);

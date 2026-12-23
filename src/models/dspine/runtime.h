@@ -20,6 +20,7 @@
 #include "models/dflash2/drafter.h"
 #include "models/dspine/drafter.h"
 
+#include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -106,6 +107,13 @@ public:
     // [column, column + n).
     void store_tap(std::uint32_t tap, const Tensor& rows, std::uint32_t column,
                    cudaStream_t stream);
+    // Where tap `tap` is stored at feature column `column` (BF16 [hidden]): a kernel writing a
+    // pass's hidden rows directly avoids the cast and the copy store_tap makes.
+    [[nodiscard]] __nv_bfloat16* tap_column(std::uint32_t tap, std::uint32_t column) const noexcept;
+    // BF16 elements between one feature column and the next.
+    [[nodiscard]] std::size_t tap_stride() const noexcept {
+        return std::size_t(taps()) * geometry_.hidden;
+    }
     // The target's features of `count` committed positions from `position` on, held at feature
     // columns [column, column + count), into `lane`: a sequential run that continues the lane's
     // live interval (a commit wider than the ring keeps its last window, the only positions a

@@ -236,6 +236,13 @@ __global__ void tail_kernel(TailArgs a) {
         h[s] = add4(h[s], mul4(scale4(y[s], inv), g[s]));
         reinterpret_cast<float4*>(a.h + row)[threadIdx.x + s * blockDim.x] = h[s];
     }
+    if (a.tap != nullptr) {
+        __nv_bfloat16* tap_row = a.tap + std::int64_t(blockIdx.x) * a.tap_stride;
+#pragma unroll
+        for (int s = 0; s < kRowSteps; ++s) {
+            store_bf16x4(tap_row + 4 * (threadIdx.x + s * blockDim.x), h[s]);
+        }
+    }
     if (a.next_out == nullptr && a.next_f32 == nullptr) { return; }
     load_gain(a.next_norm, g);
     const float next = rsqrtf(block_sum(sum_squares(h)) / float(a.hidden) + a.next_eps);
@@ -284,6 +291,94 @@ __global__ void qkv_post_kernel(QkvArgs a) {
     a.k_cache[at + i + half] = __float2half(n1 * c + n0 * s);
     a.v_cache[at + i]        = __float2half(v[i]);
     a.v_cache[at + i + half] = __float2half(v[i + half]);
+}
+
+__device__ __forceinline__ const std::uint8_t* row_codes(const KvPlaneView& p, int sequence,
+                                                         int head, int slot);
+__device__ __forceinline__ const std::uint8_t* row_scales(const KvPlaneView& p, int sequence,
+                                                          int head, int slot);
+
+// A quantized full block's decode: 64 threads a (token, head) block, as qkv_post_kernel; a
+// query head turns its pair results through the rotated-query Hadamard when the key plane is
+// rotated, and a KV head rounds K and V through F16 and encodes both rows into the planes.
+template <KvCoding KC, KvCoding VC>
+__global__ void qkv_post_quantized_kernel(QkvQuantizedArgs q) {
+    ninfer::pdl::arch_enter_glue();
+    const QkvArgs& a = q.qkv;
+    const int t      = blockIdx.x;
+    const int head   = blockIdx.y;
+    constexpr int half = kD / 2;
+    const int i      = threadIdx.x;
+    const int lane   = i & 31;
+    const int stride = 2 * (a.query_heads + a.kv_heads) * kD;
+    const float* row = a.qkvg + std::int64_t(t) * stride;
+    float c = 1.0f, s = 0.0f;
+    if (a.inv_freq != nullptr) {
+        ninfer::ops::rope_sincos(float(a.positions[t]), a.inv_freq[i], &s, &c);
+    }
+    __shared__ float smem_k[kD];
+    __shared__ float smem_v[kD];
+    if (head < a.query_heads) {
+        const float* x  = row + head * kD;
+        const float x0  = x[i], x1 = x[i + half];
+        const float inv = rsqrtf(block_sum(x0 * x0 + x1 * x1) / float(kD) + a.eps) * a.q_scale;
+        const float n0 = x0 * inv, n1 = x1 * inv;
+        float* dest = a.q_out + (std::int64_t(t) * a.query_heads + head) * kD;
+        if (!q.k_plane.rotated) {
+            dest[i]        = n0 * c - n1 * s;
+            dest[i + half] = n1 * c + n0 * s;
+            return;
+        }
+        smem_k[i]        = n0 * c - n1 * s;
+        smem_k[i + half] = n1 * c + n0 * s;
+        __syncthreads();
+        if (i < 32) {
+            float v[4];
+#pragma unroll
+            for (int r = 0; r < 4; ++r) { v[r] = smem_k[lane + 32 * r]; }
+            ops::kv128::hadamard128(v, lane);
+#pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                dest[lane + 32 * r] = __fmul_rn(v[r], ops::kv128::kRotatedQueryScale);
+            }
+        }
+        return;
+    }
+    const int kh   = head - a.query_heads;
+    const float* k = row + (a.query_heads + kh) * kD;
+    const float* v = row + (a.query_heads + a.kv_heads + kh) * kD;
+    const float k0 = k[i], k1 = k[i + half];
+    const float kinv = rsqrtf(block_sum(k0 * k0 + k1 * k1) / float(kD) + a.eps);
+    const float n0 = k0 * kinv, n1 = k1 * kinv;
+    // The staging rows held F16, so the encoded rows see the F16-rounded K and V.
+    smem_k[i]        = __half2float(__float2half(n0 * c - n1 * s));
+    smem_k[i + half] = __half2float(__float2half(n1 * c + n0 * s));
+    smem_v[i]        = __half2float(__float2half(v[i]));
+    smem_v[i + half] = __half2float(__float2half(v[i + half]));
+    __syncthreads();
+    if (i < 32) {
+        const int sequence = q.sequences[t];
+        const int slot     = a.positions[t];
+        float kx[4], vx[4];
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            kx[r] = smem_k[lane + 32 * r];
+            vx[r] = smem_v[lane + 32 * r];
+        }
+        if (q.k_plane.rotated) {
+            ops::kv128::hadamard128(kx, lane);
+#pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                kx[r] = __fmul_rn(kx[r], ops::kv128::kRotatedRowScale);
+            }
+        }
+        ops::kv128::encode_row<KC>(
+            kx, const_cast<std::uint8_t*>(row_codes(q.k_plane, sequence, kh, slot)),
+            const_cast<std::uint8_t*>(row_scales(q.k_plane, sequence, kh, slot)), lane);
+        ops::kv128::encode_row<VC>(
+            vx, const_cast<std::uint8_t*>(row_codes(q.v_plane, sequence, kh, slot)),
+            const_cast<std::uint8_t*>(row_scales(q.v_plane, sequence, kh, slot)), lane);
+    }
 }
 
 __device__ __forceinline__ float sigmoid(float x) { return 1.0f / (1.0f + expf(-x)); }
@@ -365,13 +460,14 @@ __global__ void swiglu_kernel(const float* __restrict__ x, int width,
 }
 
 __global__ void softcap_kernel(const float* __restrict__ plane, int stride, int vocab,
-                               float multiplier, float cap, __nv_bfloat16* __restrict__ out) {
+                               float multiplier, float cap, __nv_bfloat16* __restrict__ out,
+                               int out_stride) {
     ninfer::pdl::arch_enter_glue();
     const int c = blockIdx.y;
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= vocab) { return; }
     const float x = plane[std::int64_t(c) * stride + i] * multiplier;
-    out[std::int64_t(c) * vocab + i] = __float2bfloat16(cap * tanhf(x / cap));
+    out[std::int64_t(c) * out_stride + i] = __float2bfloat16(cap * tanhf(x / cap));
 }
 
 __global__ void scale_logits_kernel(const float* __restrict__ plane, int stride, int vocab,
@@ -385,13 +481,11 @@ __global__ void scale_logits_kernel(const float* __restrict__ plane, int stride,
 }
 
 // ---- Decode attention ---------------------------------------------------------------------------
-// Width 128, sixteen query heads per KV head: block (row, kv head, split) of sixteen warps, warp h
-// the group's query head h. A tile's 16 keys and values pass through shared memory once for all
-// sixteen heads (the first 256 threads load the keys, the others the values); lane l holds
+// Width 128, Group query heads per KV head: block (row, kv head, split) of Group warps, warp h the
+// group's query head h. A tile's 16 keys and values pass through shared memory once for all the
+// heads (threads load the 512 key and value words, Group 8 taking two words each); lane l holds
 // dimensions [4 l, 4 l + 4), and every warp keeps its own online softmax.
-constexpr int kGroup         = 16;
-constexpr int kDecodeThreads = 32 * kGroup;
-constexpr int kTile          = 16;
+constexpr int kTile = 16;
 
 __device__ __forceinline__ int decode_active_splits(int keys, int splits) {
     return min(splits, max(1, (keys + kTile - 1) / kTile));
@@ -429,8 +523,8 @@ __device__ __forceinline__ const std::uint8_t* row_scales(const KvPlaneView& p, 
            std::int64_t(slot) * p.scale_row;
 }
 
-template <KvCoding KC, KvCoding VC>
-__launch_bounds__(kDecodeThreads) __global__ void decode_attention_kernel(DecodeAttentionArgs a) {
+template <KvCoding KC, KvCoding VC, int Group>
+__launch_bounds__(32 * Group) __global__ void decode_attention_kernel(DecodeAttentionArgs a) {
     ninfer::pdl::arch_enter();
     const int b        = blockIdx.x;
     const int kv_head  = blockIdx.y;
@@ -450,7 +544,7 @@ __launch_bounds__(kDecodeThreads) __global__ void decode_attention_kernel(Decode
     __shared__ __align__(16) __half k_s[kTile][kD];
     __shared__ __align__(16) __half v_s[kTile][kD];
 
-    const int head = kv_head * kGroup + warp;
+    const int head = kv_head * Group + warp;
     float q_r[4], acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     {
         const float4 q = *reinterpret_cast<const float4*>(
@@ -464,36 +558,42 @@ __launch_bounds__(kDecodeThreads) __global__ void decode_attention_kernel(Decode
 
     const std::int64_t base =
         std::int64_t(sequence) * a.seq_stride + std::int64_t(kv_head) * a.head_stride;
-    // One 16-byte word per thread and tile: threads [0, 256) the keys', [256, 512) the values',
-    // row w / 16, word w % 16 of w = thread % 256.
-    constexpr int kWords = kD / 8;
-    static_assert(kTile * kWords * 2 == kDecodeThreads, "one word per thread");
-    const bool values = threadIdx.x >= kTile * kWords;
-    const int w = threadIdx.x % (kTile * kWords);
-    const int r = w / kWords, c = w % kWords;
-    uint4 next = make_uint4(0, 0, 0, 0);
+    // 16-byte words of a tile: the 256 key words [0, 256) then the 256 value words [256, 512),
+    // word w the row w / 16 and chunk w % 16. Group 16 has one word per thread; Group 8 and 4
+    // take two and four.
+    constexpr int kWords      = kD / 8;
+    constexpr int kTileWords  = kTile * kWords;
+    constexpr int kThreads    = 32 * Group;
+    constexpr int kLoads      = 2 * kTileWords / kThreads;
+    static_assert(2 * kTileWords % kThreads == 0, "whole words per thread");
+    uint4 next[kLoads];
     const auto fetch = [&](int tile, int count) {
-        next = make_uint4(0, 0, 0, 0);
-        if (r < count) {
+#pragma unroll
+        for (int ld = 0; ld < kLoads; ++ld) {
+            next[ld] = make_uint4(0, 0, 0, 0);
+            const int idx = threadIdx.x + ld * kThreads;
+            const int w   = idx % kTileWords;
+            const int r   = w / kWords, c = w % kWords;
+            if (r >= count) { continue; }
             const int p    = tile + r;
             const int slot = a.ring != 0 ? p % a.ring : p;
-            if (!values) {
+            if (idx < kTileWords) {
                 if constexpr (KC == KvCoding::F16) {
-                    next = *reinterpret_cast<const uint4*>(a.k_cache + base +
-                                                           std::int64_t(slot) * kD + c * 8);
+                    next[ld] = *reinterpret_cast<const uint4*>(a.k_cache + base +
+                                                               std::int64_t(slot) * kD + c * 8);
                 } else {
-                    next = ops::kv128::chunk_bits<KC>(row_codes(a.k_plane, sequence, kv_head, slot),
-                                                      row_scales(a.k_plane, sequence, kv_head, slot),
-                                                      c);
+                    next[ld] = ops::kv128::chunk_bits<KC>(
+                        row_codes(a.k_plane, sequence, kv_head, slot),
+                        row_scales(a.k_plane, sequence, kv_head, slot), c);
                 }
             } else {
                 if constexpr (VC == KvCoding::F16) {
-                    next = *reinterpret_cast<const uint4*>(a.v_cache + base +
-                                                           std::int64_t(slot) * kD + c * 8);
+                    next[ld] = *reinterpret_cast<const uint4*>(a.v_cache + base +
+                                                               std::int64_t(slot) * kD + c * 8);
                 } else {
-                    next = ops::kv128::chunk_bits<VC>(row_codes(a.v_plane, sequence, kv_head, slot),
-                                                      row_scales(a.v_plane, sequence, kv_head, slot),
-                                                      c);
+                    next[ld] = ops::kv128::chunk_bits<VC>(
+                        row_codes(a.v_plane, sequence, kv_head, slot),
+                        row_scales(a.v_plane, sequence, kv_head, slot), c);
                 }
             }
         }
@@ -503,17 +603,25 @@ __launch_bounds__(kDecodeThreads) __global__ void decode_attention_kernel(Decode
     if (lo < hi) { fetch(lo, min(kTile, hi - lo)); }
     for (int tile = lo; tile < hi; tile += kTile) {
         const int count = min(kTile, hi - tile);
-        if (!values) {
-            if constexpr (KC == KvCoding::F16) {
-                *reinterpret_cast<uint4*>(&k_s[r][c * 8]) = next;
+#pragma unroll
+        for (int ld = 0; ld < kLoads; ++ld) {
+            const int idx = threadIdx.x + ld * kThreads;
+            const int w   = idx % kTileWords;
+            const int r   = w / kWords, c = w % kWords;
+            if (idx < kTileWords) {
+                if constexpr (KC == KvCoding::F16) {
+                    *reinterpret_cast<uint4*>(&k_s[r][c * 8]) = next[ld];
+                } else {
+                    *reinterpret_cast<uint4*>(&k_s[r][c * 8]) =
+                        ops::kv128::chunk_decode<KC>(next[ld]);
+                }
             } else {
-                *reinterpret_cast<uint4*>(&k_s[r][c * 8]) = ops::kv128::chunk_decode<KC>(next);
-            }
-        } else {
-            if constexpr (VC == KvCoding::F16) {
-                *reinterpret_cast<uint4*>(&v_s[r][c * 8]) = next;
-            } else {
-                *reinterpret_cast<uint4*>(&v_s[r][c * 8]) = ops::kv128::chunk_decode<VC>(next);
+                if constexpr (VC == KvCoding::F16) {
+                    *reinterpret_cast<uint4*>(&v_s[r][c * 8]) = next[ld];
+                } else {
+                    *reinterpret_cast<uint4*>(&v_s[r][c * 8]) =
+                        ops::kv128::chunk_decode<VC>(next[ld]);
+                }
             }
         }
         __syncthreads();
@@ -691,6 +799,26 @@ void qkv_post(const QkvArgs& args, cudaStream_t stream) {
     check_launch("qkv_post");
 }
 
+void qkv_post_quantized(const QkvQuantizedArgs& args, cudaStream_t stream) {
+    if (args.qkv.tokens <= 0) { return; }
+    const dim3 grid(args.qkv.tokens, args.qkv.query_heads + args.qkv.kv_heads, 1);
+    const auto launch = [&](auto kernel) {
+        ninfer::pdl::launch_arch(grid, kD / 2, 0, stream, kernel, args);
+    };
+    const KvCoding kc = args.k_plane.coding, vc = args.v_plane.coding;
+    if (kc == KvCoding::Int8G64 && vc == KvCoding::Int8G64) {
+        launch(qkv_post_quantized_kernel<KvCoding::Int8G64, KvCoding::Int8G64>);
+    } else if (kc == KvCoding::Int8G64 && vc == KvCoding::Int4G32) {
+        launch(qkv_post_quantized_kernel<KvCoding::Int8G64, KvCoding::Int4G32>);
+    } else if (kc == KvCoding::Lloyd4 && vc == KvCoding::Int4G32) {
+        launch(qkv_post_quantized_kernel<KvCoding::Lloyd4, KvCoding::Int4G32>);
+    } else {
+        throw std::invalid_argument("muse_glimmer qkv_post_quantized: no kernel for these KV "
+                                    "codings");
+    }
+    check_launch("qkv_post_quantized");
+}
+
 void gate(const GateArgs& args, cudaStream_t stream) {
     if (args.tokens <= 0) { return; }
     const dim3 grid(blocks_for(args.width, 256), args.tokens, 1);
@@ -734,11 +862,11 @@ void swiglu(const float* x, int tokens, int width, __nv_bfloat16* out, cudaStrea
 }
 
 void softcap(const float* plane, int stride, int vocab, int columns, float multiplier, float cap,
-             __nv_bfloat16* out, cudaStream_t stream) {
+             __nv_bfloat16* out, int out_stride, cudaStream_t stream) {
     if (columns <= 0) { return; }
     const dim3 grid(blocks_for(vocab, 256), columns, 1);
     ninfer::pdl::launch_arch(grid, 256, 0, stream, softcap_kernel, plane, stride, vocab,
-                             multiplier, cap, out);
+                             multiplier, cap, out, out_stride);
     check_launch("softcap");
 }
 
@@ -757,32 +885,41 @@ std::size_t decode_attention_workspace_floats(int batch, int query_heads, int sp
 }
 
 void decode_attention(const DecodeAttentionArgs& args, cudaStream_t stream) {
-    if (args.query_heads != kGroup * args.kv_heads || args.gate == nullptr || args.splits < 1 ||
-        args.splits > kCombineThreads) {
-        throw std::invalid_argument("muse_glimmer decode attention: sixteen query heads per KV "
-                                    "head, a gate and 1..128 splits");
+    if (args.kv_heads <= 0 || args.query_heads % args.kv_heads != 0 || args.gate == nullptr ||
+        args.splits < 1 || args.splits > kCombineThreads) {
+        throw std::invalid_argument("muse_glimmer decode attention: a whole query-head group per "
+                                    "KV head, a gate and 1..128 splits");
+    }
+    const int group = args.query_heads / args.kv_heads;
+    if (group != 16 && group != 8 && group != 4) {
+        throw std::invalid_argument("muse_glimmer decode attention: unsupported query heads per "
+                                    "KV head (" + std::to_string(group) + ")");
     }
     if (args.batch <= 0) { return; }
     const dim3 grid(args.batch, args.kv_heads, args.splits);
     const KvCoding kc = args.k_plane.coding, vc = args.v_plane.coding;
+    const auto launch = [&](auto kernel, int threads) {
+        ninfer::pdl::launch_arch(grid, threads, 0, stream, kernel, args);
+    };
     if (kc == KvCoding::F16 && vc == KvCoding::F16) {
-        ninfer::pdl::launch_arch(grid, kDecodeThreads, 0, stream,
-                                 decode_attention_kernel<KvCoding::F16, KvCoding::F16>, args);
+        if (group == 16) { launch(decode_attention_kernel<KvCoding::F16, KvCoding::F16, 16>, 512); }
+        else if (group == 8) { launch(decode_attention_kernel<KvCoding::F16, KvCoding::F16, 8>, 256); }
+        else { launch(decode_attention_kernel<KvCoding::F16, KvCoding::F16, 4>, 128); }
     } else if (args.ring != 0) {
         throw std::invalid_argument("muse_glimmer decode attention: quantized planes are linear "
                                     "caches");
     } else if (kc == KvCoding::Int8G64 && vc == KvCoding::Int8G64) {
-        ninfer::pdl::launch_arch(grid, kDecodeThreads, 0, stream,
-                                 decode_attention_kernel<KvCoding::Int8G64, KvCoding::Int8G64>,
-                                 args);
+        if (group == 16) { launch(decode_attention_kernel<KvCoding::Int8G64, KvCoding::Int8G64, 16>, 512); }
+        else if (group == 8) { launch(decode_attention_kernel<KvCoding::Int8G64, KvCoding::Int8G64, 8>, 256); }
+        else { launch(decode_attention_kernel<KvCoding::Int8G64, KvCoding::Int8G64, 4>, 128); }
     } else if (kc == KvCoding::Int8G64 && vc == KvCoding::Int4G32) {
-        ninfer::pdl::launch_arch(grid, kDecodeThreads, 0, stream,
-                                 decode_attention_kernel<KvCoding::Int8G64, KvCoding::Int4G32>,
-                                 args);
+        if (group == 16) { launch(decode_attention_kernel<KvCoding::Int8G64, KvCoding::Int4G32, 16>, 512); }
+        else if (group == 8) { launch(decode_attention_kernel<KvCoding::Int8G64, KvCoding::Int4G32, 8>, 256); }
+        else { launch(decode_attention_kernel<KvCoding::Int8G64, KvCoding::Int4G32, 4>, 128); }
     } else if (kc == KvCoding::Lloyd4 && vc == KvCoding::Int4G32) {
-        ninfer::pdl::launch_arch(grid, kDecodeThreads, 0, stream,
-                                 decode_attention_kernel<KvCoding::Lloyd4, KvCoding::Int4G32>,
-                                 args);
+        if (group == 16) { launch(decode_attention_kernel<KvCoding::Lloyd4, KvCoding::Int4G32, 16>, 512); }
+        else if (group == 8) { launch(decode_attention_kernel<KvCoding::Lloyd4, KvCoding::Int4G32, 8>, 256); }
+        else { launch(decode_attention_kernel<KvCoding::Lloyd4, KvCoding::Int4G32, 4>, 128); }
     } else {
         throw std::invalid_argument("muse_glimmer decode attention: no kernel for these KV "
                                     "codings");

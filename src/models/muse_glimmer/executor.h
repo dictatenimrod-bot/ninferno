@@ -35,6 +35,7 @@
 #include <memory>
 #include <span>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace ninfer::models::muse_glimmer {
@@ -122,6 +123,8 @@ public:
 
     [[nodiscard]] const ExecutorOptions& options() const noexcept;
     [[nodiscard]] ExecutorMemory memory() const noexcept;
+    // The tensor-parallel exchange's measured bands, one line (empty on one device).
+    [[nodiscard]] std::string exchange_description() const;
     void reset(std::uint32_t sequence);
     // The sequence's prompt media: its items and their patches, encoded as its prompt chunks reach
     // their placeholder tokens (items wholly before the sequence's position are in its state).

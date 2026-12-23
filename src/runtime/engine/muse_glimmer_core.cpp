@@ -227,6 +227,11 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& options, Devi
                            "frame pairs up to %u; encode workspace %.0f MiB",
                            image_cells, frame_cells, double(memory.vision_encode_bytes) / 1048576.0);
     }
+    if (const std::string exchange = instance->executor->exchange_description();
+        !exchange.empty()) {
+        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
+                           "Muse Glimmer: %s", exchange.c_str());
+    }
     if (lookup_drafts != 0) {
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
                            "Muse Glimmer: context-lookup speculative decoding, %u-token match, up "
