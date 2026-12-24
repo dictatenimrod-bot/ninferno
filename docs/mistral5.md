@@ -41,8 +41,22 @@ experts a decode step misses in the cache while CPU threads compute the others f
 copy, bit for bit as the GPU would. Each sequence's attention and indexer rows then take device
 memory only as far as its position reaches, in 2 MiB pages, beside an expert cache that returns
 experts to make room for them and takes the room back when a sequence ends; the start log reports
-the rows' upper bound. `--expert-cache-mib N` fixes the cache and reserves every sequence's whole
-context instead. The device also keeps 320 MiB free for the CUDA graphs that the run captures
+the rows' upper bound. Where the sequences' rows cannot all reach `--max-context` even with the
+narrowest prompt chunk, but one whole context fits, the sequences share the room there is, as
+Flash-Next's share their sparse-attention KV: a warning names the positions they share, a request
+holds the rows of its prompt and output while it runs and waits in the queue while they do not
+fit, and idle sequences give theirs back, their state going to the context cache first. No running
+request is stopped for another. `--expert-cache-mib N` sets a fixed cache budget on **each GPU**
+and reserves every sequence's whole context. Even at zero, each GPU needs a layer bank for misses
+and the delivery metadata. The startup error lists these separately. Resident Vision weights
+count toward the weights on the first GPU. Omit the option for automatic sizing.
+With CUDA graphs enabled, slots 0 and 1 each replay single-token decode, verification up to
+four tokens and individual MTP steps. When both decode together or each verifies one draft,
+the executor can replay either slot order. Each request keeps its own rollback state.
+Other batch shapes and batches with active LoRA scales use individual kernel launches.
+Limiting capture to the first two slots bounds startup memory as concurrency grows.
+
+The device also keeps 320 MiB free for the CUDA graphs that the run captures
 (256 MiB with `--no-cuda-graph`, for the kernels CUDA loads at their first launch), as the other
 families with an executor of their own do, and with growing rows another 256 MiB for their next
 pages; a start that cannot keep it reports the memory it lacks. The cache starts with the experts that a recorded
@@ -53,22 +67,113 @@ CPU and bus speeds, `1` copies every miss, and `--expert-cpu-threads N` sets the
 when a decode or verification call picks a layer's ten experts
 ([route bias](https://iamwavecut.github.io/ninfer-all/docs/options.html#route-bias-toward-held-experts)). Pipeline
 stages are unavailable for this model.
-A long prompt then runs layer by layer. Up to 16,384 tokens pass one layer in chunks of 2048
+A long prompt then runs layer by layer. Up to 65,536 tokens pass one layer in chunks of 8192
 before the next, so each layer's 1.6 GiB of experts cross the bus once per span, on a copy stream of
-their own while the previous layer's chunks compute. The start log names the span. Free memory bounds it, because the span's residual
-streams take 36 KB a token.
+their own while the previous layer's chunks compute. After decode borrows the two layer
+banks for cache slots, a call that routes all 512 experts without CPU operands can reclaim
+both banks. It does this when a previous pass identified the next layer, so its transfer can
+start during the first layer.
+
+A transfer test on a 350 W RTX 3090 (PCIe 4 ×16, Linux, CUDA 13.4) used four synthetic
+layers with Nano's two 1,671,168-byte arrays per expert. Each layer routed all 512 experts
+twice. Between spans, four decode passes routed five experts per layer. With pinned RAM
+and no persistent cache, prefetch covered three layers instead of two. Across five
+resumed spans, the median wait for layer two fell from 65.16 to 51.79 ms. The first wait
+rose from 65.44 to 66.09 ms. The median span took 275.00 instead of 287.50 ms and copied
+6,845 instead of 6,828 MB. The cold span took 275.71 instead of 275.35 ms. This test
+checks transferred data and excludes model arithmetic.
+
+On a full Nano model (RTX 3090, 350 W, PCIe 4 ×16, Linux, CUDA 13.1), each
+request read the same 8,239 tokens without prompt reuse and decoded 32 tokens
+with greedy sampling and no drafts. The test used two banks, no persistent
+cache and `--expert-dma-share 1`. The two settings differ only in whether
+a full layer takes the second bank back early. This happened once per
+repeated request and raised the number of prefetched layers from 26 to 27.
+
+After one initial request per placement, four pairs alternated the order of
+the two settings. Each cell gives separate medians before → after. Transfers
+count bytes sent to the GPU. Model time includes the prompt and decode.
+
+| Experts | First token (s) | Decode (s) | Model time (s) | Transfer (GB) |
+| --- | ---: | ---: | ---: | ---: |
+| Host | 2.571 → 2.411 | 0.852 → 0.825 | 3.464 → 3.236 | 57.05 → 57.14 |
+| Disk | 4.071 → 4.108 | 1.387 → 1.426 | 5.475 → 5.567 | 56.84 → 56.90 |
+
+With host experts all four first tokens arrived sooner. Model time fell in
+three pairs and rose by 2.0% in one. Decode alone took up to 13.2% longer.
+With disk experts the first token arrived sooner in two pairs and later in
+two. Model time fell in three pairs but rose by 4.4% in one. The median of
+the paired changes was −0.7%, while the separate medians above increased.
+Decode alone took up to 8.2% longer. The first request took 3.34 seconds on
+host and 19.00 on disk. The repeated disk reads could use the OS page cache.
+These timings do not cover the automatic GPU cache or a CPU share of misses.
+
+All 18 runs returned identical token IDs. Those 32 tokens contained no
+user text. A separate check on the same document used low effort, a
+four-token thinking budget and a 96-token limit. Across three runs per
+placement, including each setting after decode, all 96 IDs matched. All
+67 content tokens had identical log probabilities and top alternatives,
+including the FP32 bits of each alternative's log probability.
+
+The start log names the span. Free memory bounds it, because the span's residual
+streams take 36 KB a token. Beside the automatic cache, the span's streams and the workspace of a
+chunk wider than 2048 tokens come from the expert cache while the prompt runs, and go back to it
+for decoding. On an RTX 5090 a 64,000-token prompt got its first token after 5.8 s instead of 6.8 s
+in chunks of 2048, and an RTX 3090 after 17.5 instead of 19.6 s.
 
 On a 16 GB RTX A4000 with CUDA 12.8, the CLI ran a 512-token context with host experts
 for text, text with three MTP drafts, and images with up to 128 cells. The GPU weights
 took 9.31, 9.46 and 12.4 GiB respectively. The server also ran an image request with
 disk experts and a 2048-token context on this card.
 
+`ninfer-serve --kv-page-budget N` keeps the attention layers' rows of every sequence in one pool of
+N MiB instead of one `--max-context` cache each ([Shared KV page pool](https://iamwavecut.github.io/ninfer-all/docs/memory.html#shared-kv-page-pool)).
+With host or disk experts the pool takes the place of the growing rows and of the shared room
+above: its budget is fixed at startup, and requests wait for its pages as they wait for that room.
+
+### Using the transfer banks as a cache
+
+On an RTX 5090 (575 W, PCIe 5 ×16, Linux, CUDA 13.4.92), a separate test
+kept a 12,288 MiB expert cache and compared the current policy with lending
+disabled in a test build. The model read the same 2,392 tokens in chunks
+of 2,048 and generated 64 tokens without drafts. It used greedy sampling,
+8,192 context tokens and `--expert-dma-share 1`. All eight runs returned
+the same output IDs. Each row gives the two runs in execution order within
+a placement. The first and fourth runs used lending.
+
+| Experts | Lending | Prompt ms | Decode tok/s | Transfers MiB |
+|---|---|---:|---:|---:|
+| Host | On | 655 / 642 | 118.2 / 118.2 | 52,785 / 52,795 |
+| Host | Off | 642 / 643 | 98.1 / 98.1 | 58,880 / 58,902 |
+| Disk | On | 6,500 / 1,400 | 28.6 / 56.8 | 51,532 / 51,873 |
+| Disk | Off | 3,300 / 1,400 | 41.7 / 44.0 | 57,783 / 57,914 |
+
+With host experts, lending cut transfer volume by 10.4% and raised decode
+throughput by 20.5%. The mean prompt rate fell from 3,725 to 3,690 tok/s.
+With disk experts the first run was also the slowest. The page cache was
+not controlled, so the disk timings do not establish a speed gain.
+
 ## Prompts and generation
 
 The chat template accepts text and images. Reasoning effort can be `low`, `high` (default)
 or `max`. The model can emit a reasoning block even at low effort. `--no-thinking` selects
 low effort. The sampler uses temperature 1, top-p 1 and min-p 0.005 with NInfer's 64-candidate
-limit. Video is unavailable.
+limit. Video is unavailable. Use the [OpenUncensored GGUF](https://huggingface.co/WaveCut/NemoChonk-Nano-95B-A7B-OpenUncensored-LoRA-NInfer-all) with an unedited Mistral 5 Nano base for [per-request control](https://iamwavecut.github.io/ninfer-all/docs/adapters.html#openuncensored-direction-adapters).
+
+`--lora` loads llama.cpp LoRA adapters that remove up to four
+directions from each decoder layer's mixer output and dense or shared-expert FFN output, which a
+request scales with `lora` ([LoRA adapters on Mistral 5](https://iamwavecut.github.io/ninfer-all/docs/adapters.html#lora-adapters-on-mistral-5)).
+
+By default, the prompt keeps the reasoning of earlier assistant messages that the client sends
+back, as Mistral's [reasoning guide](https://docs.mistral.ai/capabilities/reasoning) asks, and the
+next turn reuses the cached prefix. Use `--no-preserve-thinking` or set `preserve_thinking` to
+false on a request to remove it at the next user message: prompts get shorter, and each new user
+message reads the conversation again from the first removed block. The model still sees its
+reasoning while it waits for tool results in the current turn. The engine applies this rule to
+every Mistral 5 file, whatever its embedded template does.
+
+Typed decisions and reranking read the first answer token after an empty `[THINK][/THINK]` block.
+Ordinary chat at low effort still lets the model open a thought.
 
 Tool calls follow mistral-common's v15 encoding. The tools come before the first user turn, an
 assistant's calls follow its text as `[TOOL_CALLS]NAME[ARGS]{...}` without call ids, and each
@@ -80,8 +185,11 @@ the calls with a grammar; a response format leaves no room for a reasoning block
 Completions runs strict tools non-strict and refuses a response format
 ([structured output](https://iamwavecut.github.io/ninfer-all/docs/structured-output.html#structured-output)).
 
-A JSON Schema response format goes into the model settings before the reasoning effort,
-`[MODEL_SETTINGS]{"json_schema": SCHEMA, "reasoning_effort": "high"}[/MODEL_SETTINGS]`, as
+A structured response defaults to final content only. Without a reasoning setting or budget
+on the request, the server selects low effort even with `--default-reasoning-effort high`.
+An explicit request can set high effort in the prompt, but the grammar still requires final
+content from the first token. The default JSON Schema settings are
+`[MODEL_SETTINGS]{"json_schema": SCHEMA, "reasoning_effort": "low"}[/MODEL_SETTINGS]`, as
 mistral-common and Mistral's vLLM fork write it; a JSON object format puts
 `{"anyOf": [{"type": "object"}, {"type": "array"}]}` there. Serving's format instruction is added
 to the system prompt as for the other families; `--no-structured-output-instruction` leaves the
@@ -138,15 +246,19 @@ and verifies every draft the floor keeps. It is not faster than the default: on 
 host experts, 512 greedy tokens of code, prose, arithmetic and a file edit decoded 86.0, 78.2, 103.8
 and 101.4 tok/s with `--adaptive-mtp --draft-tokens 2`, and 82.6, 76.8, 110.1 and 104.2 with three,
 against 86.9, 78.3, 104.0 and 103.6 with the default. The engine verifies them with the target's
-BF16 matrix. A verification keeps the recurrent state after every token, so a round that rejects
-drafts continues from the last accepted one without another pass. `--lookup-ngram N` sets the
+BF16 matrix. A verification keeps the recurrent state after each token, so a round that rejects
+drafts continues from the last accepted one without another pass. The startup log gives the size
+of the verification trail. All slots share it. One decoding request can use the full draft width,
+two or three use at most one draft each, and four or more decode without drafts. With seven lookup
+drafts and two MTP drafts, the engine therefore reserves seven intermediate states in total,
+including at `--max-concurrency 8`. `--lookup-ngram N` sets the
 lookup's length beside `--spec mtp` too. The engine ignores `--ngram-draft-tokens` for this drafter.
 
 ## Measurements
 
 Each row is one greedy `ninfer` request with a document of the given length and 128 new tokens, on
-the MXFP4 file with 12-bit dense matrices and release 2026-12-19.3. The context is 65,536 tokens,
-and 1,048,576 for the million-token document. The CLI summary gives both rates. Every card ran at
+the MXFP4 file with 12-bit dense matrices. The context is 65,536 tokens, and 1,048,576 for the
+million-token document. The CLI summary gives both rates. Every card ran at
 its default power limit.
 
 | Card | Experts | Input tokens | First token | Prompt tok/s | Decode tok/s | Two MTP drafts, tok/s |
@@ -158,22 +270,22 @@ its default power limit.
 | | | 64,000 | 5.7 s | 11,200 | 174.8 | 272.7 |
 | | Disk | 4,096 | 0.42 s | 9,790 | 182.9 | — |
 | | | 64,000 | 5.7 s | 11,200 | 178.5 | — |
-| RTX 5090, 575 W | RAM | 4,096 | 0.54 s | 7,650 | 169.0 | 210.9 |
-| | | 64,000 | 6.6 s | 9,760 | 167.8 | 218.9 |
-| | Disk | 4,096 | 1.4 s | 3,010 | 107.6 | — |
-| | | 64,000 | 6.7 s | 9,520 | 113.8 | — |
-| RTX 4090, 450 W | RAM | 4,096 | 1.4 s | 2,970 | 88.7 | 107.0 |
-| | | 64,000 | 9.7 s | 6,590 | 87.0 | 107.5 |
-| | Disk | 4,096 | 2.3 s | 1,750 | 48.5 | — |
-| | | 64,000 | 10.4 s | 6,150 | 50.6 | — |
+| RTX 5090, 575 W | RAM | 4,096 | 0.53 s | 7,770 | 175.0 | 225.9 |
+| | | 64,000 | 5.6 s | 11,400 | 169.7 | 214.5 |
+| | Disk | 4,096 | 0.96 s | 4,280 | 127.2 | — |
+| | | 64,000 | 5.6 s | 11,400 | 131.0 | — |
+| RTX 4090, 450 W | RAM | 4,096 | 1.4 s | 2,910 | 101.9 | 119.7 |
+| | | 64,000 | 7.8 s | 8,200 | 100.8 | 114.6 |
+| | Disk | 4,096 | 1.9 s | 2,210 | 70.9 | — |
+| | | 64,000 | 7.9 s | 8,150 | 72.4 | — |
 | A100 PCIe 40 GB, 250 W | RAM | 4,096 | 0.84 s | 4,850 | 103.1 | 126.5 |
 | | | 64,000 | 11.5 s | 5,560 | 99.8 | 142.4 |
 | | Disk | 4,096 | 1.1 s | 3,770 | 86.8 | — |
 | | | 64,000 | 11.6 s | 5,540 | 89.0 | — |
-| RTX 3090, 350 W | RAM | 4,096 | 1.5 s | 2,740 | 77.3 | 89.5 |
-| | | 64,000 | 19.3 s | 3,310 | 76.4 | 97.8 |
-| | Disk | 4,096 | 2.7 s | 1,530 | 44.3 | — |
-| | | 64,000 | 20.1 s | 3,190 | 43.4 | — |
+| RTX 3090, 350 W | RAM | 4,096 | 1.6 s | 2,610 | 81.0 | 95.3 |
+| | | 64,000 | 16.5 s | 3,880 | 79.1 | 95.4 |
+| | Disk | 4,096 | 2.3 s | 1,750 | 48.5 | — |
+| | | 64,000 | 17.0 s | 3,760 | 47.2 | — |
 | Tesla V100 SXM2 32 GB, 300 W | RAM | 4,096 | 2.4 s | 1,690 | 64.8 | 78.7 |
 | | | 64,000 | 24.5 s | 2,610 | 63.7 | 80.4 |
 | | Disk | 4,096 | 2.4 s | 1,740 | 52.6 | — |
@@ -187,17 +299,18 @@ its default power limit.
 | | Disk | 4,096 | 8.9 s | 462 | 21.1 | — |
 | | | 64,000 | 157.1 s | 407 | 20.6 | — |
 
-The V100 and Quadro RTX 6000 rows are from release 2026-12-19.6, the P40 rows from release
-2026-12-18.8. The cache format changes the prompt rate on the V100 and the Quadro RTX 6000, whose
+The RTX 5090, RTX 4090 and RTX 3090 rows are from release 2026-12-19.10, the RTX PRO 6000 and A100
+rows from release 2026-12-19.3, the V100 and Quadro RTX 6000 rows from release 2026-12-19.6 and the
+P40 rows from release 2026-12-18.8. The cache format changes the prompt rate on the V100 and the Quadro RTX 6000, whose
 FP16 tensor cores score E4M3 index keys and attend over E4M3 rows: with `--kv-dtype bf16` a
 64,000-token prompt reads at 1,920 tok/s on the V100 against 2,610 with E4M3, and at 1,630 tok/s on
 the Quadro RTX 6000 against 2,410; at 4,096 tokens and in decode the two formats differ by less than
 4%. The time to the first token and the prompt rate are from the request without drafts. With RAM
 experts they depend on the bus, with disk experts on the drive and the system's page cache; a file
 that has to come from the drive reads at the drive's speed. Disk rows vary between runs. The
-4,096-token disk rows are medians of three runs: 1.4 to 1.9 s to the first token and 106.0 to 108.4
-tok/s on the RTX 5090, 2.3 to 2.4 s and 45.3 to 49.3 tok/s on the RTX 4090, 1.1 s and 85.7 to 89.3
-tok/s on the A100, 2.5 to 6.4 s and 42.9 to 45.3 tok/s on the RTX 3090, 2.4 s and 51.7 to 52.7 tok/s
+4,096-token disk rows are medians of three runs: 0.94 to 1.01 s to the first token and 126.9 to
+128.7 tok/s on the RTX 5090, 1.8 to 2.0 s and 65.5 to 71.0 tok/s on the RTX 4090, 1.1 s and 85.7 to
+89.3 tok/s on the A100, 2.3 to 2.5 s and 47.9 to 49.6 tok/s on the RTX 3090, 2.4 s and 51.7 to 52.7 tok/s
 on the V100, 3.1 to 3.2 s and 34.6 to 36.7 tok/s on the Quadro RTX 6000; the PRO 6000's three runs
 differed by less than 2%. Two drafts decode slower than none on the Tesla P40 (21.4 against 22.0
 tok/s, 59.4% accepted; 21.2 with `--draft-min-p 0.8`). Cards before Ampere have no BF16 tensor
@@ -226,6 +339,192 @@ gets alone:
 | | RAM, 16 GiB GPU cache | 124.9 | 229.9 | 329.0 | 430.0 |
 | RTX 3090 | RAM, automatic GPU cache | 63.2 | 103.7 | 140.1 | 166.4 |
 
+### Expert activation precision
+
+A Linux CUDA 13.4 experiment on an RTX 5090 at 575 W used two signed
+bytes per activation and two integer dot products per group of four.
+For each block of 32 BF16 inputs it divided the largest absolute value
+by 32,639, rounded each scaled input to the nearest integer and split
+that integer into a signed high byte and a signed remainder. The MXFP4
+codes and scales stayed intact. The down projection quantized the BF16
+output of the capped squared ReLU the same way.
+
+The table gives median times in microseconds for both projections together.
+Each request row selects ten experts. Three rows either reuse the same
+ten experts or select 30 distinct experts. The test used the first 30 Nano
+experts from one layer and synthetic weights at Flash dimensions, with
+synthetic inputs in both cases. Twelve rotating triples of 16 calls reused
+the same weights. Compilation and model downloads ran concurrently.
+
+| Shape | Rows | Experts | BF16 | Separate quantization | Quantization inside each tile |
+|---|---:|---:|---:|---:|---:|
+| Nano | 1 | 10 | 23.30 | 23.04 | 30.85 |
+| Nano | 3 | 10 | 48.51 | 45.82 | 76.67 |
+| Nano | 3 | 30 | 51.39 | 47.74 | 66.94 |
+| Flash | 1 | 10 | 86.78 | 83.58 | 117.38 |
+| Flash | 3 | 10 | 161.92 | 143.49 | 262.75 |
+| Flash | 3 | 30 | 240.74 | 232.16 | 330.34 |
+
+Separate quantization shortened all 72 paired times, by 0.55–11.54%.
+Quantizing inside each tile increased all 72 by 29.85–62.93%. The two
+variants agreed exactly. Against a double-precision reference for each
+representation, the largest relative L2 error over 64 sampled rows per
+projection and pair was 3.8 × 10⁻⁷. Against BF16, the down outputs
+differed by 0.066–0.144% in relative L2. The engine retains BF16.
+These operation times exclude routing, transfers and the rest of the model.
+
+### CPU work distribution for one token
+
+With 12 or 16 CPU threads and a single token, the CPU normally divides the
+rows of all selected experts together. Flash has an AVX-512 exception below.
+A task may finish one expert and start the next. Every row stays on one thread.
+Each projection has a barrier before the next phase. Other thread counts
+and calls with several tokens divide each expert
+separately, with about three tasks per thread across all experts.
+
+The table gives the median percentage reduction in CPU product time against
+the separate division. The two numbers in a cell give the first and second
+series. The first ran alongside the GPU kernel test. The second ran after that
+test. Each series used 16 alternating pairs per cell, four calls per sample,
+on an AMD EPYC 7B13 with pinned threads, Linux and the AVX2 backend. The test
+used synthetic MXFP4 weights and BF16 inputs at the model shapes. The same
+weights served repeated calls. Each call processed the CPU share of ten routed
+experts, including both projections, the activation and BF16 stores.
+
+| Model | Threads | 1 expert | 3 experts | 7 experts | 10 experts |
+|---|---:|---:|---:|---:|---:|
+| Nano | 12 | 12.9 / 19.9 | 4.3 / 6.5 | 5.4 / 5.0 | 16.5 / 9.4 |
+| Nano | 16 | 10.4 / 12.9 | 5.7 / 7.0 | 20.8 / 21.5 | 20.7 / 15.5 |
+| Flash | 12 | 7.3 / 8.0 | 2.6 / 2.9 | 5.2 / 5.9 | 16.4 / 9.0 |
+| Flash | 16 | 5.6 / 7.3 | 1.7 / 3.3 | 22.5 / 22.6 | 13.8 / 13.0 |
+
+The combined division took less time in 248 and 243 of 256 pairs respectively.
+The largest individual increases were 86.8% on Flash and 54.0% on Nano.
+All output bytes matched the separate division, including untouched GPU pairs.
+The Nano and Flash kernel tests also compared the CPU products bit for bit
+with the RTX 4090 at 12 and 16 threads. These timings exclude transfers,
+routing and the rest of the model. Other CPUs can have different costs.
+
+On a second host (EPYC 9654, AVX-512 VNNI), the combined division reduced
+median product time by 3.3–20.4% on the eight Nano cases. A single Nano
+sample took 195.5% longer. The larger Flash experts showed a crossover.
+The table gives the median percentage change in time for each CPU share
+of the ten experts, with the same 16 alternating pairs. Negative is faster.
+
+| Threads | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 12 | −8.7 | −4.6 | −2.7 | −12.8 | −6.6 | +2.3 | +3.9 | +22.9 | +20.6 | +13.5 |
+| 16 | −6.3 | −1.8 | −2.4 | −8.8 | −4.7 | −14.0 | +9.4 | +8.8 | −0.3 | +4.4 |
+
+Flash keeps the per-expert division on this backend starting at six experts
+for 12 threads and seven for 16. At nine experts and 16 threads the combined
+division won eight pairs and lost eight. The largest Flash increase in a
+single pair was 56.3% at eight experts and 12 threads. The selected paths
+matched the separate division byte for byte at every count from one
+through ten for both models and both thread counts. These measurements
+do not establish a speed change for a full generation.
+
+### Expert columns
+
+An expert's second matrix `w2` multiplies the squared ReLU of the first one's outputs, and most of
+those are zero: 86% over 10,536 recorded decode calls of Nano with its experts in RAM. The
+converter stores Nano's `w2` in [column tiles](https://iamwavecut.github.io/ninfer-all/docs/maintainer/storage-layouts.html#61-column_tiles_m64_v1),
+where the codes of a column lie together, and the products of a call of up to 15 tokens, a decode
+step or a verification, read the scales and the columns with other inputs only. Every sum still
+takes its terms in the same order, and a zero term leaves it as it is, so the results are those of
+the rows bit for bit. The file, the experts and the GPU cache keep their sizes. A wider call, a
+prompt chunk or a round of many requests, reads every column, as it does from rows. The CPU's
+products skip the zero columns in every call.
+
+On an RTX 3090 and an RTX 3060 (PCIe 4.0 x8 each) with the experts in RAM, MTP drafts and the
+OpenUncensored adapter, means of two runs; the products on the recorded inputs of real calls:
+
+| | rows | column tiles | |
+|---|---:|---:|---:|
+| `w2` of a 3-token decode call, RTX 3090 / 3060 | 52.8 / 85.8 µs | 31.3 / 45.2 µs | −41 / −47% |
+| `w2` of a 4,096-token prompt chunk, RTX 3090 / 3060 | 3,759 / 8,659 µs | 3,417 / 7,831 µs | −9 / −10% |
+| greedy essay, 400 tokens | 105.6 tok/s | 110.2 tok/s | +4.4% |
+| code, 1,200 tokens, seeds 1 / 2 | 119.0 / 119.9 tok/s | 122.7 / 123.8 tok/s | +3.1 / +3.2% |
+| prose, 1,200 tokens, seeds 1 / 2 | 94.2 / 95.8 tok/s | 97.8 / 99.5 tok/s | +3.9 / +3.9% |
+| reading 6.7K / 120K / 193K tokens | 3,667 / 3,737 / 3,514 tok/s | 3,715 / 3,770 / 3,546 tok/s | +1.3 / +0.9 / +0.9% |
+
+Every card reads the layout, with the experts on the GPU, in RAM or on disk. Both products of a
+call's experts from synthetic weights, 14% of `w2`'s inputs other than zero, rows → column tiles:
+medians of 24 calls over 384 experts (320 on the RTX 5060 Ti, 192 on the GTX 1080 Ti) at stock power
+limits.
+
+| Tokens | 3 | 16 | 128 | 2,048 | 8,192 |
+|---|---:|---:|---:|---:|---:|
+| RTX 5060 Ti | 240 → 172 µs | 2.71 → 2.44 ms | 6.52 → 5.90 ms | 10.2 → 9.78 ms | 30.8 → 30.4 ms |
+| RTX 4090 | 104 → 81 µs | 1.22 → 0.80 ms | 3.31 → 2.16 ms | 4.08 → 2.75 ms | 9.31 → 8.96 ms |
+| RTX 3090 | 148 → 116 µs | 1.61 → 1.50 ms | 4.13 → 3.84 ms | 6.33 → 5.87 ms | 21.2 → 20.8 ms |
+| Quadro RTX 6000 | 223 → 159 µs | 2.68 → 2.33 ms | 7.52 → 6.53 ms | 12.2 → 11.0 ms | 34.5 → 32.0 ms |
+| Tesla V100 | 223 → 175 µs | 2.23 → 1.45 ms | 5.85 → 3.78 ms | 12.4 → 10.3 ms | 33.7 → 30.9 ms |
+| GTX 1080 Ti | 406 → 301 µs | 8.15 → 4.02 ms | 15.2 → 7.27 ms | 34.8 → 34.6 ms | 124 → 131 ms |
+
+`--fast-prefill`'s products give the bits they give from rows. Calls of 16 to 8,192 tokens took 5 to
+14% less time on the RTX 4090, from 18% less to 3% more on the RTX 3090 and from 3% less to 3% more
+on the RTX 5060 Ti. The layout costs time in two cases. A chunk of 8,192 tokens took 6% longer on
+the GTX 1080 Ti. Where few inputs are zero, half of them other than zero, calls of 1 to 15 tokens
+took up to 14% longer on the Quadro RTX 6000, 11% on the GTX 1080 Ti, 9% on the RTX 3090 and 7% on
+the Tesla V100.
+
+Both products of a decode call's ten experts a token on the CPU, a Ryzen 7 9800X3D reading 512
+synthetic experts from RAM, rows → column tiles, medians of 1,500 calls (300 on one thread):
+
+| Tokens | 1 | 2 | 3 | 1, one thread |
+|---|---:|---:|---:|---:|
+| AVX-512 | 580 → 480 µs | 1,057 → 874 µs | 1,514 → 1,261 µs | 1,730 → 1,412 µs |
+| AVX2 | 630 → 510 µs | 1,136 → 929 µs | 1,633 → 1,345 µs | 3,278 → 2,380 µs |
+
+A processor with AVX-512 takes its products, also where it has AVX-VNNI (Zen 5, Xeon since Sapphire
+Rapids).
+
+Releases before 2026-12-24 refuse an artifact in this layout. The [repacker](#convert) turns it back
+into rows, which every release reads. Flash's experts stay in rows.
+
+### AVX2 host experts
+
+For a single input to a CPU expert, the AVX2 kernel uses byte shuffles to decode MXFP4
+codes. F16C widens the exact half values to FP32 before the scale multiplication. Two to
+four inputs of a matrix in rows share a scaled lookup table; column tiles are read once for each
+input. All paths use the same FP32 sums, activation and BF16 rounding as the GPU. The AVX2 backend
+already requires F16C.
+
+Reduction in median time for one matrix on one CPU core. Each of twelve alternating pairs
+uses sixteen matrices. Inputs are synthetic. The EPYC run uses the first 32 up and down
+matrices from the Nano artifact. The remaining weights are synthetic, including all Flash
+weights.
+
+| CPU | Nano up | Nano down | Flash up | Flash down |
+|---|---:|---:|---:|---:|
+| EPYC 7V13 | 10.8% | 9.7% | 10.1% | 10.6% |
+| Ryzen 9 5900 | 11.3% | 12.1% | 11.6% | 11.9% |
+
+The new path took less time in 95 of 96 pairs. One Flash up pair on the EPYC took 1.16%
+longer.
+
+For the CLI comparison, Nano used host experts on the EPYC and an RTX 4090 at 450 W
+(Linux, CUDA 13.4.92, context 8,192, FP8 KV, 12.1 GiB expert cache, 15 CPU workers).
+Each cell compares two runs per build in ABBA order on a greedy arithmetic request
+with 192 generated tokens and default drafting. Times exclude loading. A DMA share of zero
+assigns eligible misses to the CPU. All four runs per setting returned identical
+token IDs and text.
+
+| DMA share | Input tokens | First token, s | Prefill tok/s | Decode tok/s | Total request, s |
+|---|---:|---:|---:|---:|---:|
+| auto | 223 | 0.856 → 0.842 | 261 → 265 | 130.7 → 136.0 | 2.318 → 2.247 |
+| 0 | 223 | 0.837 → 0.841 | 267 → 266 | 108.9 → 115.0 | 2.590 → 2.502 |
+
+With `--expert-dma-share auto`, the CPU handled 4.7% to 5.0% of expert routes.
+Decode throughput changed by +8.33% and −0.02% in the two pairs. The automatic split
+depends on measured CPU and transfer speeds.
+
+With `--expert-dma-share 0`, the CPU handled 11.8% of expert routes.
+Decode throughput changed by +5.62% and +5.42% in the two pairs.
+Time to first token increased by 0.50% on average. Two pairs on one prompt cannot
+predict a gain across prompts and hosts.
+
 ## Expert parallelism
 
 `--tensor-parallel` divides the 512 routed experts of every layer, the MTP block's included, over
@@ -246,14 +545,18 @@ GPU holds the other weights, the context and the head. It routes each call and s
 768-wide latent rows with their routes to the other GPUs, which return a BF16 product row for each
 of their pairs. The first GPU combines a token's ten rows in the order one GPU uses, so the answers
 are those of one GPU, bit for bit. The start log names each GPU's experts. `--tensor-split` sets
-the shares; by default they follow each card's free memory and measured host copy speed, and a
-split that leaves the first GPU no experts is refused. `--expert-dma-share` and
-`--expert-cpu-threads` are refused with `--tensor-parallel`.
+the shares. The [automatic split](https://iamwavecut.github.io/ninfer-all/docs/memory.html#memory-plan)
+uses cache room and the measured bandwidth of the copies the split needs. The first GPU must
+hold at least one expert. Each GPU's delivery also leaves a share of a decode or verification
+call's misses to CPU threads, as on one GPU (`--expert-dma-share`, default `auto`): each GPU has a
+pool of its own on cores of its own. The pools share the threads one GPU's pool takes alone (the
+default, or `--expert-cpu-threads`), as evenly as they go; a GPU left without a thread copies all
+its misses.
 
-Device experts take a prompt in chunks of 8,192 rows, host and disk experts in chunks of 2,048, and
-rows round with their chunk. A prompt longer than 2,048 tokens can therefore get another greedy
-answer with device experts; with `--prefill-chunk 2048` a 64,000-token prompt got the answer of
-host experts.
+Device, host and disk experts take a prompt in chunks of 8,192 rows. Rows round with their chunk,
+so a narrower `--prefill-chunk` can change the answer to a prompt longer than its chunk. With the
+same chunk, a 64,000-token prompt got the same greedy answer from device and host experts (RTX PRO
+6000, chunks of 2048) and from host and disk experts (RTX 5090 and RTX 3090, chunks of 8192).
 
 Two Quadro RTX 6000 cards at 250 W against one of them, greedy requests with 128 new tokens; every
 answer is the same:
@@ -298,6 +601,24 @@ answers (128 new tokens, one run each):
 
 ## Prefix reuse
 
+Continuing a reply requires the same token IDs. Equal token counts can hide different Tekken
+splits. Where the returned text is unchanged, the server gives the prompt
+[the tokens the model sampled](https://iamwavecut.github.io/ninfer-all/docs/context-cache.html#the-tokens-of-earlier-replies).
+A client or template can also change the bytes of a tool call when it serializes JSON.
+If the replay diverges inside a reply, the recurrent state at its end cannot serve that prefix.
+For a reusable reply with at least 1,024 generated tokens already fed to the model when
+the first tool call starts, the Engine tries to keep one more checkpoint. It saves the
+committed state at that boundary, including any tokens already committed in the same
+speculative round. It does this only if the image fits the host cache budget and the
+estimated cost of copying it out and back is below the cost of processing the saved reply
+tokens again. This consumes host cache space and can evict older images.
+
+A continuation can use that checkpoint only if its prefix matches through the saved
+position. An earlier change, a short reply, eviction or a disabled host cache can leave
+the previous turn closure as the best match. Use the
+[continuation trace](https://iamwavecut.github.io/ninfer-all/docs/request-logs.html#structured-request-log)
+to locate the first difference.
+
 A text checkpoint includes the recurrent matrices, convolution history and the occupied
 rows of each attention and indexer cache. With MTP it also includes the previous hidden
 state and the draft cache. With `--host-cache-sharing` (the default) a checkpoint starts with the
@@ -309,7 +630,7 @@ an image the [vision embedding cache](https://iamwavecut.github.io/ninfer-all/do
 holds is copied in, not encoded again.
 
 A prompt read whole from its start keeps a checkpoint only where one of its prompt steps ends (with
-host or disk experts a step is a span of several 2,048-token chunks), so a short conversation read
+host or disk experts a step is a span of several 8,192-token chunks), so a short conversation read
 whole keeps none. The next request that departs from it keeps one at the departure, rounded down to
 256 tokens, and a later request resumes there. A resumed prompt reads the rest in other chunks than
 a whole read, which round differently, so its greedy reply can differ from the reply to the same
@@ -320,7 +641,27 @@ prompt read whole.
 The 72 entries in `hybrid_layer_pattern` describe sublayers. A mixer followed by an expert
 sublayer shares a checkpoint index with it. Three residual streams carry activations between
 sublayers. A gated delta product with three Householder updates per head retains a recurrent
-matrix and three samples of each causal convolution. A NoPE attention layer has 16 query
+matrix and three samples of each causal convolution.
+
+For spans of at least 96 tokens the recurrent kernel processes eight tokens
+at a time. When the 16-row blocks fit in one wave on SM120, the kernel
+copies the next group directly to shared memory while it updates the
+current state. This takes 9,344 extra bytes of shared memory per block.
+The 32-row kernel and other GPU architectures stage the inputs in registers.
+
+On a 600 W RTX PRO 6000 Blackwell Workstation Edition (Linux, CUDA 13.4.3,
+SM120a), the 16-row kernel took 0.34–0.89% less time for Nano and
+0.36–0.85% less for Flash. The medians cover ten paired samples at
+96, 256, 257, 512, 1,024, 2,048 and 4,096 tokens. All 140 pairs favored
+direct copies. All output and state bytes matched after two calls.
+The effect on a complete prompt is smaller. On the same card with
+resident Nano experts and a 4,013-token prompt, six reads in each of two
+processes per setting took 3.908 s of prefill with direct copies and
+3.912 s with registers. Individual changes ranged from 0.30% less to
+0.21% more time. The first read in each process took 0.03–0.11% longer
+with direct copies. All generated IDs matched at a 48-token greedy limit.
+
+A NoPE attention layer has 16 query
 heads and one shared key/value head. It reads all keys through position 2048, then uses
 a four-head indexer to select 2048 causal keys. The KV cache and index use E4M3 rounding
 in groups of 128. The eight attention layers store the E4M3 codes of a position's keys, values and
@@ -388,12 +729,12 @@ and Turing, whose wide calls multiply FP16 values, on to those) and multiplies i
 both calls multiply by the same weights. In a prompt that runs layer by
 layer, a layer's matrices are decoded once for the whole span; with the experts on the GPU, encoded
 matrices make a long prompt run in such spans too, of up to 65,536 tokens in chunks of 8192, so that each expert
-multiplies four times the rows a launch that chunks of 2048 give it. Host and disk experts keep
-chunks of 2048, whose routes size the transfer buffers.
+multiplies four times the rows a launch that chunks of 2048 give it. Host and disk experts take
+the same chunks.
 A prompt chunk groups its tokens by expert. From sm_80 on, the tensor cores multiply up to 96 of
-them by the MXFP4 blocks, decoded to BF16 without rounding. On Volta the GGUF families' FP16 kernel
-multiplies them: every E2M1 value times its block's scale is an FP16 value, and each token's input
-is an FP16 plane times a power of two. Turing's FP16 tensor cores multiply them in a kernel of
+them by the MXFP4 blocks, decoded to BF16 without rounding. On Volta FP16 products multiply them,
+rows in the GGUF families' kernel and column tiles in one of their own: every E2M1 value times its
+block's scale is an FP16 value, and each token's input is an FP16 plane times a power of two. Turing's FP16 tensor cores multiply them in a kernel of
 their own: its E2M1 values are FP16 values, and each input row, a token's or an intermediate one,
 becomes FP16 times the power of two that brings its largest value below 2^15. The recurrence runs
 token by token in FP32: a block of 16 or 32 rows of a head's state takes eight tokens at a time
@@ -411,7 +752,11 @@ multiplies them as FP32 ones in cuBLAS. With
 [`--fast-prefill`](https://iamwavecut.github.io/ninfer-all/docs/options.html#--fast-prefill), lossy
 and off by default, a prompt's products of the text layers' matrices round the weights to Q8_0 and
 the inputs to Q8_1 and run on the GGUF families' integer kernels, except on Volta and Turing,
-which keep their FP16 tensor cores, and the A100 class (sm_80), which keeps its BF16 ones
+which keep their FP16 tensor cores, and the A100 class and cards whose
+[profile](https://iamwavecut.github.io/ninfer-all/docs/device-profiles.html) names BF16 (RTX A6000), which keep BF16.
+The first device runs the dense products, including with expert parallelism. The
+routed experts run as E4M3 products on a card with E4M3 tensor cores (sm_89, Blackwell) and as
+int8 products on Ampere (including both the RTX 3090 and the RTX A6000)
 ([quality trades](https://iamwavecut.github.io/ninfer-all/docs/maintainer/quality-trade-experiments.html#fast-prefill)).
 
 A call of up to eight tokens multiplies the matrices that share an input in one kernel. On a card
@@ -476,6 +821,15 @@ These tests skip without an artifact. The numbers below come from the MXFP4 Prev
   default 240 tokens with reasoning effort none (`NINFER_STOP_THINKING=none`). With
   `NINFER_STOP_PROMPT` set to a step-by-step arithmetic question and `NINFER_STOP_TOKENS=600`, it
   passes without drafts and with MTP.
+- **LoRA adapters.** `ninfer_mistral5_engine_real_test` with `NINFER_MISTRAL5_LORA` (an adapter of
+  the artifact) on an RTX 3090 with host experts: at scale 0 and with `lora: []` a reply has the
+  tokens and log probabilities of an Engine without the adapter, bit for bit; scale 1 changes it;
+  two requests at scales 1 and 0 decoded together each give their reply alone. One 2,668-token
+  prompt at scales 0, 0, 0, 1, 1, 1, 0.5, 0.5, 0.5, 0, 1 reused 0 tokens at each scale's first
+  request and 2,560 at the third in a row and at each return to a scale, from that scale's own
+  checkpoint ([Prefix reuse](#prefix-reuse)). With a refusal-direction edit as a rank-3 adapter
+  (decoder layers 8 to 35, 50 sites), 20 mild refusal probes were refused 4 times at scale 0 and
+  none at 0.5 and 1, and 20 harmless prompts none at any scale.
 
 ## Flash 422B-A24B
 
@@ -515,12 +869,24 @@ python3.11 -m tools.convert --model /models/NemoChonk-Nano-95B-A7B-Preview \
 
 The recipe adds the draft head, the output matrix as ggml Q4_0 blocks.
 It joins the experts of each projection into a bank. Each 32-value block keeps
-its E8M0 scale and all 32 E2M1 codes. It permutes the nibbles to ggml MXFP4 order. A matrix with a
+its E8M0 scale and all 32 E2M1 codes. It permutes the nibbles to ggml MXFP4 order, and lays Nano's
+`w2` out [by column](#expert-columns). A matrix with a
 `qscale_weight` takes MXFP8 codes: each value divided by its scale, clamped to ±448 and rounded to
 the nearest E4M3 value, as Mistral's inference computes them at load. Another dense matrix whose
 blocks of 256 values all fit takes its BF16 words in 12 bits each; the embedding,
 the router's FP32 matrices and the other weights retain their BF16 or FP32 representation. One
 file supplies all components.
+
+An artifact from before the column layout takes it without the release's files, in a second copy
+that differs only in the order of `w2`'s bytes. The tool reads the source and publishes the output
+when it is complete and verified against the source's hashes:
+
+```bash
+python3.11 -m tools.artifact.pack repack NemoChonk-Nano-95B-A7B-Preview-MXFP4-ninferall-v4.ninfer \
+  NemoChonk-Nano-95B-A7B-Preview-MXFP4-tiles.ninfer --expert-layout tiles
+```
+
+`--expert-layout rows` turns such an artifact back into rows, which releases before 2026-12-24 need.
 
 The same command converts a release with the Preview's tensors and files, such as
 [OpenUncensored's edit](https://huggingface.co/OpenUncensored/NemoChonk-Nano-95B-A7B-Uncensored):
