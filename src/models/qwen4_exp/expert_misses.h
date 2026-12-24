@@ -149,6 +149,10 @@ struct MissStats {
     std::uint64_t staged_bytes = 0;
     std::uint64_t buffered_bytes = 0, buffered_read_ns = 0;
     double service_seconds     = 0; // host time from a request to its readiness, summed
+    // Host-side stall: awaits that reached the service after the compute stream drained and had
+    // to wait for its experts (p_stall = stall_requests / requests; stall_ns is the wait).
+    std::uint64_t stall_requests = 0;
+    std::uint64_t stall_ns       = 0;
 };
 
 class ExpertMisses {

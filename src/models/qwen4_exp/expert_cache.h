@@ -78,6 +78,8 @@ struct ExpertCacheStats {
     // ring are disjoint. Service time includes those misses' reads.
     std::uint64_t miss_requests        = 0;
     std::uint64_t miss_service_ns      = 0;
+    std::uint64_t miss_stall_requests  = 0;
+    std::uint64_t miss_stall_ns        = 0;
     std::uint64_t miss_read_bytes      = 0;
     std::uint64_t miss_read_ns         = 0;
     std::uint64_t cache_read_bytes     = 0;

@@ -14501,9 +14501,11 @@ ExpertCacheStats Executor::expert_cache_stats() const noexcept {
         const auto staged = impl_->misses->stats();
         out.cpu_routes += staged.cpu_pairs;
         out.copied_bytes += staged.staged_bytes;
-        out.miss_requests   = staged.requests;
-        out.miss_service_ns = std::uint64_t(staged.service_seconds * 1e9);
-        out.miss_read_bytes = staged.buffered_bytes;
+        out.miss_requests       = staged.requests;
+        out.miss_service_ns     = std::uint64_t(staged.service_seconds * 1e9);
+        out.miss_stall_requests = staged.stall_requests;
+        out.miss_stall_ns       = staged.stall_ns;
+        out.miss_read_bytes     = staged.buffered_bytes;
         out.miss_read_ns    = staged.buffered_read_ns;
     }
     out.cache_grown_bytes    = impl_->cache_grown;

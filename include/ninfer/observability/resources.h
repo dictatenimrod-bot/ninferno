@@ -178,6 +178,9 @@ struct ExpertResidencyStats {
     // ring are disjoint. Service time includes those misses' reads.
     std::uint64_t miss_requests        = 0;
     std::uint64_t miss_service_ns      = 0;
+    // Miss awaits that waited for the service after the compute stream drained (p_stall).
+    std::uint64_t miss_stall_requests  = 0;
+    std::uint64_t miss_stall_ns        = 0;
     std::uint64_t miss_read_bytes      = 0;
     std::uint64_t miss_read_ns         = 0;
     std::uint64_t cache_read_bytes     = 0;

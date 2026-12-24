@@ -203,7 +203,9 @@ per layer call, while its host cache counts routed pairs. Compare hit fractions 
 For the Flash-Next family, `cache_grown_bytes` and `cache_released_bytes` count elastic mappings
 and unmaps. With staged GGUF host experts, `miss_requests` counts calls to the miss service.
 `miss_service_ns` sums host service time, including the buffered reads measured by `miss_read_ns`.
-`miss_read_bytes` counts those reads. `cache_read_bytes` counts separate buffered reads into the
+`miss_stall_requests` counts eager awaits that reached the service after the compute stream drained
+and had to wait for it (the p_stall numerator; divide by `miss_requests` for the fraction of
+service calls that stalled), and `miss_stall_ns` sums that wait. `miss_read_bytes` counts those reads. `cache_read_bytes` counts separate buffered reads into the
 cache and prompt transfer ring. The OS page cache can serve either. These byte counts exclude
 direct I/O. Host service can overlap GPU computation. Other paths report zero for counters they
 do not collect.

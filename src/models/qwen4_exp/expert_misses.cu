@@ -1730,11 +1730,17 @@ struct ExpertMisses::Impl {
                 // The device may have reached this call only now, after a prompt span's attention
                 // and wide calls: the service may have slept since begin()'s keep-alive.
                 keep_alive();
+                const auto stalled_at = std::chrono::steady_clock::now();
                 while (Atomic(rank.box->prepared).load(cuda::memory_order_acquire) != sequence) {
                     std::this_thread::yield();
                     std::lock_guard lock(failure_mutex);
                     if (failure) { std::rethrow_exception(failure); }
                 }
+                const auto stalled_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now() - stalled_at).count();
+                std::lock_guard lock(stats_mutex);
+                ++counters.stall_requests;
+                counters.stall_ns += std::uint64_t(stalled_ns);
             }
             return;
         }

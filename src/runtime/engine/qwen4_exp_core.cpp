@@ -1813,6 +1813,8 @@ struct Qwen4ExpCore::Impl {
                                            .slots                = cache.slots,
                                            .miss_requests        = cache.miss_requests,
                                            .miss_service_ns      = cache.miss_service_ns,
+                                           .miss_stall_requests  = cache.miss_stall_requests,
+                                           .miss_stall_ns        = cache.miss_stall_ns,
                                            .miss_read_bytes      = cache.miss_read_bytes,
                                            .miss_read_ns         = cache.miss_read_ns,
                                            .cache_read_bytes     = cache.cache_read_bytes,
