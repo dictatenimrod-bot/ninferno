@@ -309,7 +309,11 @@ struct SequenceCore<Instance>::Impl {
     // few milliseconds against about 0.2 ms of prefill per token: the bound is the budget. A
     // conversation's prefixes are many and keep 1024 tokens or more; a shared prefix, which many
     // requests reuse, once its image pays (image_pays).
-    static constexpr std::size_t kMinStoredTokens = 1024;
+    // A/B: 1024 -> 256 so short vision prompts (e.g. 790-token detail:low images) are stored too;
+    // their repeat prefill (1.5 s at 514 tok/s) costs far more than the image copy back.
+    // A/B-7 follow-up: with --vision-max-merged 756 a low prompt is 218 tok, so 256 still cuts it;
+    // 128 keeps the smallest conversation prefixes while 1024 stored nothing at all.
+    static constexpr std::size_t kMinStoredTokens = 128;
     // Host copies of an image each way, about PCIe 4.0 x16's; and the prefill time per token.
     static constexpr double kImageCopyBytesPerSecond = 12e9;
     static constexpr double kPrefillSecondsPerToken  = 2e-4;
