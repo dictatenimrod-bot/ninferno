@@ -59,12 +59,12 @@ converter refuses `--source gguf` and `--source pack` for it.
 ```bash
 # Text and MTP block in one file.
 python3.11 -m tools.convert --model models/Qwen4-27B --recipe qwen4_dense \
-  --components text,mtp --out models/qwen4-27b-ninfer-v3.ninfer
+  --components text,mtp --out models/qwen4-27b-ninferall-v4.ninfer
 
 # With the Vision tower (`model.visual.*`) of a Qwen4ForConditionalGeneration checkpoint; the
 # folder also needs preprocessor_config.json and video_preprocessor_config.json.
 python3.11 -m tools.convert --model models/Qwen4-27B --recipe qwen4_dense \
-  --components text,mtp,vision --out models/qwen4-27b-vision-ninfer-v3.ninfer
+  --components text,mtp,vision --out models/qwen4-27b-vision-ninferall-v4.ninfer
 ```
 
 A checkpoint whose root has no `tokenizer.json` but a `tokenizer-compat` folder with one (the form
@@ -98,15 +98,15 @@ for Flash-Next.
 
 ```bash
 # One GPU.
-./build/apps/ninfer-serve models/qwen4-27b-ninfer-v3.ninfer --max-context 32768
+./build/apps/ninfer-serve models/qwen4-27b-ninferall-v4.ninfer --max-context 32768
 
 # MTP drafting from the model's MTP block.
-./build/apps/ninfer-serve models/qwen4-27b-ninfer-v3.ninfer --max-context 32768 \
+./build/apps/ninfer-serve models/qwen4-27b-ninferall-v4.ninfer --max-context 32768 \
   --spec mtp --draft-tokens 3
 
-# Two GPUs as pipeline stages, or dividing every layer (Linux).
-./build/apps/ninfer-serve models/qwen4-27b-ninfer-v3.ninfer --devices 0,1 --max-context 65536
-./build/apps/ninfer-serve models/qwen4-27b-ninfer-v3.ninfer --devices 0,1 --tensor-parallel \
+# Two GPUs as pipeline stages, or dividing every layer.
+./build/apps/ninfer-serve models/qwen4-27b-ninferall-v4.ninfer --devices 0,1 --max-context 65536
+./build/apps/ninfer-serve models/qwen4-27b-ninferall-v4.ninfer --devices 0,1 --tensor-parallel \
   --max-context 65536
 ```
 
@@ -115,10 +115,13 @@ for its text path applies: one to 64 concurrent requests in prompt chunks, the c
 host and disk images, a checkpoint inside a long last message, the prefix cache file and session
 slots ([Serving](https://iamwavecut.github.io/ninfer-all/docs/context-cache.html#context-cache-of-the-other-families)), every Flash-Next `--kv-dtype`,
 structured output, [banned words](https://iamwavecut.github.io/ninfer-all/docs/structured-output.html#banned-words), log probabilities, thinking budgets and
-MTP drafts for up to eight requests at once. A prompt call of more than eight tokens attends on
+MTP drafts for up to 32 requests at once on one GPU and four over several devices. A prompt call of
+more than eight tokens attends on
 tensor cores where they measured faster than the SIMT kernel: with two KV heads as in
 [Flash-Next](https://iamwavecut.github.io/ninfer-all/docs/flash-performance.html#prompt-attention-on-tensor-cores), with four for a BF16 or FP16
-cache, `bf16p` too on Ampere and Ada, and on Turing every format but `bf16` and `bf16p`
+cache, `bf16p` too on Ampere and Ada, `int8` on Ampere, Ada and Blackwell through
+[a kernel of its own](https://iamwavecut.github.io/ninfer-all/docs/qwen4-execution.html#prompt-attention-on-tensor-cores),
+and on Turing every format but `bf16` and `bf16p`
 ([measurements](#prompt-attention-on-tensor-cores)). Tensor parallelism divides the Gated DeltaNet
 key heads, the sparse-attention KV heads with their cache and the MLP rows in shares sized to each
 card (`--tensor-split`); the head and the MTP block stay on the first device. The
@@ -241,7 +244,9 @@ architectures):
 The engine runs the tensor-core kernel where the column is above 1: `bf16`, `fp16` and `bf16p` on
 Ampere and Ada (Ada follows the RTX 3090; no Ada card was measured), `bf16` and `fp16` on
 Blackwell, every format but `bf16` and `bf16p` on Turing, whose BF16 tiles it emulates. Volta keeps
-the SIMT kernel. `ninfer_sparse_attention_test` passes on the three cards with each kernel forced
+the SIMT kernel. For `int8`, whose row above decodes it to FP16 tiles, Ampere, Ada and Blackwell run
+[a kernel of its own](https://iamwavecut.github.io/ninfer-all/docs/qwen4-execution.html#prompt-attention-on-tensor-cores)
+on s8 tensor cores. `ninfer_sparse_attention_test` passes on the three cards with each kernel forced
 for every call and with this choice, and `compute-sanitizer racecheck` on the RTX 3090 and the
 TITAN RTX reports no hazards in the tensor-core kernel's calls of six query heads. The end-to-end
 prefill speed of a model with four KV heads was not measured.

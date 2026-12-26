@@ -664,6 +664,17 @@ std::uint32_t grid_part_budget(const ChatPart& part, const ImageGridOptions& k) 
 
 int ceil_div(int a, int b) { return (a + b - 1) / b; }
 
+// The size an image is planned at: its own, or enlarged to image_least_tokens cells of `cell`
+// pixels.
+Size planned_size(int height, int width, int cell, const ProcessorOptions& options) {
+    const double area  = static_cast<double>(height) * width;
+    const double least = static_cast<double>(options.image_least_tokens) * cell * cell;
+    if (area <= 0.0 || area >= least) { return {height, width}; }
+    const double ratio = std::sqrt(least / area);
+    return {static_cast<int>(std::ceil(height * ratio)),
+            static_cast<int>(std::ceil(width * ratio))};
+}
+
 // ---- Muse Glimmer 1.5 ---------------------------------------------------------------------------
 
 constexpr std::string_view kMuseImageStart     = "<|image_start|>";
@@ -835,7 +846,8 @@ Prepared prepare_grid_image(std::span<const std::uint8_t> bytes, std::uint32_t b
                                const PreparationControl& control) {
     const ImageGridOptions& k     = *options.image_grid;
     const media::decode::Image image = media::decode::decode_image(bytes, policy);
-    const ImageGridPlan plan      = image_grid_plan(image.width, image.height, k, budget);
+    const Size size          = planned_size(image.height, image.width, k.patch * k.merge, options);
+    const ImageGridPlan plan = image_grid_plan(size.w, size.h, k, budget);
     Prepared out;
     out.item.modality = Modality::Image;
     out.item.grid     = {1, plan.grid_h, plan.grid_w};
@@ -856,8 +868,8 @@ VisionItem inspect_grid_item(const ChatPart& part, const ProcessorOptions& optio
                                 const media::decode::Policy& policy) {
     const ImageGridOptions& k         = *options.image_grid;
     const media::decode::ImageInfo image = media::decode::inspect_image(part.media.bytes, policy);
-    const ImageGridPlan plan =
-        image_grid_plan(image.width, image.height, k, grid_part_budget(part, k));
+    const Size size          = planned_size(image.height, image.width, k.patch * k.merge, options);
+    const ImageGridPlan plan = image_grid_plan(size.w, size.h, k, grid_part_budget(part, k));
     VisionItem item;
     item.modality = Modality::Image;
     item.grid     = {1, plan.grid_h, plan.grid_w};
@@ -870,7 +882,8 @@ Prepared prepare_deepseek_image(std::span<const std::uint8_t> bytes, std::uint32
                                 const PreparationControl& control) {
     const DeepSeekMediaOptions& d = *options.deepseek;
     const media::decode::Image image = media::decode::decode_image(bytes, policy);
-    const DeepSeekImagePlan plan = deepseek_image_plan(image.width, image.height, d, budget);
+    const Size size = planned_size(image.height, image.width, d.patch * d.merge, options);
+    const DeepSeekImagePlan plan = deepseek_image_plan(size.w, size.h, d, budget);
     const int gh = plan.height / d.patch, gw = plan.width / d.patch;
     Prepared out;
     out.item.modality = Modality::Image;
@@ -907,8 +920,9 @@ VisionItem inspect_deepseek_item(const ChatPart& part, const ProcessorOptions& o
                                  const media::decode::Policy& policy) {
     const DeepSeekMediaOptions& d        = *options.deepseek;
     const media::decode::ImageInfo image = media::decode::inspect_image(part.media.bytes, policy);
+    const Size size = planned_size(image.height, image.width, d.patch * d.merge, options);
     const DeepSeekImagePlan plan =
-        deepseek_image_plan(image.width, image.height, d, deepseek_part_budget(part, d));
+        deepseek_image_plan(size.w, size.h, d, deepseek_part_budget(part, d));
     VisionItem item;
     item.modality = Modality::Image;
     item.grid     = {1, plan.height / d.patch, plan.width / d.patch};
@@ -1095,7 +1109,8 @@ Prepared prepare_muse_image(std::span<const std::uint8_t> bytes, std::uint32_t b
                             const PreparationControl& control) {
     const MuseMediaOptions& m  = *options.muse;
     media::decode::Image image = media::decode::decode_image(bytes, policy);
-    const MuseSize size        = muse_resize(image.height, image.width, m.patch * m.merge, budget);
+    const Size taken    = planned_size(image.height, image.width, m.patch * m.merge, options);
+    const MuseSize size = muse_resize(taken.h, taken.w, m.patch * m.merge, budget);
     const int gh = size.height / m.patch, gw = size.width / m.patch;
     Prepared out;
     out.item.modality = Modality::Image;
@@ -1167,8 +1182,9 @@ VisionItem inspect_muse_item(const ChatPart& part, const ProcessorOptions& optio
     VisionItem item;
     if (part.kind == ChatPartKind::Image) {
         const media::decode::ImageInfo image = media::decode::inspect_image(part.media.bytes, policy);
-        const MuseSize size = muse_resize(image.height, image.width, m.patch * m.merge,
-                                          muse_image_budget(part, m));
+        const Size taken = planned_size(image.height, image.width, m.patch * m.merge, options);
+        const MuseSize size =
+            muse_resize(taken.h, taken.w, m.patch * m.merge, muse_image_budget(part, m));
         item.modality       = Modality::Image;
         item.grid           = {1, size.height / m.patch, size.width / m.patch};
         return item;
@@ -1244,8 +1260,13 @@ constexpr std::uint64_t kLowDetailMergedTokens = 256;
 // The options one media part is counted and prepared with: a low-detail image is bounded further.
 ProcessorOptions part_options(const ChatPart& part, const ProcessorOptions& options) {
     ProcessorOptions out = options;
-    if (part.kind == ChatPartKind::Image && part.media.image_detail == ImageDetail::Low) {
+    if (part.kind != ChatPartKind::Image) { return out; }
+    if (part.media.image_detail == ImageDetail::Low) {
+        out.image_least_tokens = 0;
         bound_merged_tokens(out, kLowDetailMergedTokens);
+    } else if (out.image_least_tokens != 0) {
+        out.image_min_pixels = std::clamp(std::uint64_t(out.image_least_tokens) * kFactor * kFactor,
+                                          out.image_min_pixels, out.image_max_pixels);
     }
     return out;
 }
@@ -1254,6 +1275,17 @@ ProcessorOptions part_options(const ChatPart& part, const ProcessorOptions& opti
 // whose Vision tokens differ from the same bytes seen at full detail.
 Sha256Digest part_digest(const ChatPart& part, const Sha256Digest& bytes_digest,
                          const ProcessorOptions& options) {
+    if (part.kind == ChatPartKind::Image && options.image_least_tokens != 0 &&
+        part.media.image_detail != ImageDetail::Low) {
+        // --vision-min-merged gives a small picture more tokens than its own size does.
+        ProcessorOptions own           = options;
+        own.image_least_tokens         = 0;
+        const Sha256Digest at_own_size = part_digest(part, bytes_digest, own);
+        std::string keyed =
+            "ninfer image least " + std::to_string(options.image_least_tokens) + "\n";
+        keyed.append(reinterpret_cast<const char*>(at_own_size.data()), at_own_size.size());
+        return sha256(std::string_view(keyed));
+    }
     if (options.muse) {
         // Muse Glimmer's cells depend on an image's budget and on a video's frame budget and the
         // clip bound.
@@ -2119,7 +2151,8 @@ std::uint32_t gemma_budget_at_most(std::uint64_t bound) {
 }
 
 EncodedChat encode_rendered_chat(const Tokenizer& tokenizer, const RenderedChat& rendered,
-                                 std::size_t maximum_tokens, MediaPads pads) {
+                                 std::size_t maximum_tokens, MediaPads pads,
+                                 SampledRuns* sampled) {
     if (!rendered.media_placeholders.empty()) {
         throw std::logic_error("rendered chat contains unexpanded media placeholders");
     }
@@ -2145,10 +2178,20 @@ EncodedChat encode_rendered_chat(const Tokenizer& tokenizer, const RenderedChat&
         byte_boundaries.push_back(run.bytes.end);
     }
 
-    BoundaryEncodedText tokenized = tokenizer.encode_with_boundaries(
-        rendered.text, byte_boundaries, EncodeOptions{.max_tokens = maximum_tokens},
-        rendered.literal_spans);
-    encoded.input_ids = std::move(tokenized.input_ids);
+    const auto encode = [&](SampledRuns* runs) {
+        return tokenizer.encode_with_boundaries(
+            rendered.text, byte_boundaries,
+            EncodeOptions{.max_tokens = maximum_tokens, .sampled = runs}, rendered.literal_spans);
+    };
+    BoundaryEncodedText tokenized = encode(sampled);
+    if (tokenized.sampled_tokens != 0 && tokenized.input_ids.size() >= maximum_tokens) {
+        // The replies' own tokens can be more than the tokenizer's: never refuse a prompt for them.
+        SampledRuns none;
+        tokenized = encode(&none);
+    }
+    encoded.input_ids      = std::move(tokenized.input_ids);
+    encoded.open_run       = tokenized.open_run;
+    encoded.sampled_tokens = tokenized.sampled_tokens;
     if (encoded.input_ids.size() == maximum_tokens) { return encoded; }
     std::size_t boundary_index = 0;
     const auto to_frontier     = [](std::size_t frontier, std::string_view kind) {
@@ -2276,9 +2319,24 @@ Processor::Processor(const Tokenizer& tokenizer, const CompiledChatTemplate& cha
     (void)media_token_id(tokenizer_, kVideoPad);
 }
 
+std::size_t count_rendered_chat(const Tokenizer& tokenizer, const RenderedChat& rendered,
+                                std::size_t maximum_prompt_tokens, MediaPads pads,
+                                SampledRuns* sampled) {
+    constexpr std::size_t unlimited = std::numeric_limits<std::size_t>::max();
+    if (sampled != nullptr && maximum_prompt_tokens < unlimited) {
+        const std::size_t count =
+            encode_rendered_chat(tokenizer, rendered, maximum_prompt_tokens + 1U, pads, sampled)
+                .input_ids.size();
+        if (count <= maximum_prompt_tokens) { return count; }
+    }
+    return encode_rendered_chat(tokenizer, rendered, unlimited, pads).input_ids.size();
+}
+
 std::size_t Processor::count_tokens(std::vector<ChatMessage> messages,
                                     ChatRenderOptions render_options,
-                                    const PreparationControl& control) const {
+                                    const PreparationControl& control,
+                                    std::size_t maximum_prompt_tokens,
+                                    SampledRuns* sampled) const {
     check_preparation_control(control);
     const std::vector<ChatPart*> parts = media_parts(messages);
     refuse_image_only_video(parts, options_);
@@ -2294,34 +2352,31 @@ std::size_t Processor::count_tokens(std::vector<ChatMessage> messages,
         .max_video_duration_seconds = options_.max_video_duration_seconds,
         .checkpoint                 = [&control] { check_preparation_control(control); },
     };
+    // Each item keeps its own limits; their sum may pass the context, as a counted text may.
     std::vector<VisionItem> items;
     items.reserve(parts.size());
-    PreprocessStats stats;
     try {
         for (const ChatPart* part : parts) {
             check_preparation_control(control);
             const ProcessorOptions options = part_options(*part, options_);
             enforce_image_resize_policy(*part, options, policy);
-            VisionItem item = options_.muse         ? inspect_muse_item(*part, options_, policy)
-                              : options_.image_grid ? inspect_grid_item(*part, options_, policy)
-                              : options_.deepseek ? inspect_deepseek_item(*part, options_, policy)
-                              : options_.gemma  ? inspect_gemma_item(*part, options_, policy)
+            VisionItem item = options.muse         ? inspect_muse_item(*part, options, policy)
+                              : options.image_grid ? inspect_grid_item(*part, options, policy)
+                              : options.deepseek   ? inspect_deepseek_item(*part, options, policy)
+                              : options.gemma      ? inspect_gemma_item(*part, options, policy)
                               : part->kind == ChatPartKind::Image
                                   ? inspect_image_item(part->media.bytes, options, policy)
                                   : inspect_video_item(part->media.bytes, options, policy);
             PreprocessStats item_stats;
             add_budget(item_stats, item, options_);
             enforce_media_item_resource_limits(item_stats, segmented_video(item, options_));
-            add_budget(stats, item, options_);
-            enforce_media_resource_limits(stats, options_);
             items.push_back(std::move(item));
         }
     } catch (const media::decode::Error& error) { throw_decode_error(error); }
     rendered = expand_placeholders(std::move(rendered), items, options_);
     const std::size_t count =
-        encode_rendered_chat(tokenizer_, rendered, std::numeric_limits<std::size_t>::max(),
-                             media_pads(options_))
-            .input_ids.size();
+        count_rendered_chat(tokenizer_, rendered, maximum_prompt_tokens,
+                               media_pads(options_), sampled);
     check_preparation_control(control, "tokenization");
     return count;
 }
@@ -2344,7 +2399,7 @@ void bound_merged_tokens(ProcessorOptions& options, std::uint64_t merged_tokens)
 ProcessedInput Processor::process(std::vector<ChatMessage> messages,
                                   ChatRenderOptions render_options,
                                   const PreparationControl& control,
-                                  std::size_t maximum_prompt_tokens) const {
+                                  std::size_t maximum_prompt_tokens, SampledRuns* sampled) const {
     check_preparation_control(control);
     const std::vector<ChatPart*> parts = media_parts(messages);
     refuse_image_only_video(parts, options_);
@@ -2531,7 +2586,7 @@ ProcessedInput Processor::process(std::vector<ChatMessage> messages,
     rendered                    = expand_placeholders(std::move(rendered), items, options_);
     const auto tokenize_started = Clock::now();
     EncodedChat encoded         = encode_rendered_chat(
-        tokenizer_, rendered, encode_limit, media_pads(options_));
+        tokenizer_, rendered, encode_limit, media_pads(options_), sampled);
     stats.tokenize_seconds +=
         std::chrono::duration<double>(Clock::now() - tokenize_started).count();
     check_preparation_control(control, "tokenization");
@@ -2547,6 +2602,8 @@ ProcessedInput Processor::process(std::vector<ChatMessage> messages,
     output.rewrite_execution_frontiers = std::move(encoded.rewrite_execution_frontiers);
     output.message_boundaries          = std::move(encoded.message_boundaries);
     output.cache_boundaries            = std::move(encoded.cache_boundaries);
+    output.open_run                    = encoded.open_run;
+    output.sampled_tokens              = encoded.sampled_tokens;
     stats.prompt_tokens                = output.input_ids.size();
     enforce_media_resource_limits(stats, options_);
 

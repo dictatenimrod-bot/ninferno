@@ -4,6 +4,18 @@ Interpret startup memory, request timing and errors.
 
 [Return to HTTP serving](https://iamwavecut.github.io/ninfer-all/docs/serving.html)
 
+## Locate an asynchronous CUDA failure
+
+For one diagnostic run, set `NINFER_CUDA_STAGE_SYNC=1` before you start the process.
+Repeat the failing request. Save the last `[cuda-stage]` lines and the first CUDA error.
+Each line gives the worker's current GPU, the stage, the CUDA status and the source location.
+For example, `verify.target` ends target verification and `verify.sample` covers the work
+through sampling. A successful wait rules out unfinished work on that device up to that point.
+An error can come from any stream on that device. A stage can include a graph or several kernels.
+
+Use a fresh process after a device fault. Unset the variable before timing inference.
+The additional waits serialize work and can change the timing of a race.
+
 ## Structured request log
 
 `--request-log-jsonl FILE` enables the machine-readable measurement log. The server opens `FILE`
@@ -17,12 +29,13 @@ the log at that path.
 Every line is one `ninfer_serve_request_log` schema-v30 JSON object. All events carry
 `timestamp_unix_ms` and a process-unique `server_instance_id`; request IDs are monotonic only within
 that server instance. Successful request-start records include request-scoped acquisition,
-media-preprocessing wall/work, tokenizer, cache hit/miss/single-flight, and payload-size fields;
+media-preprocessing wall/work, tokenizer (with `sampled_tokens`, the prompt tokens taken from
+[earlier replies as sampled](https://iamwavecut.github.io/ninfer-all/docs/context-cache.html#the-tokens-of-earlier-replies)), cache hit/miss/single-flight, and payload-size fields;
 they do not infer request behavior from process-global counter deltas.
 
 | Event | Contents |
 |---|---|
-| `server_start` | build version, artifact path, architecture, public name, actual formats and prefill signature; resolved Engine and context-cache capacities and switches, the rotation past the native window the Engine resolved (`engine.rope`: type `none` or `yarn`, factor, native window; Qwen3.8-Flash-Next reports it, the other families `null`), n-gram drafting options, thinking/non-thinking sampler defaults plus process overrides, thinking-history and thinking-budget defaults, Device arenas, the optional non-additive Vision layout inside the unified workspace, Host State/KV capacity and occupancy, KV sizing ledger, CUDA Graph allowance and measured cost, CUDA/GPU environment, redacted argv, and `arguments`: the redacted options the server runs with, its `--config` files merged under the command line ([launch configuration files](https://iamwavecut.github.io/ninfer-all/docs/configuration.html#launch-configuration-files)) |
+| `server_start` | build version, artifact path, architecture, public name, actual formats and prefill signature; resolved Engine and context-cache capacities and switches, the rotation past the native window the Engine resolved (`engine.rope`: `type` `none`, `yarn` or `interpolation`, `factor`, `native_context`), n-gram drafting options, thinking/non-thinking sampler defaults plus process overrides, thinking-history and thinking-budget defaults, Device arenas, the optional non-additive Vision layout inside the unified workspace, Host State/KV capacity and occupancy, KV sizing ledger, CUDA Graph allowance and measured cost, CUDA/GPU environment, redacted argv, and `arguments`: the redacted options the server runs with, its `--config` files merged under the command line ([launch configuration files](https://iamwavecut.github.io/ninfer-all/docs/configuration.html#launch-configuration-files)) |
 | `request_start` | protocol, resolved sampler and seed, requested reasoning effort, actual initial thinking mode and optional budget, Responses semantic-change flag, output budget, stream/message/tool shape, the number of distinct banned words (`bad_word_count`) |
 | `request_rejected` | parsed request shape, requested reasoning effort, media-item count, `phase: "prepare"`, and the exact HTTP status/type/code/parameter/message for a synchronous preparation rejection |
 | `request_done` | finish reason, prompt/completion/cache/computed-prefill tokens, prefix reuse path, tool-call parse diagnostics, request-owned materialization cost/search diagnostics, thinking-budget application counters, reasoning-loop guard firing, answer-now closes, banned-word rewinds (`bad_words_rewinds`, `bad_words_dropped_tokens`, `bad_words_rewind_seconds`), [parks](https://iamwavecut.github.io/ninfer-all/docs/scheduling.html#parking) (`kv_parks`), unrounded request-stage seconds, per-request Engine Host exposure, and complete speculative-decoding counters including n-gram and draft-archive counters |
@@ -31,6 +44,27 @@ they do not infer request behavior from process-global counter deltas.
 
 `requested_reasoning_effort` and `preserve_thinking` record the explicit options, or `null` when
 unspecified. `enable_thinking` records whether the response starts in thinking mode.
+
+To diagnose a slow continuation, start a separate server with `NINFER_PREFIX_DEBUG=1`.
+Send two ordinary chat requests in sequence to the same loaded model. From the second completion
+on, stderr shows a `[prefix-debug]` line. The structured log stays unchanged. The comparison
+uses the previous prepared prompt followed by the generated IDs and the current prepared prompt.
+It excludes startup warmup and grouped decision reads. Concurrent requests compare in completion
+order, so isolate the conversation.
+
+- `previous_prompt`, `previous_generated` and `prompt` are token counts. `common` counts identical
+  leading IDs. `cached` counts tokens the Engine actually reused. `sampled` counts the prompt's
+  tokens taken from [earlier replies as sampled](https://iamwavecut.github.io/ninfer-all/docs/context-cache.html#the-tokens-of-earlier-replies).
+- `mismatch=prompt` or `mismatch=generated` gives the first differing pair (`previous_id`,
+  `replay_id`) and its zero-based `offset` within that part of the previous turn.
+- `match=full` means the new prompt starts with the entire previous sequence.
+  `match=shorter_prompt` means the new prompt ended before any difference.
+  The live state can exclude the last sampled token. Matching IDs alone do not establish that
+  media, adapter scales or a checkpoint match.
+
+The trace retains the previous turn's IDs in host memory and copies the prompt of each active
+request. Token IDs can reveal private text. Remove the two IDs before sharing a trace and unset
+the variable after diagnosis.
 
 `request_done.materialization` is the context-cache decision committed for that request: predicted
 immediate, future-loss and total nanoseconds (`predicted_now_ns`, `predicted_future_loss_ns`,
@@ -67,7 +101,8 @@ counts once in `duplicate_parameters_repaired` for each repeat instead of demoti
 `forced_call_closed` reports a forced call whose closing tag (`</tool_call>`, or `<tool_call|>` for
 Gemma 4) the decoder supplied. When the strict
 pass rejects a region, `recovered` reports that a recovery pass still produced calls from it (with
-`recovered_call_count` the calls only that pass kept), `malformed_call_reported` that an unreadable
+`recovered_call_count` the calls only that pass kept, those read without some of their closing tags
+or brackets included), `malformed_call_reported` that an unreadable
 call became a call to the reserved error tool, and `trailing_content_dropped` that text after the
 last call was dropped. `recovered_from_reasoning` is true when the structured calls came from a
 turn that ended inside its unclosed thinking. Fallback reasons are `none`, `malformed_structure`,
@@ -166,8 +201,8 @@ before its last chunk), whose anchors were published as a continuation without a
 feasible: unlike `captures.aborted` it has no other trace, so it is the counter for silent retention
 loss. `occupancy.device_main_kv_lease_pages` and `device_backend_kv_lease_pages` are the part of
 `device_main_kv_pages` and `device_backend_kv_pages` that active requests hold as reservation but
-have not yet written. `occupancy.device_kv_tokens` is the device KV's tokens of an Engine without KV
-pages (0 where pages count it).
+have not yet written. `occupancy.device_kv_tokens` is the device KV's tokens in the families other
+than the Qwen3.5-core models (0 there, where pages count it).
 
 With the hybrid prefix cache, `context_cache.hybrid` is present once the cache has inserted a
 block or holds a snapshot. `device_blocks` (Device-resident 64-token KV blocks), `evictable_blocks`
@@ -179,7 +214,9 @@ existing tree entry took a request's Device pages, and `blocks_duplicate` commit
 already held on the Device, whose pages were released. `taps_created` and `taps_skipped` count
 planned prefill snapshots published and dropped, and `endpoints_created` end-of-answer snapshots.
 `host_image_writes`, `host_block_writes`, `host_image_restores`, `host_block_restores`,
-`host_write_bytes` and `host_restore_bytes` count Host-tier write-through and restores.
+`host_write_bytes` and `host_restore_bytes` count Host-tier write-through and restores, and
+`host_copies_refused` the writes and restores left undone because the driver had no memory for the
+copy (Windows and WSL2 with a full GPU).
 `evicted_blocks` counts Device block evictions, `host_snapshot_evictions` snapshots evicted from the
 Host tier, `host_dead_reclaims` Host slabs reclaimed from KV that no snapshot can reach, and
 `unbacked_node_losses` Device evictions of blocks with no Host copy, which remove them and the

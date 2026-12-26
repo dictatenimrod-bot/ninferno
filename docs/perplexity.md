@@ -1,6 +1,6 @@
 # Perplexity evaluation
 
-`ninfer-perplexity` measures the causal perplexity produced by a v3 `.ninfer` artifact.
+`ninfer-perplexity` measures the causal perplexity produced by a v3 or v4 `.ninfer` artifact.
 It uses the artifact's tokenizer, Text model, selected Main KV representation, final normalization,
 and main output head. It is an offline evaluator, not a serving endpoint or a logits-export API.
 Only Text weights and resources are loaded; Vision and speculative components are not required.
@@ -30,17 +30,18 @@ KV representations are the server's: `bf16`, `int8`, `fp8`, `rk8v4`, `rk4v4`, `r
 `rk2v4-e8`, `nvfp4`, `k8v4`, the [sealed](https://iamwavecut.github.io/ninfer-all/docs/memory.html#sealed-kv) `sk4v4`, `sk4v2` and `sk2v2`, and `bf16p`, which scores as
 `bf16` does. Inkling 2 scores its MXFP8
 default without `--kv-dtype` (`mxfp8`) and quantizes the same eight full-attention visits under
-`int8`, `rk8v4`, `rk4v4` or a sealed format; the windowed rings stay F16 ([Inkling 2](https://iamwavecut.github.io/ninfer-all/docs/inkling2.html#kv-cache)). Its
+`int8`, `rk8v4`, `rk4v4`, `fp8`, `nvfp4`, `k8v4`, `rk4v4-e8`, `rk2v4-e8` or a sealed format; the windowed rings stay F16 ([Inkling 2](https://iamwavecut.github.io/ninfer-all/docs/inkling2.html#kv-cache)). Its
 `--loop-kv last-full` or `last-all` scores the [shared loop KV](https://iamwavecut.github.io/ninfer-all/docs/inkling2.html#shared-loop-kv) in calls of
 up to 256 tokens; `report.json` records the mode as `loop_kv`. A model with a
 [loop adapter](https://iamwavecut.github.io/ninfer-all/docs/looped-qwen.html#running), its own or an overlay that `--loop-adapter` attaches, scores the
-adapter's passes and LoopCD unless `--loop-passes`, `--loop-cd-omega` or `--loop-cd-ref` say
-otherwise, as Inkling 2 scores [LoopCD-Hidden](https://iamwavecut.github.io/ninfer-all/docs/inkling2.html#loopcd-hidden) with `--loop-cd-omega` and
+adapter's passes, LoopCD and halting head unless `--loop-passes`, `--loop-cd-omega`, `--loop-cd-ref`
+or `--loop-halt-threshold` say otherwise, as Inkling 2 scores [LoopCD-Hidden](https://iamwavecut.github.io/ninfer-all/docs/inkling2.html#loopcd-hidden) with `--loop-cd-omega` and
 [LoopCD-Logits](https://iamwavecut.github.io/ninfer-all/docs/inkling2.html#loopcd-logits) with `--loop-cd-mode logits` or `adaptive` beside it;
-`report.json` records them as `loop_adapter`, `loop_passes`, `loop_cd_mode`, `loop_cd_omega` and
-`loop_cd_ref`. Flint
-scores its F16 cache without `--kv-dtype` (or with `bf16`) and quantizes its 14 full-attention
-blocks under `int8`, `rk8v4`, `rk4v4` or a sealed format ([Flint](https://iamwavecut.github.io/ninfer-all/docs/flint.html#kv-cache)); DeepSeek-V4.1 keeps BF16 and
+`report.json` records them as `loop_adapter`, `loop_passes`, `loop_cd_mode`, `loop_cd_omega`,
+`loop_cd_ref` and `loop_halt_threshold`. Flint
+and Muse Glimmer score their F16 caches without `--kv-dtype` (or with `bf16`) and quantize their
+14 and 13 full-attention blocks under `int8`, `rk8v4`, `rk4v4`, `fp8`, `mxfp8`, `nvfp4`, `k8v4`,
+`rk4v4-e8`, `rk2v4-e8` or a sealed format ([Flint](https://iamwavecut.github.io/ninfer-all/docs/flint.html#kv-cache), [Muse Glimmer](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#kv-cache)); DeepSeek-V4.1 keeps BF16 and
 scores it without `--kv-dtype` or with `--kv-dtype bf16`. DeepSeek-V4.1 reads every window from
 `<｜begin▁of▁sentence｜>`, which it puts in front of a window that lacks it; the scored tokens stay
 the window's own.
@@ -51,7 +52,9 @@ each format's size and decode speed, are in [`docs/config-calculator.html`](http
 an `fp8` cache with its in-register dequant kernel (as
 `ninfer-serve --fast-prefill-kernel` prefills); `report.json` records it as `fast_prefill_kernel`.
 `--fast-prefill` scores through the lossy prompt routes it turns on (Mistral 5's integer
-products); `report.json` records it as `fast_prefill`.
+products, Muse Glimmer's int8 products); `report.json` records it as `fast_prefill`.
+`--gguf-shared-scales` scores a GGUF's products with one activation scale per 128 values;
+`report.json` records it as `gguf_shared_scales`. `--int4-w4a8` scores packed INT4 weights with INT8 activations (`int4_w4a8`).
 Use the [experimental MoE routing options](https://iamwavecut.github.io/ninfer-all/docs/options.html#experimental-moe-routing) to compare expert
 counts on the same corpus. The report's `prefill_signature` and default output path include
 the override, for example `-k16` or `-k16-token-alpha`.
@@ -62,7 +65,7 @@ The evaluator also takes the server's `--devices` (one pipeline stage per GPU, o
 GPU),
 `--invariant-attention`, its
 MoE residency options (`--expert-residency`, `--expert-cache-mib`) for native Qwen, Gemma 4, Flint,
-DeepSeek-V4.1, Inkling 2 and Qwen3.8-Flash-Next, `--expert-route-bias` (which here biases every
+DeepSeek-V4.1, Hy4-Flash, Inkling 2, Mistral 5 Nano and Qwen3.8-Flash-Next, `--expert-route-bias` (which here biases every
 scored chunk, where the CLI and server bias only decode and verification calls:
 [route bias](https://iamwavecut.github.io/ninfer-all/docs/options.html#route-bias-toward-held-experts)), its Qwen3.8-Flash-Next n-gram options (`--ngram-table`,
 `--ngram-residency`, `--ngram-io`, `--ngram-io-depth`, `--ngram-hot-profile`, `--ngram-ram-mib`,
@@ -70,7 +73,7 @@ scored chunk, where the CLI and server bias only decode and verification calls:
 too), `--kv-resident` (streamed sparse-attention KV), the [Qwen4 and Flash-Next
 pooled key format](https://iamwavecut.github.io/ninfer-all/docs/flash-memory.html#pooled-index-keys) (`--qsa-indexer-dtype`), and its
 precision options (`--prefill-cublas`, `--lm-head-q4/q6`, `--embedding-q4/q6`, `--gdn-state-fp16`,
-`--mlp-a8-decode`, `--no-prefill-a8`, `--ada-fp8`, `--iq1m-experts`), and the
+`--mlp-a8-decode`, `--no-prefill-a8`, `--ada-fp8`, `--iq1m-experts`), `--bos-expert-guard`, and the
 [adapter and control vector options](https://iamwavecut.github.io/ninfer-all/docs/adapters.html#lora-adapters-and-control-vectors) of a Qwen3.5-core
 model (`--lora`, `--lora-scaled`, `--lora-init-without-apply`, `--control-vector`,
 `--control-vector-scaled`, `--control-vector-layer-range`), scoring with every adapter at its startup
@@ -83,8 +86,9 @@ scale.
   --kv-dtype int8
 ```
 
-A window runs in calls of up to 512 tokens (256 for Gemma 4, Flint, Hy4-Flash, Inkling 2 and
-DeepSeek-V4.1), the rows one call of the output head takes. Where the model runs its prompts in
+A window runs in calls of up to 512 tokens (256 for Gemma 4, Flint, Hy4-Flash, Inkling 2,
+DeepSeek-V4.1 and Mistral 5 Nano), the rows one call of the output head takes. The Qwen3.5 core and
+Muse Glimmer run calls of up to 1,024 tokens and hand their rows to the head in pieces. Where the model runs its prompts in
 [spans](https://iamwavecut.github.io/ninfer-all/docs/flash-execution.html#execution), a window does too: each layer takes a span's calls
 one after another, so its experts in host memory or on disk cross the bus once a span, and the calls'
 widths, and with them the results, stay the same.

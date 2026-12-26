@@ -3,6 +3,7 @@
 #include "artifact/binder.h"
 #include "core/qtype.h"
 #include "models/expert_pinning.h"
+#include "models/proposal_rows.h"
 #include "models/qwen3_5/config.h"
 #include "models/qwen3_5/expert_sources.h"
 #include "models/qwen3_5/frontend/resources.h"
@@ -11,6 +12,7 @@
 #include "ops/common/device_tier.h"
 
 #include <map>
+#include <set>
 #include <span>
 #include <string>
 #include <utility>
@@ -88,10 +90,11 @@ public:
                                   artifact::Residency residency = artifact::Residency::Device);
 
     // Binds `piece` of a parameter as a device weight of its own on `rank`, named `name@rank`
-    // or `label`. The stored objects behind the parameter get no device demand from this.
+    // or `label`. Without a rank, place() names it later and the weight keeps the parameter's name.
+    // The stored objects behind the parameter get no device demand from this.
     [[nodiscard]] WeightId piece(const std::string& name, const artifact::Shape& shape,
                                  const std::vector<std::string>& inputs,
-                                 std::optional<QType> exact_format, std::size_t rank,
+                                 std::optional<QType> exact_format, std::optional<std::size_t> rank,
                                  const ParameterPiece& piece, const std::string& label = {});
 
     // A parameter that joint_piece binds on a rank.
@@ -109,8 +112,8 @@ public:
     [[nodiscard]] std::vector<WeightId> joint_piece(std::span<const JointPart> parts,
                                                     std::size_t rank);
     // The same for a piece of each parameter, in one device selection: rows [begin, end) of each
-    // part's own rows (a row cut, one range), or the columns of `piece.ranges` of every part (a
-    // column cut). Each view takes the piece's shape; a column cut refuses a rotated or gathered
+    // part's own rows (a row cut: one range for every part, or one range per part), or the columns
+    // of `piece.ranges` of every part (a column cut). Each view takes the piece's shape; a column cut refuses a rotated or gathered
     // input, whose columns a piece would have to carry. The parts lie in the object in order.
     [[nodiscard]] std::vector<WeightId> joint_piece(std::span<const JointPart> parts,
                                                     std::size_t rank, const ParameterPiece& piece);
@@ -136,6 +139,12 @@ public:
 
     [[nodiscard]] WeightUseId use(WeightId id, std::string_view input) const;
 
+    // The input basis that `name`'s Use of `input` brings, `width` values wide; none where it brings
+    // no RPBH tables. For a matrix that no parameter() or piece() binds, such as routed experts
+    // that are streamed.
+    [[nodiscard]] std::optional<RpbhUse> input_basis(const std::string& name,
+                                                     const std::string& input, std::uint64_t width);
+
     // Requests that every stored object behind a parameter be materialized in `target` instead
     // (see artifact/transcode.h). Returns false, leaving the objects alone, when they already
     // store `target`; throws std::invalid_argument when they are not transcodable Q8.
@@ -159,11 +168,18 @@ private:
                   const std::vector<std::string>& inputs, bool whole_gathers = true,
                   bool whole_signs = true);
     // One device weight per distinct sign binding, however many Uses name it.
+    // The transform block of a stored sign vector (hadamard_block).
+    [[nodiscard]] std::uint64_t signs_block(const artifact::Binding& signs) const;
     WeightId hadamard_signs(const artifact::Binding& binding, std::uint64_t width,
                             const std::string& use);
     // One device weight per distinct input-gather binding, the same way.
     WeightId input_columns(const artifact::Binding& binding, std::uint64_t width,
                            const std::string& use);
+    // One device weight per distinct table of STQ input bases, the same way.
+    WeightId rpbh_table(const artifact::Binding& binding, QType format, const std::string& use);
+    // The input basis that the `rpbh_*` and `activation_*` auxiliaries of an STQ matrix's Use hold,
+    // checked against the input's `width`.
+    RpbhUse rpbh(const artifact::Use& stored, std::uint64_t width, const std::string& use);
     // A tensor-parallel piece's gather: the entries of `gather` at the stored `columns`, less
     // `base`, on `rank`.
     WeightId gather_piece(const artifact::Binding& gather,
@@ -173,6 +189,10 @@ private:
     std::map<std::string, WeightId, std::less<>> parameters_;
     std::map<std::string, WeightId, std::less<>> signs_;
     std::map<std::string, WeightId, std::less<>> columns_;
+    // The tables of the RPBH input bases by object and format, and the pairs of permutation and
+    // signs whose values were checked.
+    std::map<std::pair<std::string, QType>, WeightId> tables_;
+    std::set<std::pair<std::size_t, std::size_t>> checked_rotations_;
     std::map<std::string, WeightId, std::less<>> gather_pieces_;
     PolicyTally tally_;
 };
@@ -230,9 +250,14 @@ bind_attention_shares(Bindings& bindings, const TextConfig& config, const std::s
                                       const std::string& component);
 void bind_dflash2(Bindings& bindings, DraftWeights& weights, const DraftConfig& config,
                   const TextConfig& target);
-[[nodiscard]] ProposalWeights bind_proposal(Bindings& bindings, const artifact::Proposal& proposal,
-                                            const TextConfig& target, const LoadOptions& options,
-                                            std::uint32_t public_tokens);
+// The proposal head the drafts project through: the stored one, or, given the text head `head`,
+// that head's rows when the stored proposal is a copy of them (`check` reads which rows) and
+// neither tensor parallelism nor a load-time transcode of the head (--lm-head-q4/q6) applies.
+[[nodiscard]] ProposalWeights bind_proposal(
+    Bindings& bindings, const artifact::Proposal& proposal, const TextConfig& target,
+    const LoadOptions& options, std::uint32_t public_tokens,
+    std::optional<WeightId> head = std::nullopt,
+    models::ProposalRowCheck check = models::ProposalRowCheck::Sampled);
 // --lm-head-q4/q6, --embedding-q4/q6 and --mtp-experts-q4: validate the combination and request
 // the load-time transcodes on the selected parameters.
 void apply_storage_trades(Bindings& bindings, const Config& config, const ModelWeights& weights,

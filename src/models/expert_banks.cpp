@@ -4,16 +4,21 @@
 
 #include <stdexcept>
 #include <utility>
+#include <vector>
 
 namespace ninfer::models {
 namespace {
 
 // Zero bytes after a GGUF or BF16 expert whose rows are not whole 256-value steps: the matrix
-// kernels read past the last row's end (gguf_project, moe_matrix_product). The MXFP8 products read
-// no byte past a row.
+// kernels read past the last row's end (gguf_project, moe_matrix_product). The MXFP8, STQ and TCQ
+// products read no byte past a row.
 constexpr std::uint64_t kRowTail = 512;
 
-struct StoredBank {
+// Formats of which each expert may take its own.
+bool own_format(QType format) { return is_stq(format) || is_tcq(format); }
+
+// Where an expert's rows of one bank lie.
+struct StoredRows {
     artifact::ObjectHandle object;
     QType format{};
     std::uint64_t first_row = 0, row_bytes = 0;
@@ -37,7 +42,7 @@ StoredBank stored_bank(const artifact::Reader& reader,
         throw artifact::ArtifactError(reference.name + ": experts must be stored GGUF block" +
                                       (mxfp8_rows ? ", BF16 or MXFP8 rows" : " or BF16 rows"));
     }
-    StoredBank out{part.object, geometry.format, part.begin / k};
+    StoredRows out{part.object, geometry.format, part.begin / k};
     if (bf16) {
         out.row_bytes = k * 2;
     } else if (mxfp8) {
@@ -50,6 +55,16 @@ StoredBank stored_bank(const artifact::Reader& reader,
         out.row_bytes       = k;
         out.scale_offset    = geometry.scale_offset;
         out.scale_row_bytes = k / 32;
+    } else if (stq || tcq) {
+        // Sixteen STQ rows' tiles are one run, of which each row counts for a sixteenth.
+        if (stq && (geometry.layout != QuantLayout::TrellisTiles ||
+                    out.first_row % kTrellisTileRows != 0)) {
+            throw artifact::ArtifactError(reference.name +
+                                          ": STQ experts need whole 16-row trellis tiles");
+        }
+        out.row_bytes       = geometry.code_bytes_per_row;
+        out.scale_offset    = geometry.scale_offset;
+        out.scale_row_bytes = 2;
     } else {
         const auto block = gguf_block_shape(geometry.format);
         if (k % block.elements) {
@@ -65,6 +80,39 @@ StoredBank stored_bank(const artifact::Reader& reader,
         }
     }
     reader.validate_object(part.object);
+    return out;
+}
+
+// Every expert's rows of a bank: one stored region, or, of STQ and TCQ experts, whose widths may
+// differ, a region for each run of experts that lie together.
+std::vector<StoredRows> stored_bank(const artifact::Reader& reader,
+                                    const artifact::ParameterReference& reference,
+                                    std::uint64_t rows, std::uint64_t k,
+                                    const ExpertBankShape& shape, bool takes_tiles = false) {
+    std::vector<StoredRows> out;
+    out.reserve(shape.experts);
+    for (const auto& part : reference.binding.parts) {
+        StoredRows at = stored_rows(reader, reference, part, rows, k, shape, takes_tiles);
+        if (reference.binding.parts.size() != 1 && !own_format(at.format)) {
+            throw artifact::ArtifactError(reference.name +
+                                          ": expert bank must be one stored region");
+        }
+        for (auto left = (part.end - part.begin) / (rows * k); left > 0; --left) {
+            out.push_back(at);
+            at.first_row += rows;
+        }
+    }
+    if (out.size() != shape.experts) {
+        throw artifact::ArtifactError(reference.name + ": expert bank holds " +
+                                      std::to_string(out.size()) + " experts, not " +
+                                      std::to_string(shape.experts));
+    }
+    return out;
+}
+
+std::vector<QType> formats(const std::vector<StoredRows>& bank) {
+    std::vector<QType> out;
+    for (const StoredRows& rows : bank) { out.push_back(rows.format); }
     return out;
 }
 
@@ -132,16 +180,41 @@ StoredExpertBanks::StoredExpertBanks(const artifact::Reader& reader,
             throw artifact::ArtifactError(gate_up_reference.name +
                                           ": a layer's expert banks are both MXFP8 or neither");
         }
-        const auto rows = [](const StoredBank& bank, std::uint64_t expert, std::uint64_t count) {
-            return artifact::PinnedPiece{bank.object,
-                                         (bank.first_row + expert * count) * bank.row_bytes,
-                                         count * bank.row_bytes};
+        const auto& gate_up_reference    = references.front();
+        const auto& down_reference       = references.back();
+        const std::uint64_t gate_up_rows = split ? shape.width : shape.width + width_;
+        const auto gate_ups =
+            stored_bank(reader, gate_up_reference, gate_up_rows, shape.input, shape);
+        const auto ups = split ? stored_bank(reader, references[1], shape.width, shape.input, shape)
+                               : gate_ups;
+        const auto downs = stored_bank(reader, down_reference, down_rows, shape.width, shape,
+                                       shape.down_tiles);
+        const StoredRows &gate_up = gate_ups.front(), &up = ups.front(), &down = downs.front();
+        const bool apart = gate_up.scale_row_bytes != 0; // MXFP8, STQ or TCQ
+        if (split && (apart || up.scale_row_bytes != 0)) {
+            throw artifact::ArtifactError(
+                gate_up_reference.name +
+                ": MXFP8, STQ and TCQ experts keep gate and up rows in one bank");
+        }
+        if (apart != (down.scale_row_bytes != 0) || is_stq(gate_up.format) != is_stq(down.format) ||
+            is_tcq(gate_up.format) != is_tcq(down.format)) {
+            throw artifact::ArtifactError(
+                gate_up_reference.name +
+                ": a layer's expert banks are both MXFP8, both STQ, both TCQ or none of them");
+        }
+        if (is_stq(gate_up.format) &&
+            (gate_up_rows % kTrellisTileRows != 0 || down_rows % kTrellisTileRows != 0)) {
+            throw artifact::ArtifactError(gate_up_reference.name +
+                                          ": an STQ expert is whole 16-row trellis tiles");
+        }
+        const auto rows = [](const StoredRows& at, std::uint64_t count) {
+            return artifact::PinnedPiece{at.object, at.first_row * at.row_bytes,
+                                         count * at.row_bytes};
         };
-        const auto scales = [](const StoredBank& bank, std::uint64_t expert, std::uint64_t count) {
-            return artifact::PinnedPiece{
-                bank.object,
-                bank.scale_offset + (bank.first_row + expert * count) * bank.scale_row_bytes,
-                count * bank.scale_row_bytes};
+        const auto scales = [](const StoredRows& at, std::uint64_t count) {
+            return artifact::PinnedPiece{at.object,
+                                         at.scale_offset + at.first_row * at.scale_row_bytes,
+                                         count * at.scale_row_bytes};
         };
         auto& experts = pieces_.emplace_back();
         for (std::uint64_t e = 0; e < shape.experts; ++e) {
@@ -170,11 +243,12 @@ StoredExpertBanks::resolve(const artifact::Reader& reader,
                            const artifact::MaterializedArtifact& backing) && {
     for (std::size_t layer = 0; layer < banks_.size(); ++layer) {
         ExpertBanks& bank = banks_[layer];
-        const bool mxfp8  = bank.gate_up_type == QType::MXFP8;
+        // Scales that lie apart from their codes.
+        const bool apart = bank.gate_up_type == QType::MXFP8 || own_format(bank.gate_up_type);
         for (const ExpertPieces& expert : pieces_[layer]) {
             auto& blobs = bank.delivery.experts.emplace_back();
             for (const auto& piece : expert) {
-                blobs.push_back(stored_expert_blob(reader, backing, piece, mxfp8 ? 0 : kRowTail));
+                blobs.push_back(stored_expert_blob(reader, backing, piece, apart ? 0 : kRowTail));
             }
         }
         // The executors' expert tables: gate rows, up rows, the [gate; up] parent (split banks: the

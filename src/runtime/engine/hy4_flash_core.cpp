@@ -17,6 +17,7 @@
 #include "ninfer/ops/readout_logprobs.h"
 #include "ninfer/ops/sampling.h"
 #include "ninfer/ops/speculative_round.h"
+#include "runtime/contract/draft_round.h"
 #include "runtime/contract/mtp_adaptive.h"
 #include "runtime/contract/execution.h"
 #include "runtime/contract/grammar_masks.h"
@@ -26,15 +27,18 @@
 #include "runtime/engine/context_image_store.h"
 #include "runtime/engine/session_slots.h"
 #include "runtime/engine/diagnostics.h"
+#include "runtime/engine/numerical_failure.h"
 #include "runtime/engine/worker_fault.h"
 #include "runtime/engine/worker_recovery.h"
 #include "runtime/engine/effective_thinking_budget.h"
 #include "runtime/engine/generation_budget.h"
 #include "runtime/engine/host_memory.h"
+#include "runtime/engine/kv_page_pool.h"
 #include "runtime/engine/pinned_block.h"
 #include "runtime/engine/score_window.h"
 #include "runtime/engine/cuda_graph_mode.h"
 #include "runtime/engine/model_instance.h"
+#include "runtime/engine/prompt_scores.h"
 #include "runtime/engine/weight_values.h"
 #include "text/structured_output.h"
 
@@ -114,7 +118,7 @@ ConstructedHy4Flash construct_hy4_flash(const EngineOptions& options, DeviceCont
     // A context lookup's drafts a round: a verification takes at most eight rows, the anchor and
     // seven drafts; three by default, as on the other families with experts in many layers whose
     // wider default is unmeasured.
-    const std::uint32_t lookup_drafts = runtime::lookup_round_width(
+    const runtime::LookupWidths lookups = runtime::lookup_widths(
         speculative, 7, SpeculativeOptions::kNarrowLookupDraftTokens, "Hy4-Flash");
     if (speculative.draft_tokens != 0) {
         throw std::invalid_argument("Hy4-Flash has no drafter for --draft-tokens; a context "
@@ -205,20 +209,21 @@ ConstructedHy4Flash construct_hy4_flash(const EngineOptions& options, DeviceCont
                                         .experts           = options.expert_residency,
                                         .expert_host_bytes = options.hybrid_experts.host_bytes,
                                         .expert_locked_bytes = options.hybrid_experts.locked_bytes,
-                                        .expert_pinning = {hybrid.routing_profile, options.expert_cache_bytes},
+                                        .expert_pinning = models::expert_pinning(options),
                                         .load_engram       = !table.disabled,
                                         .engram_table      = table.path};
     if (options.tensor_parallel) {
         load.expert_split = options.tensor_split;
         if (load.expert_split.empty()) {
             load.expert_split = models::hy4_flash::default_expert_split(
-                reader, rank_free_bytes(device), rank_copy_bandwidth(device));
+                reader, rank_free_bytes(device), rank_copy_bandwidth(device),
+                options.first_device_reserve_bytes);
         }
         if (hot) {
             const std::vector<std::size_t> widths(text_cfg.moe_layer_count(),
                                                   std::size_t(text_cfg.num_experts));
             load.expert_counts =
-                models::placement_profile(hybrid.routing_profile, reader.artifact_id(), "hy4-flash",
+                models::placement_profile(hybrid.routing_profile, reader.base_artifact_id(), "hy4-flash",
                                           widths, reader.directory().expert_counts);
         }
     }
@@ -236,10 +241,11 @@ ConstructedHy4Flash construct_hy4_flash(const EngineOptions& options, DeviceCont
     auto instance = std::make_unique<Hy4FlashInstance>(Hy4FlashInstance{
         .model    = nullptr,
         .frontend = models::qwen3_5::make_frontend(
-            model->resources(), {.chat_template_path = options.chat_template_path,
-                                 .architecture       = models::Architecture::Hy4Flash,
-                                 .vision_enabled     = false,
-                                 .max_context        = options.max_context}),
+            model->resources(), {.chat_template_path      = options.chat_template_path,
+                                 .architecture            = models::Architecture::Hy4Flash,
+                                 .vision_enabled          = false,
+                                 .max_context             = options.max_context,
+                                 .thinking_budget_message = options.thinking_budget_message}),
         .executor = nullptr,
         .capacity = options.max_context});
     frontend_phase.complete();
@@ -249,7 +255,8 @@ ConstructedHy4Flash construct_hy4_flash(const EngineOptions& options, DeviceCont
     executor.max_context               = options.max_context;
     executor.sequences                 = std::clamp<std::uint32_t>(options.max_concurrency, 1, kMaximumConcurrency);
     executor.cuda_graphs               = resolve_cuda_graphs(options, !model->expert_banks().empty());
-    executor.draft_tokens              = lookup_drafts;
+    executor.draft_tokens              = lookups.rows;
+    executor.kv_page_budget_bytes      = std::uint64_t(options.kv_page_budget_mib) << 20;
     executor.expert_cache_bytes        = options.expert_cache_bytes;
     executor.expert_lock               = hybrid.lock_cache;
     executor.expert_dma_share          = hybrid.dma_share;
@@ -286,7 +293,7 @@ ConstructedHy4Flash construct_hy4_flash(const EngineOptions& options, DeviceCont
         const std::vector<std::size_t> widths(model->expert_banks().size(),
                                               std::size_t(model->config().num_experts));
         executor.expert_profile =
-            models::expert_profile(hybrid.routing_profile, model->info().artifact_id, "hy4-flash",
+            models::expert_profile(hybrid.routing_profile, model->info().base_artifact_id, "hy4-flash",
                                    widths, model->info().expert_counts);
     }
     executor.checkpoints = (options.context_cache.enabled || options.structured_output) &&
@@ -297,7 +304,8 @@ ConstructedHy4Flash construct_hy4_flash(const EngineOptions& options, DeviceCont
             instance->executor =
                 std::make_unique<models::hy4_flash::Executor>(*model, device, executor);
             break;
-        } catch (const models::hy4_flash::InsufficientMemory&) {
+        } catch (const DeviceMemoryExhausted&) {
+            device.activate_rank(0); // the allocation may have failed on another device
             if (chunk == 512) { throw; }
         }
     }
@@ -310,13 +318,19 @@ ConstructedHy4Flash construct_hy4_flash(const EngineOptions& options, DeviceCont
     }
     instance->free_after_weights = free_after_weights;
     instance->free_after_startup = free_bytes();
-    publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
-                       "Hy4-Flash: %u sequence(s), prompt chunks of %u tokens, F16 MLA+indexer KV "
-                       "%.0f MiB, workspace %.0f MiB, Engram %s",
-                       executor.sequences, executor.prefill_chunk,
-                       double(instance->executor->memory().kv_bytes) / 1048576.0,
-                       double(instance->executor->memory().workspace_bytes) / 1048576.0,
-                       instance->executor->engram_description().c_str());
+    const std::string spans      = instance->executor->prompt_step() > executor.prefill_chunk
+                                       ? " block by block in spans of " +
+                                             std::to_string(instance->executor->prompt_step()) +
+                                             " tokens"
+                                       : std::string();
+    publish_diagnostic(
+        options.diagnostic_observer, DiagnosticLevel::Info,
+        "Hy4-Flash: %u sequence(s), prompt chunks of %u tokens%s, F16 MLA+indexer KV "
+        "%.0f MiB, workspace %.0f MiB, Engram %s",
+        executor.sequences, executor.prefill_chunk, spans.c_str(),
+        double(instance->executor->memory().kv_bytes) / 1048576.0,
+        double(instance->executor->memory().workspace_bytes) / 1048576.0,
+        instance->executor->engram_description().c_str());
     if (model->expert_parallel()) {
         publish_diagnostic(
             options.diagnostic_observer, DiagnosticLevel::Info,
@@ -347,11 +361,11 @@ ConstructedHy4Flash construct_hy4_flash(const EngineOptions& options, DeviceCont
             executor.expert_profile ? "from --expert-profile" : "by the first requests");
     }
     instance->record_profile = hybrid.record_profile;
-    if (lookup_drafts != 0) {
+    if (lookups.copies != 0) {
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
                            "Hy4-Flash: context-lookup speculative decoding, %u-token match, up to %u "
-                           "drafts a round",
-                           speculative.lookup_ngram, lookup_drafts);
+                           "drafts a round for a copy and %u for a table's rows",
+                           speculative.lookup_ngram, lookups.copies, lookups.rows);
     }
     ConstructedHy4Flash out;
     const auto& stats              = model->storage_stats();
@@ -422,6 +436,10 @@ struct Hy4FlashCore::Request {
     GenerationResult result;
     std::string content, reasoning;
     std::vector<TokenLogprob> content_logprobs;
+    // ExecutionOptions::prompt_logprobs: the prompt tokens' records, filled step by step as
+    // the prompt runs (score_prompt).
+    bool scores_prompt = false;
+    std::vector<TokenLogprob> prompt_logprobs;
 
     std::uint32_t anchor_at = 0;
     bool reusable           = true;
@@ -472,6 +490,10 @@ struct Hy4FlashCore::Request {
     PrefixReusePath reuse_path = PrefixReusePath::Root;
     std::uint32_t prefilled    = 0;
     runtime::LookupIndex lookup_index;
+    // How well its copies survive in the rounds it shares, and how many of the last round's were
+    // expected to.
+    runtime::DraftYield lookup_yield;
+    float predicted_drafts     = 0.0F;
     bool decoding              = false;
     bool penalties             = false;
     bool post_thinking         = false;
@@ -544,6 +566,7 @@ struct Hy4FlashCore::Impl {
     const bool reuse_prefixes;
     const std::uint32_t drafts;       // drafts a round; 0 without speculation
     const std::uint32_t lookup_ngram; // --lookup-ngram: tokens a context lookup matches; 0 is off
+    const std::uint32_t copy_drafts;  // a copy's drafts a round; a table's rows take `drafts`
     const DiagnosticObserver diagnostics;
 
     mutable std::mutex queue_mutex;
@@ -556,6 +579,10 @@ struct Hy4FlashCore::Impl {
 
     // Whether a step of that many requests, all drafting, runs a round or a plain step.
     runtime::BatchSpeculationGate batch_gate;
+    // The copies each of several requests verifies in a round they share, of kSharedRows rows in
+    // all at most: more route to too many experts.
+    static constexpr std::uint32_t kSharedRows = 8;
+    runtime::SharedRoundPlanner shared_plan;
     mutable std::mutex stats_mutex;
     RuntimeStats stats;
 
@@ -606,6 +633,8 @@ struct Hy4FlashCore::Impl {
     DeviceBuffer readout_ids, readout_values;
     std::unique_ptr<PinnedHostBuffer> host_readout;
     std::unique_ptr<PinnedHostBuffer> host_mask, host_sample, host_logprobs;
+    // EngineOptions::prompt_logprobs: a scored prompt's steps, a column per token.
+    std::optional<runtime::PromptScores> prompt_scores;
     std::unique_ptr<WorkspaceArena> sample_workspace;
     // A speculative round's acceptance, a row per verified sequence: its drafts, the verification's
     // greedy targets, the live draft count and the tokens fed before the round, and the licensed
@@ -625,12 +654,15 @@ struct Hy4FlashCore::Impl {
           structured_output(options.structured_output),
           reuse_prefixes(i.executor->options().checkpoints), drafts(i.executor->draft_tokens()),
           lookup_ngram(options.speculative.lookup_ngram),
+          copy_drafts(runtime::copy_drafts(options.speculative, drafts,
+                                           SpeculativeOptions::kNarrowLookupDraftTokens)),
           diagnostics(options.diagnostic_observer),
           slots(i.executor->options().sequences),
           decode_rounds_per_prefill(
               options.decode_rounds_per_prefill != 0
                   ? options.decode_rounds_per_prefill
                   : std::max<std::uint32_t>(1, i.executor->options().prefill_chunk / 64)) {
+        shared_plan.limit(kSharedRows);
         if (reuse_prefixes) {
             // The host tier's budget, sized here once the weights are loaded when it is
             // automatic, and pinned now in whole pages.
@@ -643,7 +675,7 @@ struct Hy4FlashCore::Impl {
                 "hy4-flash", i.model->info().artifact_id, kv_cache, executor->image_bytes(0),
                 executor->image_bytes(1), std::string(), cache.host_cache_sharing.value());
             store.configure(
-                context_image_store_options(cache, budget, budget, profile, device,
+                context_image_store_options(cache, budget, budget, profile, device, diagnostics,
                                             [executor](std::uint32_t position) {
                                                 return executor->image_stable_bytes(position);
                                             }),
@@ -696,6 +728,11 @@ struct Hy4FlashCore::Impl {
         const std::int32_t enabled = 1;
         CUDA_CHECK(ninfer::copy_and_wait(logprob_flag.p, &enabled, sizeof(enabled),
                                          cudaMemcpyHostToDevice));
+        if (options.prompt_logprobs) {
+            prompt_scores.emplace(std::min(models::hy4_flash::Executor::kMaxLogitRows,
+                                           i.executor->options().prefill_chunk),
+                                  static_cast<std::int32_t>(domain));
+        }
         bf16_neg_mask = DeviceBuffer(sizeof(std::uint16_t));
         const std::uint16_t kBf16NegLarge = 0xC600U;
         CUDA_CHECK(ninfer::copy_and_wait(bf16_neg_mask.p, &kBf16NegLarge, sizeof(kBf16NegLarge),
@@ -994,13 +1031,15 @@ struct Hy4FlashCore::Impl {
             ++(slot.request->decoding ? decoding : prefilling);
         }
         const std::uint64_t kv_tokens = device_kv_tokens(*this);
+        const std::uint32_t kv_pages  = device_kv_pages(*this);
         std::lock_guard lock(queue_mutex);
         std::lock_guard stats_lock(stats_mutex);
         stats.waiting_requests      = static_cast<std::uint32_t>(pending.size());
         stats.running_requests      = running;
         stats.prefilling_requests   = prefilling;
         stats.decode_ready_requests = decoding;
-        stats.device_kv_occupied_tokens = kv_tokens;
+        stats.device_kv_occupied_tokens     = kv_tokens;
+        stats.device_main_kv_occupied_pages = kv_pages;
     }
 
     // Drops every stored image of a prefix of the request's prompt.
@@ -1034,17 +1073,13 @@ struct Hy4FlashCore::Impl {
     // its prompt wrong or resumed from a wrong prefix, and no later logits have vouched for the
     // images it stored on the way: every stored prefix of its prompt goes, so the same prompt
     // computes again. Later the prompt's logits were finite, and its images stay.
-    [[noreturn]] void throw_numerical_failure(const Request& r) {
-        const std::string where =
-            r.generated.empty() ? std::string("at the end of the prompt")
-                                : "after " + std::to_string(r.generated.size()) + " generated tokens";
+    [[noreturn]] void throw_numerical_failure(const Request& r, TokenId token) {
         if (r.generated.empty()) { drop_stored_prefixes(r); }
-        publish_diagnostic(diagnostics, DiagnosticLevel::Error,
-                           "request %llu: non-finite logits or a token outside the vocabulary %s - "
-                           "ending the request",
-                           static_cast<unsigned long long>(r.id), where.c_str());
-        throw RequestError(RequestErrorKind::NumericalFailure,
-                           "the model produced non-finite logits " + where);
+        const auto index = r.branch_results.size();
+        const bool reading = r.branches && index < r.branches->size();
+        const auto prompt = r.prompt_tokens.size() + (reading ? (*r.branches)[index].tokens.size() : 0);
+        fail_sample(diagnostics, r.id, token == ops::kSamplerNonFiniteToken, r.generated.size(),
+                    numerical_prompt_context(prompt, r.reused, r.reuse_path, reading ? index + 1 : 0));
     }
 
     void fail(const std::shared_ptr<Request>& request, std::exception_ptr error) {
@@ -1052,6 +1087,7 @@ struct Hy4FlashCore::Impl {
         Slot& slot = slots.at(request->slot);
         if (slot.request == request) {
             slot.request = nullptr;
+            if (instance.executor->paged_kv()) { instance.executor->reset(request->slot); }
             slot.fed.clear();
             slot.anchor.clear();
         }
@@ -1240,7 +1276,20 @@ struct Hy4FlashCore::Impl {
     // store no longer holds it. Hy4-Flash reads no media.
     bool resume_stored(std::uint32_t s, const std::vector<TokenId>& tokens,
                        const std::vector<ContextMediaMark>& media) {
-        if (!media.empty() || !restore_stored(s, tokens)) { return false; }
+        if (!media.empty()) { return false; }
+        auto& executor = *instance.executor;
+        if (executor.paged_kv()) {
+            const auto n = static_cast<std::uint32_t>(tokens.size());
+            if (!runtime::kv_pages_fit(executor, slots, s, n)) {
+                throw std::invalid_argument("the KV page pool has no room for the session beside "
+                                            "the running requests");
+            }
+            runtime::grant_kv_pages(executor, slots, s, n, [&](std::uint32_t i) { release(i); });
+        }
+        if (!restore_stored(s, tokens)) { return false; }
+        if (executor.paged_kv()) {
+            executor.trim_pages(s, static_cast<std::uint32_t>(tokens.size()));
+        }
         Slot& slot = slots[s];
         slot.fed   = tokens;
         slot.anchor.clear();
@@ -1252,6 +1301,19 @@ struct Hy4FlashCore::Impl {
     void clear_session(std::uint32_t s) {
         instance.executor->reset(s);
         forget(slots[s]);
+    }
+
+    // Idle sequence `s` gives its KV pages back, what it holds going to the store first.
+    void release(std::uint32_t s) {
+        if (reuse_prefixes) { retire(s); }
+        clear_session(s);
+    }
+
+    // The positions request `r` can write (runtime/engine/kv_page_pool.h).
+    [[nodiscard]] std::uint32_t grant(const Request& r) const {
+        return runtime::kv_page_grant(static_cast<std::uint32_t>(r.prompt_tokens.size()),
+                                      r.options.execution.requested_output_tokens, max_context,
+                                      instance.executor->options().draft_tokens);
     }
 
     static void forget(Slot& slot) {
@@ -1295,6 +1357,11 @@ struct Hy4FlashCore::Impl {
                     }
                 }
                 if (!best) { return moved; }
+                if (instance.executor->paged_kv() && Clock::now() <= pending.front()->deadline &&
+                    !runtime::kv_pages_fit(*instance.executor, slots, *best,
+                                           grant(*pending.front()))) {
+                    return moved;
+                }
                 request = std::move(pending.front());
                 pending.pop_front();
                 moved = true;
@@ -1322,6 +1389,10 @@ struct Hy4FlashCore::Impl {
             throw RequestError(RequestErrorKind::ContextLengthExceeded,
                                "prepared prompt exceeds Engine max_context");
         }
+        if (executor.paged_kv()) {
+            runtime::grant_kv_pages(executor, slots, s, grant(r),
+                                    [&](std::uint32_t i) { release(i); });
+        }
         r.admitted           = Clock::now();
         // Resume from the sequence's live state when the prompt continues it, else from its
         // checkpoint at the end of its last prompt when the prompt continues that, else from the
@@ -1346,9 +1417,17 @@ struct Hy4FlashCore::Impl {
             } else if (from_store > std::max(live, anchored)) {
                 std::vector<TokenId> tokens = store.images()[image].tokens;
                 const PrefixReusePath path  = store.images()[image].path;
+                // What the sequence held is saved only where the chosen image stays; the save may
+                // move it: restore_stored finds it again.
+                const auto guard = store.protect(image);
                 retire(s);
-                // Retiring may have dropped or moved the image: restore_stored finds it again.
-                if (restore_stored(s, tokens)) {
+                bool restored = false;
+                try {
+                    restored = restore_stored(s, tokens);
+                } catch (const RequestError&) {
+                    forget(slot);
+                } // the prompt computes from its start
+                if (restored) {
                     slot.fed = std::move(tokens);
                     slot.anchor.clear();
                     reused       = from_store;
@@ -1370,10 +1449,13 @@ struct Hy4FlashCore::Impl {
         }
         if (reused == 0) {
             if (reuse_prefixes) { retire(s); }
-            executor.reset(s);
+            executor.reset(s, /*keep_pages=*/executor.paged_kv());
             slot.fed.clear();
             slot.anchor.clear();
         }
+        // retire() and restore_stored() have read the former prefix: what the grant does not
+        // cover goes back.
+        if (executor.paged_kv()) { executor.trim_pages(s, grant(r)); }
         slot.request    = request;
         slot.last_used  = ++use_clock;
         slot.disposable = r.disposable;
@@ -1451,6 +1533,8 @@ struct Hy4FlashCore::Impl {
             return static_cast<std::uint32_t>(
                 std::min<std::size_t>(left, instance.executor->options().prefill_chunk));
         }
+        // A scored prompt keeps no state on the way, and each of its steps' columns is a record.
+        if (r.scores_prompt) { return std::min(prompt_scores->columns(), prompt_n - r.prefilled); }
         std::uint32_t until = r.prefilled < r.anchor_at ? r.anchor_at : prompt_n;
         for (const std::uint32_t frontier : r.shared_at) {
             if (frontier > r.prefilled) {
@@ -1631,7 +1715,8 @@ struct Hy4FlashCore::Impl {
             if (token < 0 || std::uint32_t(token) >= domain) {
                 // Non-finite logits (the sampler's marker) or an id outside the vocabulary: the
                 // row's request ends where it takes the token (throw_numerical_failure).
-                out[b] = ops::kSamplerNonFiniteToken;
+                // Keep invalid IDs distinct from the sampler's non-finite marker.
+                out[b] = token == ops::kSamplerNonFiniteToken ? token : kInvalidSampleId;
                 continue;
             }
             out[b] = token;
@@ -1674,7 +1759,7 @@ struct Hy4FlashCore::Impl {
     // --expert-profile-out: every route since warm-up, rewritten at each request boundary.
     void save_expert_profile() {
         if (instance.record_profile.empty()) { return; }
-        models::write_expert_profile(instance.record_profile, instance.model->info().artifact_id,
+        models::write_expert_profile(instance.record_profile, instance.model->info().base_artifact_id,
                                      instance.executor->expert_totals());
     }
 
@@ -1690,6 +1775,7 @@ struct Hy4FlashCore::Impl {
             result.reasoning        = std::move(r.reasoning);
             result.content_logprobs = std::move(r.content_logprobs);
         }
+        result.prompt_logprobs = std::move(r.prompt_logprobs);
         const auto now = Clock::now();
         if (r.first_token == Clock::time_point{}) { r.first_token = r.last_token = now; }
         if (r.prefill_end == Clock::time_point{}) { r.prefill_end = now; }
@@ -1716,6 +1802,10 @@ struct Hy4FlashCore::Impl {
         result.timings.total_seconds = r.prepare_seconds + seconds(r.submitted, now);
         Slot& held = slots.at(r.slot);
         if (reuse_prefixes && !r.reusable) { forget(held); }
+        if (instance.executor->paged_kv()) {
+            instance.executor->trim_pages(
+                r.slot, static_cast<std::uint32_t>(std::max(held.fed.size(), held.anchor.size())));
+        }
         held.request = nullptr;
         // The session the sequence keeps, which /slots lists under this slot.
         if (!held.fed.empty()) {
@@ -1799,18 +1889,55 @@ struct Hy4FlashCore::Impl {
         if (r.branches && r.prefilled + n == prompt_n && n < executor.options().prefill_chunk) {
             next_branches(r, executor.options().prefill_chunk - n, branch_tokens, lengths);
         }
+        if (r.scores_prompt) {
+            // Every token of a scored prompt's step leaves its logits; the last one's at the
+            // prompt's end draw the first token as an ordinary prompt's single column does.
+            executor.forward(r.slot, chunk, n);
+            NINFER_CUDA_STAGE("prefill");
+            score_prompt(r, n);
+            end_prefill(request, n, n - 1, n);
+            return;
+        }
         if (lengths.empty()) {
             // A chunk before the prompt's end leaves no logits: its last block only writes its
             // keys and values.
             executor.forward(r.slot, chunk, r.prefilled + n < prompt_n ? 0U : 1U);
+            NINFER_CUDA_STAGE("prefill");
         } else {
             executor.forward_prompt_branches(r.slot, chunk, branch_tokens, lengths);
         }
         end_prefill(request, n, 0, 1, lengths);
     }
 
-    // A prompt without branches, whose step may share a pass with other prompts'.
-    [[nodiscard]] static bool plain_prompt(const Request& r) { return !r.branches; }
+    // The records of the prompt tokens that the `n` logits columns of a scored prompt's step
+    // predict, before end_prefill() counts the step: column j predicts token r.prefilled + j + 1
+    // (PromptScores). The last column of the prompt's last step predicts the first generated
+    // token, which finish_prompt() draws.
+    void score_prompt(Request& r, std::uint32_t n) {
+        auto& executor             = *instance.executor;
+        const std::size_t prompt_n = r.prompt_tokens.size();
+        std::vector<runtime::RawTokenLogprob> raw;
+        if (r.prefilled == 0) {
+            r.prompt_logprobs.reserve(prompt_n);
+            raw.push_back(runtime::PromptScores::first(r.prompt_tokens.front()));
+        }
+        if (const std::size_t scored = std::min<std::size_t>(n, prompt_n - r.prefilled - 1)) {
+            prompt_scores->read(executor.logits(n),
+                                std::span<const TokenId>(r.prompt_tokens)
+                                    .subspan(r.prefilled + 1, scored),
+                                executor.head_stream(), raw);
+            executor.check_experts();
+        }
+        for (const runtime::RawTokenLogprob& record : raw) {
+            r.prompt_logprobs.push_back(instance.frontend.token_logprob(record));
+        }
+    }
+
+    // A prompt without branches, whose step may share a pass with other prompts'. A scored prompt
+    // runs alone: its steps keep a column per token.
+    [[nodiscard]] static bool plain_prompt(const Request& r) {
+        return !r.branches && !r.scores_prompt;
+    }
 
     // A prompt step of `lead` that also takes the steps of other plain prompts that are prefilling,
     // in prefills_before order, while they fit one prompt chunk (Executor::forward_pieces): their
@@ -1821,7 +1948,7 @@ struct Hy4FlashCore::Impl {
     // prompt that could start from the prefix a packed prompt is about to store waits for it.
     void shared_prefill_step(const std::shared_ptr<Request>& lead) {
         auto& executor = *instance.executor;
-        if (!executor.shares_prompt_passes() || !plain_prompt(*lead)) {
+        if (!plain_prompt(*lead)) {
             prefill_step(lead);
             return;
         }
@@ -2011,6 +2138,7 @@ struct Hy4FlashCore::Impl {
         const std::uint32_t n = prefill_step_tokens(r);
         const auto chunk      = std::span<const TokenId>(branch.tokens).subspan(r.branch_fed, n);
         executor.forward(r.slot, chunk, r.branch_fed + n < branch.tokens.size() ? 0U : 1U);
+        NINFER_CUDA_STAGE("prefill");
         slot.fed.insert(slot.fed.end(), chunk.begin(), chunk.end());
         r.branch_fed += n;
         r.progress = Clock::now();
@@ -2021,6 +2149,7 @@ struct Hy4FlashCore::Impl {
         runtime::RawTokenLogprob record;
         sample(std::span(&row, 1), ops::kSamplePurposePrefill, std::span(&token, 1),
                std::span(&record, 1));
+        if (token < 0) { throw_numerical_failure(r, token); }
         if (r.branch_results.empty()) {
             r.branch_token  = token;
             r.branch_record = record;
@@ -2086,7 +2215,7 @@ struct Hy4FlashCore::Impl {
                 logits.slice(1, static_cast<std::int32_t>(at), static_cast<std::int32_t>(n));
             sample(rows, ops::kSamplePurposePrefill, sampled, records, &source);
             for (std::size_t k = 0; k < n; ++k) {
-                if (sampled[k] < 0) { throw_numerical_failure(r); }
+                if (sampled[k] < 0) { throw_numerical_failure(r, sampled[k]); }
                 if (r.branch_results.empty()) {
                     r.branch_token  = sampled[k];
                     r.branch_record = records[k];
@@ -2126,6 +2255,11 @@ struct Hy4FlashCore::Impl {
         r.prefill_end = Clock::now();
         count_prefill(r, prompt_n - r.reused, r.prefill_end);
         const auto& exec = r.options.execution;
+        if (exec.requested_output_tokens == 0) {
+            // A scored prompt asked for nothing more (ExecutionOptions::prompt_logprobs).
+            finish(request, FinishReason::OutputLimit);
+            return;
+        }
         const std::uint32_t capacity =
             effective_output_capacity(exec.requested_output_tokens, max_context, prompt_n);
         r.budget.emplace(capacity, exec.requested_output_tokens <= capacity
@@ -2185,7 +2319,7 @@ struct Hy4FlashCore::Impl {
     // finishes the request or queues what its next decode step feeds.
     void accept(const std::shared_ptr<Request>& request, TokenId token,
                 const runtime::RawTokenLogprob* logprob, const Draws& draws) {
-        if (token < 0) { throw_numerical_failure(*request); }
+        if (token < 0) { throw_numerical_failure(*request, token); }
         (void)accept(request, std::span<const TokenId>(&token, 1),
                      logprob != nullptr ? std::span<const runtime::RawTokenLogprob>(logprob, 1)
                                         : std::span<const runtime::RawTokenLogprob>{},
@@ -2381,12 +2515,27 @@ struct Hy4FlashCore::Impl {
                !(r.options.execution.post_thinking_sampling && !r.post_thinking);
     }
 
-    // The drafts a round takes while `decoding` requests decode at once. Each verified row routes to
-    // its own experts, so the rows a round adds cost more as requests join; Gemma 4's measurement of
-    // this on an RTX 3090 (two requests gain with one draft each and lose with three, four lose with
-    // one) sets the same bounds here.
-    [[nodiscard]] std::uint32_t round_drafts(std::size_t decoding) const noexcept {
-        return decoding == 1 ? drafts : decoding <= 3 ? 1U : 0U;
+    // Cuts the copies of the requests that share a round to those worth their rows.
+    void plan_shared_round(const std::vector<std::shared_ptr<Request>>& batch,
+                           std::vector<std::vector<TokenId>>& proposals) {
+        std::vector<runtime::SharedRoundPlanner::Row> rows;
+        for (std::size_t j = 0; j < batch.size(); ++j) {
+            const Request& r = *batch[j];
+            // The correction takes a token of the output budget as well.
+            rows.push_back(
+                {.yield  = r.lookup_yield.copy_yield(),
+                 .copied = static_cast<std::uint32_t>(std::min<std::uint64_t>(
+                     proposals[j].size(),
+                     r.output.model_token_budget_remaining(r.budget->remaining()) - 1))});
+        }
+        std::vector<std::uint32_t> extents(rows.size());
+        shared_plan.plan(rows, 0, extents);
+        for (std::size_t j = 0; j < rows.size(); ++j) {
+            if (extents[j] == 0 && rows[j].copied != 0) { batch[j]->lookup_yield.leave_out(); }
+            proposals[j].resize(extents[j]);
+            rows[j].yield              = 1.0F;
+            batch[j]->predicted_drafts = rows[j].expected(extents[j]);
+        }
     }
 
     // Context lookup (--lookup-ngram N): when the request's last N tokens, its anchor last, appeared
@@ -2396,7 +2545,8 @@ struct Hy4FlashCore::Impl {
         std::vector<TokenId>& ledger = slots[r.slot].fed;
         ledger.push_back(r.feed.front());
         const std::uint32_t found = runtime::lookup_draft(
-            ledger, lookup_ngram, steps, out, slots[r.slot].lookup_cursor, &r.lookup_index);
+            ledger, lookup_ngram, std::min(steps, copy_drafts), out, slots[r.slot].lookup_cursor,
+            &r.lookup_index, {&instance.frontend.digit_tokens(), steps});
         ledger.pop_back();
         return found;
     }
@@ -2412,7 +2562,17 @@ struct Hy4FlashCore::Impl {
         for (const Slot& slot : slots) {
             if (slot.request && slot.request->decoding) { ++decoding; }
         }
-        const std::uint32_t steps = round_drafts(decoding);
+        // Several requests share the rows of a round as its plan divides them.
+        const bool planned = decoding > 1 && drafts > 0;
+        // A request that gathers logprobs keeps its round at one width (speculative_round).
+        const bool uniform = std::any_of(slots.begin(), slots.end(), [](const Slot& slot) {
+            return slot.request && slot.request->decoding &&
+                   slot.request->options.execution.logprobs;
+        });
+        const std::uint32_t steps =
+            runtime::shared_round_drafts(decoding, drafts, kSharedRows, {}, uniform);
+        // The requests of a planned round whose lookup found nothing.
+        std::vector<std::shared_ptr<Request>> unmatched;
         std::vector<std::shared_ptr<Request>> deferred;
         for (const Slot& slot : slots) {
             // A copy: finishing or failing the request clears its slot.
@@ -2442,8 +2602,23 @@ struct Hy4FlashCore::Impl {
                     looked_up.push_back(1);
                     continue;
                 }
+                if (planned) {
+                    unmatched.push_back(request);
+                    continue;
+                }
             }
             batch.push_back(request);
+        }
+        // They verify their next token alone in the others' round, one pass for all of them, or
+        // decode plainly where no lookup found anything.
+        for (const auto& request : unmatched) {
+            if (speculative.empty()) {
+                batch.push_back(request);
+            } else {
+                proposals.emplace_back();
+                speculative.push_back(request);
+                looked_up.push_back(0);
+            }
         }
         if (alone.empty() && batch.empty() && speculative.empty() && deferred.empty()) {
             return;
@@ -2468,6 +2643,7 @@ struct Hy4FlashCore::Impl {
             }
         }
         const auto start = Clock::now();
+        if (planned && !speculative.empty()) { plan_shared_round(speculative, proposals); }
         if (!deferred.empty()) { sample_deferred(deferred); }
         for (const auto& request : alone) {
             // The control span that closes the reasoning, after the token before it: one forward
@@ -2475,6 +2651,7 @@ struct Hy4FlashCore::Impl {
             Request& r = *request;
             if (r.constrained && !r.mask) { schedule_mask(r); }
             instance.executor->forward(r.slot, r.feed, 1);
+            NINFER_CUDA_STAGE("decode");
             Slot& slot = slots[r.slot];
             slot.fed.insert(slot.fed.end(), r.feed.begin(), r.feed.end());
             r.position += static_cast<std::uint32_t>(r.feed.size());
@@ -2495,8 +2672,14 @@ struct Hy4FlashCore::Impl {
             } catch (...) { fail(request, std::current_exception()); }
         }
         if (!batch.empty()) { plain_step(batch); }
-        if (!speculative.empty()) { speculative_round(speculative, proposals, looked_up); }
+        std::uint32_t verified = 0;
+        if (!speculative.empty()) {
+            verified = speculative_round(speculative, proposals, looked_up);
+        }
         const double step_seconds = seconds(start, Clock::now());
+        if (planned && !speculative.empty() && alone.empty() && batch.empty() && deferred.empty()) {
+            shared_plan.observe(proposals.size(), 0, 0, 0.0, verified, step_seconds);
+        }
         if (batch_gated) {
             std::size_t tokens = 0;
             for (const auto& [request, before] : gated_from) {
@@ -2568,6 +2751,7 @@ struct Hy4FlashCore::Impl {
             if (request->constrained && !request->mask) { schedule_mask(*request); }
         }
         executor.decode(sequences, tokens);
+        NINFER_CUDA_STAGE("decode");
         // A grammar row whose mask is still being computed keeps its logits for later; the decode
         // step itself did not wait for the mask.
         const Tensor logits = executor.logits(static_cast<std::uint32_t>(batch.size()));
@@ -2615,13 +2799,13 @@ struct Hy4FlashCore::Impl {
     }
 
     // One round of each request: the target verifies the anchor and its context's proposal at once,
-    // the acceptance licenses a run of tokens on the device (the accepted drafts and a correction or
-    // bonus, each the target's own keyed draw, so the output is what plain decoding samples), the
-    // output policy takes what it accepts of the run, and the executor commits the tokens fed up to
-    // the last of them.
-    void speculative_round(const std::vector<std::shared_ptr<Request>>& batch,
-                           const std::vector<std::vector<TokenId>>& proposals,
-                           const std::vector<char>& looked_up) {
+    // the acceptance licenses a run of tokens on the device (the accepted drafts and a correction
+    // or bonus, each the target's own keyed draw, so the output is what plain decoding samples),
+    // the output policy takes what it accepts of the run, and the executor commits the tokens fed
+    // up to the last of them. Returns the rows verified.
+    std::uint32_t speculative_round(const std::vector<std::shared_ptr<Request>>& batch,
+                                    const std::vector<std::vector<TokenId>>& proposals,
+                                    const std::vector<char>& looked_up) {
         auto& executor      = *instance.executor;
         const std::size_t b = batch.size();
         std::vector<std::uint32_t> sequences;
@@ -2685,6 +2869,7 @@ struct Hy4FlashCore::Impl {
                                      proposed.begin() + std::ptrdiff_t(j * k + own)));
         }
         executor.verify(sequences, tokens, widths);
+        NINFER_CUDA_STAGE("verify.target");
 
         const cudaStream_t stream = executor.head_stream();
         std::vector<SampleRow> rows;
@@ -2813,6 +2998,7 @@ struct Hy4FlashCore::Impl {
             cudaMemcpyAsync(host + b * w, spec_counts.p, b * 4, cudaMemcpyDeviceToHost, stream));
         CUDA_CHECK(cudaMemcpyAsync(host + b * w + b, spec_accepted.p, b * 4, cudaMemcpyDeviceToHost,
                                    stream));
+        NINFER_CUDA_STAGE("verify.sample");
         CUDA_CHECK(ninfer::wait_for_stream(stream));
         instance.executor->check_experts();
 
@@ -2831,11 +3017,12 @@ struct Hy4FlashCore::Impl {
             }
             // Non-finite logits (the sampler's marker) or an id outside the vocabulary in the run:
             // this request ends, the round's other rows commit.
-            if (std::any_of(run, run + licensed_n, [&](std::int32_t token) {
-                    return token < 0 || std::uint32_t(token) >= domain;
-                })) {
+            const auto bad = std::find_if(run, run + licensed_n, [&](std::int32_t token) {
+                return token < 0 || std::uint32_t(token) >= domain;
+            });
+            if (bad != run + licensed_n) {
                 try {
-                    throw_numerical_failure(r);
+                    throw_numerical_failure(r, *bad);
                 } catch (...) { fail(request, std::current_exception()); }
                 failed[j] = 1;
                 continue;
@@ -2856,6 +3043,9 @@ struct Hy4FlashCore::Impl {
             r.speculative.rounds += 1;
             r.speculative.drafted_tokens += draft_extents[j];
             r.speculative.accepted_tokens += std::uint32_t(drafts_n);
+            if (const float predicted = std::exchange(r.predicted_drafts, 0.0F); predicted > 0.0F) {
+                r.lookup_yield.observe_copy(predicted, std::uint32_t(drafts_n));
+            }
             if (looked_up[j] != 0) {
                 // Reported with the n-gram proposals as well: the context, not a model, proposed
                 // them.
@@ -2904,6 +3094,7 @@ struct Hy4FlashCore::Impl {
             }
         }
         executor.commit(sequences, kept);
+        NINFER_CUDA_STAGE("commit");
         for (std::size_t j = 0; j < b; ++j) {
             Request& r = *batch[j];
             if (failed[j]) { continue; }
@@ -2926,6 +3117,7 @@ struct Hy4FlashCore::Impl {
             }
             if (r.constrained) { next_mask(batch[j]); }
         }
+        return static_cast<std::uint32_t>(verified_columns);
     }
 
     std::vector<float> score(const std::vector<TokenId>& window, std::uint32_t window_target) {
@@ -2940,6 +3132,14 @@ struct Hy4FlashCore::Impl {
         executor.reset(0);
         slots[0].fed.clear();
         slots[0].anchor.clear();
+        if (executor.paged_kv()) {
+            const auto n = static_cast<std::uint32_t>(tokens.size());
+            if (!runtime::kv_pages_fit(executor, slots, 0, n)) {
+                throw std::invalid_argument("score: the KV page pool cannot hold the window beside "
+                                            "the running requests");
+            }
+            runtime::grant_kv_pages(executor, slots, 0, n, [&](std::uint32_t i) { release(i); });
+        }
         std::vector<float> out = score_window(executor, tokens, first_target,
                                               static_cast<std::int32_t>(domain), score_targets,
                                               score_out);
@@ -3135,7 +3335,13 @@ Hy4FlashCore::make_request(GroupMember& member, std::optional<std::uint32_t>& bu
         const auto& identity = data.identity;
         if (data.has_media()) { throw std::invalid_argument("Hy4-Flash reads text prompts only"); }
         const auto prompt_n  = static_cast<std::uint32_t>(request->prompt_tokens.size());
-        request->reusable   = options.execution.allow_prefix_reuse && identity.reusable;
+        request->scores_prompt = options.execution.prompt_logprobs;
+        if (request->scores_prompt && (data.has_media() || options.execution.branches)) {
+            throw std::invalid_argument("prompt_logprobs scores text prompts without branches");
+        }
+        // A scored prompt computes every position and leaves nothing in the context cache.
+        request->reusable   = options.execution.allow_prefix_reuse && identity.reusable &&
+                              !request->scores_prompt;
         request->disposable = data.tap_hints.disposable;
         request->anchor_at  = prompt_n;
         if (identity.rewrite_checkpoint &&
@@ -3307,6 +3513,11 @@ MemorySummary Hy4FlashCore::memory_summary() const {
     out.device      = impl_->device.rank(0).device;
     out.max_context = impl_->max_context;
     out.kv_capacity = device_kv_capacity(*impl_);
+    if (const auto memory = impl_->instance.executor->memory(); memory.kv_pages != 0) {
+        out.kv_capacity = std::min(out.kv_capacity, memory.kv_page_positions);
+        out.kv_capacity_page_groups     = memory.kv_pages;
+        out.kv_capacity_max_page_groups = memory.kv_pages;
+    }
     out.kv_cache    = impl_->kv_cache;
     out.host_kv_capacity_bytes = impl_->store.host_budget();
     out.host_cache_refused_bytes = impl_->host_refused;

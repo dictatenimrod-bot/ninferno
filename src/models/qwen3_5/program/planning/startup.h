@@ -1,5 +1,6 @@
 #pragma once
 #include "models/qwen3_5/program/internal.h"
+#include "models/qwen3_5/program/planning/graph_profiles.h"
 
 #include "core/cyclic_kv_cache.h"
 #include "core/dtype.h"
@@ -30,6 +31,9 @@ inline constexpr std::uint32_t kCausalScoreMaximumTile = 1024;
 [[nodiscard]] constexpr std::uint32_t causal_score_tile(DType logits) noexcept {
     return logits == DType::FP32 ? kCausalScoreMaximumTile / 2 : kCausalScoreMaximumTile;
 }
+
+// Columns a scored prompt's step projects through the head at once (EngineOptions::prompt_logprobs).
+inline constexpr std::uint32_t kPromptScoreTile = 256;
 
 // Prompt chunks one step may run at once: one per pipeline stage (TextContext::set_prompt_proceed).
 // One without stages, and with experts outside the devices' memory, whose copies the host drives
@@ -71,7 +75,8 @@ struct PersistentLayout {
     std::vector<GdnReplayRecordLayout> extra_replay_records;
     std::optional<DFlashPersistentLayout> dflash;
     qwen3_5::RoundStateLayout round;
-    TensorLayout prefill_hidden;
+    // Empty with prompt chunks of several pieces (WorkspacePlan::hidden_offset).
+    std::optional<TensorLayout> prefill_hidden;
     std::optional<TensorLayout> score_hidden;
     std::optional<TensorLayout> token_counts;
     std::optional<TensorLayout> sampling_config;
@@ -80,6 +85,10 @@ struct PersistentLayout {
     std::optional<TensorLayout> grammar_masks;
     // One per rank with LoRA adapters or control vectors; empty without.
     std::vector<SteeringRankLayout> steering;
+    // --kv-recall: a page record of the index for every attention layer and physical page, U8
+    // [page bytes, pages, layers], and the page numbers a build reads, I32.
+    std::optional<TensorLayout> kv_recall_index;
+    std::optional<TensorLayout> kv_recall_pages;
     // Pinned Host cost of one complete Main Text KV page group, taken from the same planned
     // geometry the Device pool binds. The Host RAM budget compares one StateImage against the Main
     // pages a re-prefill of the gap it covers would pin, and that comparison is denominated in
@@ -114,7 +123,16 @@ struct WorkspacePlan {
     std::size_t dflash_context   = 0;
     std::size_t dflash_round     = 0;
     std::size_t causal_score     = 0;
+    // EngineOptions::prompt_logprobs: one tile of logits and the head's scratch.
+    std::size_t prompt_score     = 0;
     std::size_t general_capacity = 0;
+    // With prompt chunks of several pieces: what every pass but a wider step than one piece needs
+    // of the general region, and the final hidden states of a chunk, past everything else (in the
+    // persistent plan without such chunks). 0 without them.
+    std::size_t piece_capacity  = 0;
+    std::size_t hidden_offset   = 0;
+    std::size_t hidden_bytes    = 0;
+    std::int32_t hidden_columns = 0;
     // Resident: folded into capacity after the general region. Overlay: the per-window encode
     // plan, borrowed per item, and nothing but the MTP bridge column lives in this workspace.
     std::optional<VisionWorkspacePlan> vision;
@@ -130,6 +148,7 @@ struct SequencePlanningInputs {
     std::uint32_t capacity                  = 0;
     std::uint32_t max_concurrency           = 1;
     std::uint32_t prefill_chunk             = 0;
+    std::uint32_t prompt_piece              = 0;
     bool fast_prefill_kernel                = false;
     bool invariant_attention                = false;
     std::uint32_t draft_window              = 0;
@@ -142,15 +161,17 @@ struct SequencePlanningInputs {
     ProposalHead proposal_head              = ProposalHead::Full;
     ops::RopeYarn rope_yarn;
     MtpAttentionWindow mtp_attention_window;
+    KvRecall kv_recall;
     models::LoadOptions features;
     std::optional<std::uint64_t> expert_cache_bytes;
     bool use_cuda_graph    = true;
     // Nonzero replaces the computed per-profile CUDA Graph allowance in total.
     std::size_t cuda_graph_allowance_bytes = 0;
-    // Every device's compute capability has a measured price for a drafting graph class
-    // (kMeasuredDraftGraphClassBytes): 8.6 and 12.0.
-    bool measured_graph_price = false;
+    // What a graph takes on the devices (measured_graph_price); none where one is not measured.
+    std::optional<GraphPrice> graph_price;
     bool causal_scoring    = false;
+    // EngineOptions::prompt_logprobs: a generation request may score its prompt.
+    bool prompt_scoring    = false;
     bool structured_output = false;
     // EngineOptions::gumbel_sampling: a sampling row's MTP proposals draw from the drafter's
     // distribution at the keys of the columns they fill (runtime::draft_sampling).
@@ -178,6 +199,8 @@ struct SequencePlanImpl {
     std::uint32_t main_page_groups          = 0;
     std::uint32_t max_concurrency           = 1;
     std::uint32_t prefill_chunk             = 0;
+    // What a layer takes of a prompt chunk of several pieces in one call; 0 where chunks are one.
+    std::uint32_t prompt_piece              = 0;
     bool fast_prefill_kernel                = false;
     // --invariant-attention: the text cache's calls take fixed key segments.
     bool invariant_attention                = false;
@@ -192,10 +215,13 @@ struct SequencePlanImpl {
     ProposalHead proposal_head              = ProposalHead::Full;
     ops::RopeYarn rope_yarn;
     MtpAttentionWindow mtp_attention_window;
+    KvRecall kv_recall;
     models::LoadOptions features;
     std::optional<std::uint64_t> expert_cache_bytes;
     bool use_cuda_graph    = true;
     bool causal_scoring    = false;
+    // EngineOptions::prompt_logprobs: a generation request may score its prompt.
+    bool prompt_scoring    = false;
     bool structured_output = false;
     // EngineOptions::gumbel_sampling: a sampling row's MTP proposals draw from the drafter's
     // distribution at the keys of the columns they fill (runtime::draft_sampling).
@@ -272,7 +298,8 @@ namespace ninfer::models::qwen3_5::detail {
 
 [[nodiscard]] std::unique_ptr<qwen3_5::detail::SequencePlannerImpl>
 make_sequence_planner_impl(const execution::Parameters& parameters, DeviceContext& device,
-                           const EngineOptions& options, std::uint32_t resident_main_pages);
+                           const EngineOptions& options, std::uint32_t resident_main_pages,
+                           bool without_drafts = false);
 [[nodiscard]] std::unique_ptr<SequencePlanImpl>
 finalize_sequence_plan_impl(std::unique_ptr<qwen3_5::detail::SequencePlannerImpl> planner,
                             std::uint32_t main_page_groups, std::uint32_t kv_host_pages = 0);

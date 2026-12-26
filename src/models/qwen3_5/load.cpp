@@ -167,8 +167,9 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options,
         if (!proposal) {
             throw artifact::ArtifactError("selected proposal head is absent from artifact");
         }
-        out->weights.proposal = loading::bind_proposal(bindings, *proposal, text, options,
-                                                       out->resources.public_token_count);
+        out->weights.proposal = loading::bind_proposal(
+            bindings, *proposal, text, options, out->resources.public_token_count,
+            out->weights.text.output_head, models::ProposalRowCheck::Every);
         if (out->config.draft && out->config.draft->dflash2) {
             const auto domain =
                 proposal->indexed ? proposal->rows : out->resources.public_token_count;
@@ -198,9 +199,16 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options,
     for (const WeightId share : head_shares.shares) {
         head_shares.uses.push_back(bindings.use(share, "text/final_hidden"));
     }
+    // Drafts that read the text head's rows (a proposal head stored as a copy of them) read it
+    // through the head's own use: the head declares no drafter input beside a proposal head.
+    const bool head_rows = out->weights.proposal && out->weights.proposal->head_rows;
+    const auto draft_input = [&](std::string_view component) {
+        return head_rows ? std::string("text/final_hidden")
+                         : std::string(component) + "/final_hidden";
+    };
     if (out->weights.mtp) {
         out->weights.mtp->output_head_use =
-            bindings.use(out->weights.mtp->output_head, "mtp/final_hidden");
+            bindings.use(out->weights.mtp->output_head, draft_input("mtp"));
         // Drafts without a proposal head project the output head's shares through MTP's input.
         if (!out->weights.proposal && !head_shares.shares.empty()) {
             auto& drafts = out->weights.mtp->output_head_shares;
@@ -212,9 +220,8 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options,
         }
     }
     if (out->weights.draft) {
-        out->weights.draft->output_head_use =
-            bindings.use(out->weights.draft->output_head,
-                         std::string(options.speculative_component()) + "/final_hidden");
+        out->weights.draft->output_head_use = bindings.use(
+            out->weights.draft->output_head, draft_input(options.speculative_component()));
     }
     out->activation_tally = bindings.policy_tally();
     out->pending          = std::move(bindings.weights);
@@ -225,6 +232,7 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options,
     out->info.metadata_json   = reader.directory().metadata.dump();
     out->info.provenance_json = reader.directory().provenance.dump();
     out->info.artifact_id     = reader.artifact_id();
+    out->info.base_artifact_id = reader.base_artifact_id();
     out->info.expert_counts   = reader.directory().expert_counts;
     return LoadPlan(std::move(out));
 }
@@ -316,10 +324,11 @@ std::uint64_t head_stage_bytes(const artifact::Reader& reader, loading::Bindings
     if (options.proposal_enabled() && proposal) {
         // Sized only: plan_load checks the head's rows against the tokenizer's public tokens.
         const std::size_t first = bindings.weights.size();
-        const ProposalWeights bound = loading::bind_proposal(
-            bindings, *proposal, text, options, std::numeric_limits<std::uint32_t>::max());
+        const ProposalWeights bound =
+            loading::bind_proposal(bindings, *proposal, text, options,
+                                   std::numeric_limits<std::uint32_t>::max(), weights.output_head);
         if (proposal_head != nullptr) {
-            *proposal_head = parameter_bytes(reader, bindings, bound.head);
+            *proposal_head = bound.head_rows ? 0 : parameter_bytes(reader, bindings, bound.head);
         }
         out += bound_since(first);
     }
@@ -595,6 +604,13 @@ RankBytes rank_bytes(const artifact::Reader& reader, const LoadOptions& options,
 
 } // namespace
 
+bool stored_as_gguf(const artifact::Reader& reader, const std::string& name) {
+    const auto& bindings = reader.directory().bindings;
+    const auto found     = bindings.find(name);
+    return found != bindings.end() && !found->second.parts.empty() &&
+           is_gguf(reader.geometry(found->second.parts.front().object).format);
+}
+
 bool host_embedding_suits(const artifact::Reader& reader, const LoadOptions& options) {
     if (options.embedding_q4 || options.embedding_q6 || options.overlay_vision() ||
         serialized_copy_queue()) {
@@ -652,7 +668,7 @@ std::vector<double> default_tensor_split(const artifact::Reader& reader, LoadOpt
                                    static_cast<double>(sizes.divided)
                              : 0.0;
     }
-    return fill_shares(speed, capacity, sizing.automatic_kv);
+    return nonempty_shares(fill_shares(speed, capacity, sizing.automatic_kv));
 }
 
 std::optional<std::vector<double>>
@@ -679,7 +695,7 @@ refit_tensor_split(const artifact::Reader& reader, const LoadOptions& options,
         rooms += room[rank];
     }
     LoadOptions candidate  = options;
-    candidate.tensor_split = fill_shares(speed, room, sizing.automatic_kv);
+    candidate.tensor_split = nonempty_shares(fill_shares(speed, room, sizing.automatic_kv));
     const bool same = std::ranges::equal(
         candidate.tensor_split, options.tensor_split,
         [&](double a, double b) { return std::abs(a - b / total) <= 1e-9; });
@@ -727,7 +743,7 @@ refit_tensor_split(const artifact::Reader& reader, const LoadOptions& options,
                     room[rank] = std::max(0.0, room[rank] - (lack[rank] / divided + 1.0 / 4096.0));
                 }
             }
-            candidate.tensor_split = fill_shares(speed, room, sizing.automatic_kv);
+            candidate.tensor_split = nonempty_shares(fill_shares(speed, room, sizing.automatic_kv));
             placed                 = place(candidate);
             lack                   = lacking(placed);
         }
@@ -739,7 +755,8 @@ refit_tensor_split(const artifact::Reader& reader, const LoadOptions& options,
                     middle[rank] = (short_room[rank] + fitting[rank]) / 2.0;
                 }
                 LoadOptions probe  = options;
-                probe.tensor_split = fill_shares(speed, middle, sizing.automatic_kv);
+                probe.tensor_split =
+                    nonempty_shares(fill_shares(speed, middle, sizing.automatic_kv));
                 RankBytes at       = place(probe);
                 if (fit(lacking(at))) {
                     fitting   = std::move(middle);
@@ -775,11 +792,9 @@ refit_tensor_split(const artifact::Reader& reader, const LoadOptions& options,
             return out;
         };
         const auto normalized = [](std::vector<double> split) {
+            split      = nonempty_shares(std::move(split));
             double sum = 0.0;
-            for (double& share : split) {
-                share = std::max(0.0, share);
-                sum += share;
-            }
+            for (const double share : split) { sum += share; }
             for (double& share : split) { share /= sum; }
             return split;
         };

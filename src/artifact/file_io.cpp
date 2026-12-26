@@ -2,27 +2,32 @@
 
 #include "artifact/framing.h"
 #include "artifact/schema.h"
+#include "core/windows_read.h"
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <cstring>
 #include <limits>
 #include <string>
 #include <utility>
 
-#ifdef _WIN32
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#else
-#include <fcntl.h>
-#include <sys/stat.h>
-#include <unistd.h>
+#ifndef _WIN32
+#    include <fcntl.h>
+#    ifdef __linux__
+#        include <sys/mman.h>
+#    endif
+#    include <sys/stat.h>
+#    include <unistd.h>
 #endif
 
 namespace ninfer::artifact {
 namespace {
+
+bool aligned_block(std::uint64_t offset, std::span<std::byte> destination) noexcept {
+    return offset % kPayloadAlignment == 0 && destination.size() % kPayloadAlignment == 0 &&
+           reinterpret_cast<std::uintptr_t>(destination.data()) % kPayloadAlignment == 0;
+}
 
 #ifdef _WIN32
 
@@ -37,50 +42,11 @@ HANDLE handle(void* value) noexcept { return static_cast<HANDLE>(value); }
 // file; share every access so a Reader behaves the same way on Windows.
 constexpr DWORD kShareMode = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
 
-struct EventHandle {
-    HANDLE value = nullptr;
-    ~EventHandle() {
-        if (value != nullptr) { ::CloseHandle(value); }
-    }
-};
-
-// One manual-reset event per calling thread so overlapped reads never pay CreateEventW/CloseHandle
-// per call while still isolating each thread's in-flight request from every other thread's.
-HANDLE thread_read_event(const std::filesystem::path& path) {
-    thread_local EventHandle event;
-    if (event.value == nullptr) {
-        event.value = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
-        if (event.value == nullptr) { fail(path, "CreateEventW", ::GetLastError()); }
-    } else if (!::ResetEvent(event.value)) {
-        fail(path, "ResetEvent", ::GetLastError());
-    }
-    return event.value;
-}
-
-// One positional overlapped read. Overlapped I/O carries the offset and does not take the kernel
-// file-object lock, so concurrent reads on the same handle run in parallel like POSIX pread().
-// Each call waits on its calling thread's own event: without one GetOverlappedResult waits on the
-// file handle, which any completed request on it signals, so a thread whose read was still in
-// flight while another thread's finished would take 0 bytes and leave the read writing into a dead
-// OVERLAPPED.
 DWORD positional_read(HANDLE file, std::uint64_t offset, std::byte* destination, DWORD count,
                       const std::filesystem::path& path, const char* operation) {
-    OVERLAPPED request{};
-    request.Offset     = static_cast<DWORD>(offset & 0xffffffffULL);
-    request.OffsetHigh = static_cast<DWORD>(offset >> 32U);
-    request.hEvent     = thread_read_event(path);
-    DWORD read         = 0;
-    if (!::ReadFile(file, destination, count, &read, &request)) {
-        const DWORD error = ::GetLastError();
-        if (error == ERROR_HANDLE_EOF) { return 0; }
-        if (error != ERROR_IO_PENDING) { fail(path, operation, error); }
-        if (!::GetOverlappedResult(file, &request, &read, TRUE)) {
-            const DWORD final_error = ::GetLastError();
-            if (final_error == ERROR_HANDLE_EOF) { return 0; }
-            fail(path, operation, final_error);
-        }
-    }
-    return read;
+    const auto read = read_overlapped(file, offset, destination, count);
+    if (!read) { fail(path, operation, ::GetLastError()); }
+    return static_cast<DWORD>(*read);
 }
 
 #else
@@ -98,7 +64,39 @@ off_t file_offset(std::uint64_t offset) {
 
 #endif
 
+#ifdef __linux__
+// Probe a staging block without faulting in any pages or touching the mapped bytes.
+// A failed probe, a cold page or an unsupported page size keeps the direct path.
+bool resident_block(int fd, std::uint64_t offset, std::size_t bytes) {
+    static const long page = ::sysconf(_SC_PAGESIZE);
+    if (page <= 0 || offset % page != 0) { return false; }
+    std::array<unsigned char, 2048> state; // 8 MiB with 4 KiB pages
+    const auto pages = 1 + (bytes - 1) / std::size_t(page);
+    if (pages > state.size()) { return false; }
+    void* view = ::mmap(nullptr, bytes, PROT_NONE, MAP_PRIVATE, fd, file_offset(offset));
+    if (view == MAP_FAILED) { return false; }
+    const int result = ::mincore(view, bytes, state.data());
+    ::munmap(view, bytes);
+    return result == 0 && std::all_of(state.begin(), state.begin() + pages,
+                                      [](unsigned char bit) { return (bit & 1) != 0; });
+}
+#endif
+
 } // namespace
+
+std::size_t InputFile::read_upload(std::uint64_t offset, std::span<std::byte> destination) const {
+#ifdef __linux__
+    if (can_probe_ && offset < bytes_ && !destination.empty() &&
+        aligned_block(offset, destination)) {
+        const auto count = std::min<std::uint64_t>(destination.size(), bytes_ - offset);
+        if (resident_block(fd_, offset, count)) {
+            read_exact(offset, destination.first(count));
+            return count;
+        }
+    }
+#endif
+    return read_direct(offset, destination);
+}
 
 #ifdef _WIN32
 
@@ -147,8 +145,7 @@ void InputFile::read_exact(std::uint64_t offset, std::span<std::byte> destinatio
 }
 
 std::size_t InputFile::read_direct(std::uint64_t offset, std::span<std::byte> destination) const {
-    if (offset % kPayloadAlignment || destination.size() % kPayloadAlignment ||
-        reinterpret_cast<std::uintptr_t>(destination.data()) % kPayloadAlignment) {
+    if (!aligned_block(offset, destination)) {
         throw ArtifactError(path_.string() + ": unaligned direct read");
     }
     if (destination.empty()) { return 0; }
@@ -205,6 +202,10 @@ InputFile::InputFile(std::filesystem::path path, Access access) : path_(std::mov
 #    else
     (void)access;
 #    endif
+#    ifdef __linux__
+    // Linux may report every page resident when the caller lacks permission to inspect it.
+    can_probe_ = status.st_uid == ::geteuid();
+#    endif
     bytes_ = static_cast<std::uint64_t>(status.st_size);
 }
 
@@ -231,8 +232,7 @@ void InputFile::read_exact(std::uint64_t offset, std::span<std::byte> destinatio
 }
 
 std::size_t InputFile::read_direct(std::uint64_t offset, std::span<std::byte> destination) const {
-    if (offset % kPayloadAlignment || destination.size() % kPayloadAlignment ||
-        reinterpret_cast<std::uintptr_t>(destination.data()) % kPayloadAlignment ||
+    if (!aligned_block(offset, destination) ||
         destination.size() > static_cast<std::size_t>(std::numeric_limits<ssize_t>::max())) {
         throw ArtifactError(path_.string() + ": unaligned or oversized direct read");
     }

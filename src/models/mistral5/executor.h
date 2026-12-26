@@ -1,6 +1,7 @@
 #pragma once
 
 #include "models/mistral5/kv_rows.h"
+#include "models/mistral5/lora.h"
 #include "ninfer/kv_cache_storage.h"
 #include "models/mistral5/model.h"
 #include "models/expert_profile.h"
@@ -8,11 +9,22 @@
 #include "models/qwen3_5/frontend/prepared_prompt.h"
 #include "models/qwen3_5/program/vision_embedding_key.h"
 
+#include <array>
+#include <cstdint>
+#include <memory>
+#include <span>
+
 namespace ninfer::models::mistral5 {
 
 struct Options {
     std::uint32_t max_context{}, sequences{}, prefill_chunk = 2048, lookup_tokens{}, mtp_tokens{};
+    std::uint32_t trail_rows{}; // intermediate recurrent states in one verification round
+    // Rows in all, anchors included, that a round of several requests may verify, of which the
+    // Engine plans each request's drafts (runtime::SharedRoundPlanner); 0: at most one draft each.
+    std::uint32_t shared_rows{};
     bool checkpoints{}, cuda_graphs{};
+    // Without it a prompt call takes one chunk, whatever memory is free (coded_span()).
+    bool wide_spans = true;
     // Routed experts a token (--experts-per-token, 1..most_selected); 0: the trained ten.
     std::uint32_t experts_per_token{};
     // Banned words (--structured-output): each sequence keeps its recurrent state where a banned
@@ -22,6 +34,10 @@ struct Options {
     // layers keep their keys and values in sealed pages of `sealed_kv` (core/sealed_kv.h).
     KvForm kv_form = KvForm::Exact;
     KvCacheStorage sealed_kv = KvCacheStorage::SealedK4V4;
+    // Beside an elastic expert cache, where the sequences' attention caches cannot all reach
+    // max_context, they share the room the device has (Executor::shared_bytes) when it holds one
+    // whole context; otherwise such a run does not start.
+    bool share_context{};
     std::uint32_t image_cells{};
     // Sequence images start with their whole blocks of positions (core/image_blocks.h), so later
     // images of the same state share them in the context cache (--host-cache-sharing).
@@ -49,23 +65,38 @@ struct Options {
     float expert_route_bias = 0.0F;
     bool expert_route_bias_prompts{};
     // --fast-prefill (lossy): a prompt's dense products of the text layers' matrices run on the
-    // MMQ integer kernels, Q8_0 weights against Q8_1 inputs.
+    // MMQ integer kernels, Q8_0 weights against Q8_1 inputs, and its routed experts in E4M3 or
+    // int8 (grouped_experts).
     bool fast_prefill{};
+    // The LoRA adapters each sequence may run at its own scales (set_lora); none without --lora.
+    std::shared_ptr<const Lora> lora;
+    // Device bytes of the shared KV page pool (models/kv_page_pool.h) that holds every sequence's
+    // attention rows (0: none; --kv-page-budget). It takes the place of growing caches.
+    std::uint64_t kv_page_budget_bytes{};
 };
 
 struct Memory {
     // kv_backed_bytes: what the device backs now, of kv_bytes at most. Beside an elastic expert
     // cache the attention caches grow with their sequences (kv_grows).
     std::uint64_t kv_bytes{}, kv_backed_bytes{}, workspace_bytes{}, drafter_bytes{};
+    std::uint64_t trail_bytes{}; // included in kv_bytes
     // The image encoder's activations (in workspace_bytes) and, streamed, its window of two
     // block slots on the device (in workspace_bytes too) and its blocks in pinned host memory.
     std::uint64_t vision_encode_bytes{}, vision_window_bytes{}, vision_pinned_bytes{};
     bool kv_grows{};
+    // The shared KV page pool (0 pages: none): its pages, their size, and the positions one
+    // sequence holds with the whole pool.
+    std::uint32_t kv_pages{};
+    std::uint64_t kv_page_bytes{};
+    std::uint32_t kv_page_positions{};
     ExpertDeliveryMemory experts;
 };
 
 struct Snapshot {
     std::uint32_t position{};
+    // The cache identity of the LoRA scales the state was computed with (Executor::set_lora): zero
+    // for none.
+    std::array<std::uint64_t, 2> lora{};
 };
 
 struct Piece {
@@ -77,10 +108,14 @@ struct Piece {
 class Executor {
 public:
     static constexpr std::uint32_t kMaxLogitRows = 256;
+    // A round's verification that reads the fixed weights once for its requests
+    // (Options::shared_rows).
+    static constexpr std::uint32_t kMaxSharedRows = 16;
     Executor(const Model& model, DeviceContext& device, Options options);
     ~Executor();
     const Options& options() const;
     Memory memory() const;
+    Memory rank_memory(std::size_t rank) const;
     void warm_up();
     cudaStream_t head_stream() const;
     void check_experts() const;
@@ -93,11 +128,40 @@ public:
     // The most tokens one forward() takes: a chunk, or a span of several.
     std::uint32_t prompt_step() const;
 
+    // The device bytes the sequences' attention caches share (Options::share_context): a request
+    // holds context_bytes() of its prompt and output in them while it runs. 0 where every sequence
+    // has room for max_context.
+    std::uint64_t shared_bytes() const;
+    // The positions the shared bytes hold, as one sequence's rows; 0 where not shared.
+    std::uint32_t shared_positions() const;
+    // The device bytes a sequence's attention caches take backed to `positions`.
+    std::uint64_t context_bytes(std::uint32_t positions) const;
+    // The positions sequence `sequence`'s attention caches are backed to.
+    std::uint32_t backed_positions(std::uint32_t sequence) const;
+
     void set_media(std::uint32_t sequence, const qwen3_5::PreparedPromptData& prompt);
     // After the prompt stream has completed.
     double vision_seconds(std::uint32_t sequence) const;
-    void reset(std::uint32_t sequence);
+    // Position 0; growing caches give the sequence's rows back, and the shared KV page pool takes
+    // its pages back unless `keep_pages`.
+    void reset(std::uint32_t sequence, bool keep_pages = false);
+    // The shared KV page pool (ExecutorOptions::kv_page_budget_bytes, runtime/engine/kv_page_pool.h).
+    // Admission runs on the engine thread and grants a request its positions before any work on its
+    // sequence; reserve_pages() is false when the pool lacks the pages.
+    [[nodiscard]] bool paged_kv() const noexcept;
+    [[nodiscard]] std::uint32_t kv_pool_pages() const noexcept;
+    [[nodiscard]] std::uint32_t pages_for(std::uint32_t sequence, std::uint32_t tokens) const;
+    [[nodiscard]] std::uint32_t held_pages(std::uint32_t sequence) const;
+    [[nodiscard]] bool reserve_pages(std::uint32_t sequence, std::uint32_t tokens);
+    void trim_pages(std::uint32_t sequence, std::uint32_t tokens);
     std::uint32_t position(std::uint32_t sequence) const;
+    // The scales of Options::lora's adapters that the sequence's next tokens run with, and their
+    // cache identity (qwen3_5::lora_identity); a sequence starts with none. Its state holds what
+    // its tokens computed so far: lora_key() is the identity of that state, which snapshots and
+    // images keep (Snapshot::lora).
+    void set_lora(std::uint32_t sequence, std::span<const float> scales,
+                  const std::array<std::uint64_t, 2>& key);
+    std::array<std::uint64_t, 2> lora_key(std::uint32_t sequence) const;
     void forward(std::uint32_t seq, std::span<const std::int32_t> tokens, std::uint32_t rows,
                  std::uint32_t state_at = 0);
     void score(std::uint32_t seq, std::span<const std::int32_t> tokens, std::size_t first,
@@ -108,16 +172,18 @@ public:
                                  std::span<const std::int32_t> tokens,
                                  std::span<const std::uint32_t> lengths);
 
-    bool shares_prompt_passes() const { return true; }
-
     void forward_pieces(std::span<const Piece> pieces);
     void decode(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> tokens);
     Tensor logits(std::uint32_t rows) const;
 
     std::uint32_t draft_tokens() const { return options().mtp_tokens; }
 
+    // `steps` drafts after each anchor and their probabilities, a sequence's side by side. With a
+    // floor the chain ends once every row holds a draft at or below it (`joint`: whose probability
+    // times those of the drafts before it is); the drafts after are 0 with probability 0.
     void draft(std::span<const std::uint32_t> slots, std::span<const int> anchors,
-               std::uint32_t steps, std::span<int> drafts, std::span<float> confidence);
+               std::uint32_t steps, std::span<int> drafts, std::span<float> confidence,
+               float floor = 0.0F, bool joint = false);
 
     std::uint32_t verify_tokens() const {
         return std::max(options().lookup_tokens, options().mtp_tokens);

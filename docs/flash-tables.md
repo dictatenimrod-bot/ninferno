@@ -88,7 +88,7 @@ them), and `ram-hot` reads only the rows a hot-row profile ranks most used, as m
 `--ngram-ram-mib` holds beside their index (a bit per table row, 40 MiB), and reads the rest from
 the file as `disk` does. Rows that exceed the memory the host, or the container's limit, has
 available are refused before any is read. A row depends on its token and the two before it and nothing else, so a
-profile is counted from text alone, without running the model:
+profile is counted from text alone, without running the model (commands below).
 
 The selected table artifact may carry a profile in `ngram.resources.hot_profile`.
 `ram-hot` uses it when `--ngram-hot-profile` is absent; an explicit file overrides it.
@@ -131,6 +131,32 @@ runs from 20.5% to 95.5% (median 49.4%); Japanese books have the lowest coverage
 reuse, not speed or quality. Edge0's FP8 table carries the same profile, since one hash addresses
 both tables' rows.
 
+### Reads from RAM
+
+With `--ngram-residency ram`, the reader copies rows in request order. It asks the
+CPU to fetch the cache lines of the row 12 places ahead when available. This
+applies to PLE and [DeepSeek Engram](https://iamwavecut.github.io/ninfer-all/docs/deepseek-v41.html#the-engram-table).
+It needs no extra table or change to the row format. Disk and hot-row residency
+use their own lookup paths.
+
+Median nanoseconds per row for the previous reader → direct copies with prefetch.
+On Linux, one thread on an AMD EPYC 9654 read 524,288 random IDs from 4,194,304
+synthetic rows per sample. Four samples per configuration, two per process in
+A B B A order, GCC with `-O3`. These measure the reader alone, including
+submission and completion. There is no model inference in the interval.
+
+| Bytes per row | 1 row | 8 | 16 | 64 | 512 | 32,768 |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 72 | 198.3 → 195.6 | 38.5 → 37.8 | 30.0 → 23.1 | 22.2 → 13.6 | 20.3 → 11.0 | 20.3 → 10.7 |
+| 136 | 214.1 → 210.7 | 53.1 → 47.4 | 41.4 → 32.1 | 33.3 → 20.7 | 31.6 → 16.8 | 31.5 → 16.5 |
+| 144 | 214.3 → 212.2 | 51.9 → 47.5 | 39.6 → 32.1 | 32.2 → 20.8 | 30.7 → 16.8 | 30.9 → 16.6 |
+| 256 | 211.9 → 210.6 | 51.5 → 48.0 | 41.0 → 33.7 | 33.7 → 23.2 | 32.0 → 19.3 | 32.6 → 20.6 |
+
+At one and eight rows some ranges overlap. These batches use direct copies
+without prefetch. At 16 or more rows each sample took less time than the fastest
+old sample for that size. The test table fits in RAM and is smaller than the
+published tables. The measurements do not establish an end-to-end speedup.
+
 ## Which table to use
 
 By default the rows are read from the table's file, so a larger table takes disk space: no GPU memory,
@@ -143,7 +169,7 @@ short.
 | Qwen3.8-Flash-Next | FP8, 48.38 GiB | IQ4_NL, 26.92 GiB, the table ISTA-DASLab evaluated its builds with: 0.27% ± 0.39% higher perplexity with GSQ-RCO Q2_0 |
 | [Edge0](https://iamwavecut.github.io/ninfer-all/docs/edge0.html) | FP8, 48.38 GiB | IQ4_NL, 26.92 GiB: 0.60% to 1.15% higher perplexity |
 | [Qwen4-35B-A3B](https://iamwavecut.github.io/ninfer-all/docs/qwen4-35b-a3b.html#the-n-gram-tables) | BF16, 38.15 GiB | Q8_0, 20.27 GiB; IQ4_NL, 10.73 GiB, as a last resort. [Use BF16 with GSQ-RCO](https://iamwavecut.github.io/ninfer-all/docs/qwen4-validation.html#n-gram-table-quality). |
-| [DeepSeek-V4.1-Flash](https://iamwavecut.github.io/ninfer-all/docs/deepseek-v41.html#the-engram-table) | IQ4_NL, 103.32 GiB | none: the engine reads no other row format for it |
+| [DeepSeek-V4.1-Flash](https://iamwavecut.github.io/ninfer-all/docs/deepseek-v41.html#the-engram-table) | IQ4_NL, 103.32 GiB, the table the model names | none: a model takes only the table it names, and the [published ones](https://iamwavecut.github.io/ninfer-all/docs/models.html#n-gram-tables) are all in this format |
 | [Hy4-Flash](https://iamwavecut.github.io/ninfer-all/docs/hy4-flash.html) | Q8_0 rows | IQ4_NL or Q4_0 rows |
 
 `--ngram-residency ram` is the exception: it holds the whole table in RAM, so there the table must also
@@ -152,8 +178,9 @@ fit in RAM.
 ## Another table of the same shape
 
 A model reads any n-gram table artifact of its hash constants, row count and row width, in any row
-format the runtime decodes (IQ4_NL, Q8_0, FP8 with an FP16 row scale, BF16): the table its `ngram`
-component names, or another one. The engine checks the table's shape against the model's
+format the runtime decodes (BF16, FP8 with an FP16 row scale, or a [GGUF block
+type](https://iamwavecut.github.io/ninfer-all/docs/gguf.html#formats) whose blocks fill the row, the trellis-coded ones excepted):
+the table its `ngram` component names, or another one. The engine checks the table's shape against the model's
 configuration, not its values; for another table it warns at startup with both tables' formats and
 digests. A table of the same shape with other values starts too and degrades the output, as a wrong
 table would.
@@ -201,7 +228,7 @@ The model was trained with its n-gram embedding, so the engine refuses a model w
 cannot find. `--no-ngram-table` starts it anyway, without the PLE injection (exactly what an
 all-zero table gives), and warns at startup: this is a non-standard, experimental mode with no
 practical use. On the Q2_0 release it nearly doubles WikiText-2 perplexity, 2.66 to 5.01 over the
-fourteen windows of the comparison below; short factual answers survive, but nothing measured
+fourteen windows of [the comparison with llama.cpp](https://iamwavecut.github.io/ninfer-all/docs/flash-performance.html#against-llamacpp); short factual answers survive, but nothing measured
 improves.
 
 ## Import a Qwen4 PLE table

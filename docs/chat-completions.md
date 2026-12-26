@@ -23,9 +23,10 @@ The endpoint supports:
 
 - `system`, `developer`, `user`, `assistant`, and `tool` history, plus legacy `function` history;
 - string content and ordered text/refusal parts; adjacent parts are preserved without inserted
-  separators, and empty wire content remains an empty turn;
-- User `image_url` parts, tool-result `image_url` parts used by compatible clients, and the User
-  `video_url` extension using data URIs, or HTTP(S) URLs on a server started with
+  separators, except on DeepSeek-V4.1, whose format puts a blank line between the parts of a
+  message, and empty wire content remains an empty turn;
+- `image_url` parts and the `video_url` extension in User messages and in tool results, using data
+  URIs, or HTTP(S) URLs on a server started with
   [`--media-urls`](https://iamwavecut.github.io/ninfer-all/docs/media.html#media-urls); image `detail` `auto`, `high` or `low` (see
   [image detail](https://iamwavecut.github.io/ninfer-all/docs/server-drafting.html#image-detail));
 - nonnegative `max_completion_tokens` and the legacy `max_tokens` spelling; zero performs prompt
@@ -33,7 +34,8 @@ The endpoint supports:
   both apply the [default output limit](https://iamwavecut.github.io/ninfer-all/docs/scheduling.html#default-output-limit); llama.cpp's `n_predict` overrides
   both, as on llama.cpp's server, and any negative `n_predict` is no limit;
 - `temperature` (any value from `0`, with no upper bound), `top_p`, presence/frequency penalties
-  (any finite value), and signed integer `seed`;
+  (any finite value; they count the tokens the model sampled, not the guidance that closes its
+  thinking), and signed integer `seed`;
 - the compatible `top_k` and `min_p` (`0..1`) sampler extensions; `top_k` is a non-negative
   integer, and a value above the sampler's 64-candidate domain is clamped to 64 rather than
   rejected, on every endpoint and in `post_thinking`; the request log records the effective value;
@@ -80,7 +82,8 @@ The endpoint supports:
 Options whose observable behavior the Engine cannot provide are rejected when they request that
 behavior. This includes constrained output on a server without `--structured-output` (unless
 it runs with `--unconstrained-response-format`), nonzero `logit_bias`, audio/file input or audio
-output, `required` tool choice over several callable tools, web search, moderation, low/high verbosity, stored Chat Completions, and non-empty legacy `functions`.
+output, `required` tool choice over several callable tools, `web_search_options`, moderation, low/high verbosity, stored Chat Completions, and non-empty legacy `functions`.
+Hosted entries in `tools` (`web_search`, `mcp` and the like) are dropped, and the request runs without them.
 Each capability rejection identifies the affected field and the guarantee NInfer cannot provide.
 
 Semantically neutral fields do not make an otherwise executable request fail. All-zero
@@ -101,7 +104,9 @@ carry `content:null`.
 Function names replayed in message history (`tool_calls`, `function_call`, `function` messages)
 must be non-empty strings but are not restricted to the definition charset, so history from other
 clients or models round-trips unchanged. Tool definitions and tool choices still require
-`[A-Za-z0-9_-]`. `allowed_tools` entries use the Chat form
+`[A-Za-z0-9_-]`. The arguments of a replayed call must encode a JSON object; an empty string and
+`null` stand for `{}`. A call without an ID, such as a legacy `function_call`, and the results
+without one that follow it are paired in order. `allowed_tools` entries use the Chat form
 `{"type":"function","function":{"name":...}}`; the flat `{"type":"function","name":...}` form is
 also accepted.
 
@@ -120,10 +125,16 @@ the explicit `--model-id` override. A Chat Completions request that omits `model
 or empty, as the llama.cpp WebUI does, is served by the loaded model. Reasoning is returned separately as `reasoning_content`; answer
 text remains in `content`.
 
-Across Chat Completions, Responses, and Anthropic Messages, an explicit top-level tool-parameter
-type controls conversion of Qwen's untyped parameter text. String-admitting values remain strings;
-other explicitly typed values are decoded as JSON without coercion. NInfer does not validate
-generated arguments against the full JSON Schema.
+Across Chat Completions, Responses, and Anthropic Messages, a parameter's declared types decide how
+the untyped argument text of Qwen, Flint, Hy4-Flash and Muse Glimmer calls is read. They come from
+`type`, `enum` and `const`, through local `$ref`s, `allOf`, `anyOf` and `oneOf`, for the parameters
+that the tool's schema declares itself, refers to or combines. Where the schema admits strings, a
+value stays a string, but a whole JSON array, object, `true` or `false` is read as such if the
+schema admits that type too. Numbers stay text there, since they may be identifiers. Where the
+schema lists its strings (`enum`, `const`) beside another type, text that is none of them is read as
+that type. Other declared types are decoded as JSON without coercion, and a parameter without one
+takes JSON where the text is JSON. Other text is a string with its white space as written. NInfer
+does not validate generated arguments against the full JSON Schema.
 
 Tool calls are read in the Qwen form (`<tool_call>` around `<function=NAME>` with
 `<parameter=NAME>` values) and in the forms agent harnesses write: `<function name="NAME">`,
@@ -136,13 +147,49 @@ value text, while `<` or the end of the output, after optional whitespace, makes
 value. A value therefore cannot contain a closing parameter tag followed by markup, nor an unmatched
 nested parameter opener; either makes the call malformed.
 
+The tags of Flint, Hy4-Flash, DeepSeek-V4.1 and Muse Glimmer calls have no escape either. A string
+there is all that stands between its tags, its first and last line breaks included; Qwen's syntax
+puts a line break of its own on each side, which is not part of the value. A value of theirs may
+quote whole calls; a closing tag inside a value ends it only when the next argument or the end of the
+call follows. A string of a Gemma 4 call may quote calls that hold no strings. When a call breaks off
+inside a value, the text after it arrives at the end of the turn, and the call stays text when the
+output was cut there. A repeated argument keeps its last value. A number keeps the digits the model
+wrote, also an integer past 64 bits.
+
+A value of a parameter declared as an array or an object, and not as a string, ends with its last
+bracket, whatever its strings quote. A model may leave out the closing tags or brackets behind such a
+value. The call is still returned when the model ended its message there, wrote the end of the block
+or opened the next call: each call keeps its own arguments, and the operational log notes a recovery.
+The call's own closing tag may also be missing behind a number, `true`, `false` or `null`, and behind
+a closed string that ends the message. In the tags of Qwen, Hy4-Flash, DeepSeek-V4.1 and Muse Glimmer
+a call without that tag needs every argument that its tool requires, and one at least where the tool
+has parameters. A value that the output limit or a stop string cut, and a string without its closing
+tag, complete no call. Where the next call's opening tag follows a string's closing tag, the string
+may quote both: unless its own closing tags follow further on, nothing is run, and the calls stay
+text (Qwen's becomes `malformed_tool_call`).
+
 A marker inside Markdown code is a quoted example and stays text: inside a fenced block (a run of
 three or more backticks or tildes, closed by a run of the same character at least as long on a line
-of its own) or inside inline code (an odd number of backticks earlier in the same paragraph; a
-blank line or a fence ends the paragraph). Only the text before the marker decides, so streamed and
-complete responses agree, and quoted examples stream as they arrive. A marker after a closed fence
-still opens a call. Strict tools' grammar completes a call the model opens inside code, and that
-call is still returned as text.
+of its own) or inside inline code (behind a run of backticks that no run of the same length has
+closed yet in the paragraph; a blank line or a fence ends the paragraph, and `''` closes a run of
+two, as in TeX). A marker after a closed fence still opens a call.
+
+In the calls of Flint, Hy4-Flash, DeepSeek-V4.1, Muse Glimmer, Gemma 4, Inkling 2 and Mistral 5, what
+follows a call inside Markdown code settles it, since the model may have left the code open: it is a
+call when the model ends its turn or message after it, and text when anything but further calls
+follows, or when the output is cut. A further call that a blank line parts from the inline code
+before it is a call in either case. The values of a call count as one word: a fence or a backtick
+in them opens and closes nothing around it. A caller's stop string ends the output inside a call in
+Markdown code, not inside other calls. A Mistral 5 marker opens a call only before a function's name:
+at most 256 bytes on one line, without a backtick or another marker.
+
+In the Qwen form a call inside an open fence is always text. A backtick that the model left unpaired
+opens no inline code. A call in the template's form behind one (`<tool_call>`, a line break,
+`<function=NAME>`) is therefore held back until what follows settles it: it is a call when the model
+ends its turn after it, and text when a closing backtick or other text follows, or when the output
+is cut. Everything else quoted in code streams as it arrives, and streamed and complete responses
+agree. Strict tools' grammar completes a call the model opens inside code; it is returned by the
+same rules.
 
 Generated prose can quote tool-call markup before the real call. Unless the first marker's region
 opens with a complete call, each marker is tried in order, and the first complete region that
@@ -152,6 +199,10 @@ keeps repeating the marker costs a bounded amount of parsing. A region that open
 does not parse is recovered: complete calls before the failure are kept, a call that cannot be read
 is returned as a call to the reserved `malformed_tool_call` tool, whose arguments tell the model
 what went wrong so that it retries, and text after it is dropped.
+
+A call names a declared tool in every family's markup. A namespaced form of one (`functions.bash`,
+`bash.bash` or `bash.exec` for `bash`) is returned under the declared name when exactly one tool
+fits; any other undeclared name reaches the client as the model wrote it.
 
 A model sometimes writes its tool calls inside its thinking and ends the turn with its stop token
 without closing the thinking, so no call reaches the answer. Such calls are still returned: when,
@@ -177,14 +228,29 @@ the reasoning there, as the close marker would, and is read as a call: Gemma 4 c
 Each of these models opens a call with one token. DeepSeek-V4.1 opens a calls block with several
 tokens of text, so a block inside its reasoning stays reasoning.
 
-Messages enter the selected template in their input order, except that a Gemma 4 assistant message
-with both text and tool calls enters it as two messages of one turn, so that its text renders before
-the calls ([Gemma 4](https://iamwavecut.github.io/ninfer-all/docs/gemma4.html)). The maintained Qwen templates keep system/developer messages at
-their original positions. With `--assistant-prefill` a final assistant
-message is an assistant prefill, as on `/v1/messages`: generation continues that turn in place
-instead of opening a new assistant turn after it. The prefill must be text only, and a prefill whose
-thinking is not explicitly disabled (top-level or `chat_template_kwargs` `enable_thinking`, or
-`reasoning_effort: "none"`) is refused with `assistant_prefill_not_supported`.
+These models, Hy4-Flash included, sometimes write a call in the XML form of an agent harness in place
+of their own: `<invoke name="NAME">` or `<function=NAME>`, bare or inside `<function_calls>` or
+`<tool_call>`. Such calls are returned when they are complete, name declared tools and run to the end
+of an answer without a call in the model's own form; the operational log notes them as recovered.
+From the opener of such a call on, a streamed answer waits for its end. Everything else stays text,
+also a call quoted in Markdown code.
+
+Messages enter the selected template in their input order, except for the results of parallel tool
+calls. The templates print no call id, so the tool messages that directly follow an assistant
+message take the order of its `tool_calls`; if one of them names no call of that message, or two
+name the same one, they stay in input order. A Gemma 4 assistant message with both text and tool
+calls enters the template as two messages of one turn, so that its text renders before the calls
+([Gemma 4](https://iamwavecut.github.io/ninfer-all/docs/gemma4.html)). The maintained Qwen templates keep system/developer messages at
+their original positions. A template without the `developer` role, one that raises on it or leaves
+the message out (DeepSeek-V4.1's, Inkling 2's, Mistral 5's), gets the message as a system message in
+the same place. The assistant's turn opens after any last message: where the template writes no
+generation prompt after an answer or a leading system message, as Hy4-Flash's and DeepSeek-V4.1's
+do, NInfer adds the one that it writes after a user message. With `--assistant-prefill` a final
+assistant message is an assistant prefill, as on `/v1/messages`: generation continues that turn in
+place instead of opening a new assistant turn after it. The prefill must be text only, and a prefill
+whose thinking is not explicitly disabled (top-level or `chat_template_kwargs` `enable_thinking`, or
+`reasoning_effort: "none"`) is refused with `assistant_prefill_not_supported`, unless the server's
+default is thinking off (`--no-thinking`, or Gemma 4).
 
 Prompt-bearing JSON objects retain their received member order through request parsing and prompt
 rendering, including tool schemas and historical tool inputs. Canonical model-origin tool arguments
@@ -196,9 +262,17 @@ does not match the model-held endpoint and can reuse only an earlier exact check
 `--chat-template FILE` selects a local Jinja template; by default, the server uses the template
 stored in the artifact. See the [CLI guide](https://iamwavecut.github.io/ninfer-all/docs/cli.html#text-input) for an example.
 
-Clients send a wider effort vocabulary than the maintained Qwen templates accept (`low`, `medium`,
-`xhigh`). This fork collapses `minimal` onto `low` and `high`/`max` onto `xhigh` before rendering,
-so OpenAI and Claude Code requests that send `high` do not fail inside the template.
+Qwen's official Qwen3.6 and Qwen3.8 templates raise an error for a system or developer message after
+the first message and for a history whose tool results have lost their user message. When an artifact
+stores one of these templates unmodified, NInfer renders such a conversation with its
+[maintained text](https://iamwavecut.github.io/ninfer-all/docs/weight-conversion.html#resources-files-and-inspection) of the same release, which is part of the binary, and every other
+conversation with the stored one; a line of the startup log says so. Both texts write the same bytes
+for the messages before a late instruction, so the earlier prompt stays reusable. An edited template
+and one given with `--chat-template` render everything themselves.
+
+Clients send a wider effort vocabulary than the maintained Qwen3.8 template accepts (`low`,
+`medium`, `xhigh`). A value that the selected template rejects renders as the nearest value it
+accepts, so OpenAI and Claude Code requests that send `high` do not fail inside the template.
 
 Control-token spellings quoted in message content, tool data or ordinary template kwargs are
 encoded as text. Media placeholders come from the template and bind to actual image/video inputs.
@@ -234,14 +308,23 @@ instead of 56; none that it had solved without the reserve was lost.
 Generated reasoning closes at a `</think>` followed by a line break (the model writes
 `\n</think>\n\n`) or by the end of the turn. A `</think>` the model quotes while reasoning,
 followed by a space, punctuation or other text on the same line, stays reasoning, so the rest of
-the thinking is not published as the answer. A marker at the end of a decode round waits for the
-next byte; the token that confirms it is not counted as thinking, and a stop token right after it
-ends the thinking there. Under a grammar (`response_format`, strict tools) the reasoning cannot
+the thinking is not published as the answer. Where the vocabulary has `</think>` as one token, only
+that token closes: a marker spelled by several tokens is text, also before a line break. A marker at
+the end of a decode round waits for the next byte; the token that confirms it is not counted as
+thinking, and a stop token right after it ends the thinking there. Under a grammar (`response_format`, strict tools) the reasoning cannot
 contain the marker, so its first `</think>` is the close whatever follows it, and beside tools the
 opener of a call closes it too. A chat template that
 writes the answer right after `</think>` ([Qwen4-35B-A3B's](https://iamwavecut.github.io/ninfer-all/docs/qwen4-35b-a3b.html#chat-template))
-makes the model's `</think>` token the close whatever follows it, as DeepSeek-V4.1's is; the same
-text spelled by other tokens stays reasoning.
+makes the model's `</think>` token the close whatever follows it, as DeepSeek-V4.1's is.
+
+Outside the reasoning, a marker of the model's reasoning is text where the answer shows it: in the
+arguments of a call, in a constrained answer (`response_format`), in Markdown code, and as a word of
+a sentence (`the <think> tag`, `"<think>"`, `使用<think>标签`). A close marker that ends such an
+example is text too. Elsewhere, on a line of its own or behind the end of a sentence, an opener
+begins reasoning in the families that open it themselves, and a stray close marker is dropped. In
+Qwen, Hy4-Flash and DeepSeek-V4.1 the prompt opens the reasoning, so an opener in the answer is text.
+Gemma 4's `<|channel>` begins a thought only before a channel's name and a line break. Muse Glimmer's
+`<|eom|>` in such a place is text when what follows begins no other message.
 
 At the cap boundary, Engine first honors a natural `</think>`, stop condition, cancellation, or
 total output/context limit. A `</think>` that is the last licensed thinking token is the model's
@@ -271,8 +354,8 @@ counts the model's thinking tokens for every Qwen thinking request, with or with
 DeepSeek-V4.1 counts its thinking tokens, and a reached budget closes its reasoning with the
 guidance and its `</think>` token, as Qwen's does. Inkling 2 counts the tokens of every thinking
 block it opens in a response (not their headers and end markers); a reached budget closes the open
-block with the guidance and `<|end_message|>`, and the rest of the response can open no thinking
-block (`<|content_thinking|>` is masked). Flint counts the tokens of the `<think>` block it opens
+block with the guidance and `<|end_message|>` and opens the next message with `<|message_model|>`,
+and the rest of the response can open no thinking block (`<|content_thinking|>` is masked). Flint counts the tokens of the `<think>` block it opens
 and Gemma 4 those of its thought channel (not the channel's name); a reached budget closes the
 block with the guidance and `</think>` (Gemma 4: `<channel|>`), and the rest of the response can
 open no other (`<think>` or `<|channel>` is masked). Muse Glimmer counts the tokens of its `to=self`
@@ -313,8 +396,8 @@ because every pass varies a little.
 - **Gemma 4, Flint, Inkling 2 and Muse Glimmer.** The guard reads the thought channel (Flint: the
   `<think>` block; Inkling 2: its `<|content_thinking|>` blocks, counted across the blocks of one
   response; Muse Glimmer: its `to=self` messages) the model opens and counts its tokens, and
-  `conclude` closes it as a reached budget does: Inkling 2 with the guidance and `<|end_message|>`,
-  Flint with the guidance and `</think>`, Gemma 4 with the guidance and `<channel|>`, Muse Glimmer
+  `conclude` closes it as a reached budget does: Inkling 2 with the guidance, `<|end_message|>` and
+  the next message's `<|message_model|>`, Flint with the guidance and `</think>`, Gemma 4 with the guidance and `<channel|>`, Muse Glimmer
   with the guidance, `<|eom|>` and the next message's header. DeepSeek-V4.1 concludes as Qwen does, with the same guidance and
   its own `</think>` token.
 - It applies to constrained requests too (tool constraints, `response_format`): the control span
@@ -356,6 +439,8 @@ anything but `low`, `medium` and `xhigh`. NInfer renders each value once when th
 and a request for a value the template rejects renders with the nearest accepted value, a tie
 rounding up: on Qwen3.8, `high` and `max` render as `xhigh` and `minimal` as `low`, so clients such
 as Claude Code that send `high` work against it, while a template that accepts `high` receives it.
+DeepSeek-V4.1 accepts `low`, `high` and `max` and renders `xhigh` as `high`, as its release's chat
+template does.
 This applies to every endpoint, `chat_template_kwargs.reasoning_effort`,
 `--default-reasoning-effort` and the CLI's `--reasoning-effort`. `off` is accepted as an alias for
 `none` (disabling thinking), and both map to whichever disable keyword the template accepts (`none`,
@@ -366,7 +451,9 @@ record the effort the client asked for.
 
 `--default-reasoning-effort` sets the effort for requests that name none. It yields to everything
 the request decides: a request effort replaces it, and a request that disables thinking, forces a
-tool call or prefills the assistant turn is served as if it were unset. `none` turns thinking off
+tool call or prefills the assistant turn is served as if it were unset. A structured response
+without a request-level thinking mode, effort or budget also skips the server default.
+On Mistral 5 this selects low effort, and the response grammar starts at the answer. `none` turns thinking off
 by default; any other value conflicts with `--no-thinking` and fails startup. Request logs record
 only the effort a request named itself: one the server default filled in is logged as `null`, and
 `server_start` records the default as `default_reasoning_effort`.

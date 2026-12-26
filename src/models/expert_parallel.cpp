@@ -69,25 +69,40 @@ std::vector<double> default_expert_split(const artifact::Reader& reader,
                                          const std::function<bool(std::string_view)>& loaded,
                                          const std::function<bool(std::string_view)>& expert,
                                          std::span<const std::uint64_t> free_bytes,
-                                         std::span<const double> speed) {
+                                         std::span<const double> speed,
+                                         std::optional<std::uint64_t> reserve) {
     if (free_bytes.size() < 2 || speed.size() != free_bytes.size()) {
         throw std::invalid_argument("an expert split needs the free bytes and speed of each rank");
     }
-    // State, workspace and the CUDA context beside the weights: the sequences' state and the
-    // activation planes on rank 0, a peer's planes, workspace and exchange buffers.
-    constexpr std::uint64_t kFirstMargin = 3ULL << 30, kPeerMargin = 1ULL << 30;
     const std::uint64_t divided =
         stored_bytes(reader, [&](std::string_view name) { return loaded(name) && expert(name); });
     const std::uint64_t first =
         stored_bytes(reader, [&](std::string_view name) { return loaded(name) && !expert(name); });
     if (divided == 0) { return std::vector<double>(speed.begin(), speed.end()); }
-    std::vector<double> capacity(free_bytes.size());
-    for (std::size_t rank = 0; rank < free_bytes.size(); ++rank) {
-        const std::uint64_t whole = rank == 0 ? kFirstMargin + first : kPeerMargin;
-        capacity[rank] =
-            free_bytes[rank] > whole ? double(free_bytes[rank] - whole) / double(divided) : 0.0;
+    return fill_shares(speed, expert_capacities(free_bytes, first, divided, reserve));
+}
+
+std::vector<std::uint64_t> expert_bytes(const artifact::Reader& reader,
+                                        std::span<const std::string> names, std::uint32_t experts) {
+    std::vector<std::uint64_t> out(experts, 0);
+    for (const std::string& name : names) {
+        const auto& binding        = reader.directory().bindings.at(name);
+        const std::uint64_t values = binding.elements / experts;
+        std::size_t e              = 0;
+        for (const auto& part : binding.parts) {
+            const auto& shape = reader.geometry(part.object).shape;
+            const double size = double(artifact::object_bytes(reader.directory().object(part.object))) /
+                                double(std::accumulate(shape.begin(), shape.end(), std::uint64_t{1},
+                                                       std::multiplies<>()));
+            for (auto left = (part.end - part.begin) / values; left > 0; --left) {
+                out.at(e++) += std::uint64_t(size * double(values));
+            }
+        }
+        if (e != experts || binding.elements % experts != 0) {
+            throw artifact::ArtifactError(name + ": its parts are not whole experts");
+        }
     }
-    return fill_shares(speed, capacity);
+    return out;
 }
 
 ExpertOwners place_experts(std::uint32_t experts, std::size_t layers,
@@ -116,9 +131,15 @@ ExpertOwners place_experts(std::uint32_t experts, std::size_t layers,
                                     std::to_string(counts.size()) + " layers, the model " +
                                     std::to_string(layers));
     }
+    if (!bytes.empty() && bytes.size() != layers) {
+        throw std::invalid_argument("expert placement: sizes of " + std::to_string(bytes.size()) +
+                                    " layers, the model has " + std::to_string(layers));
+    }
     const std::size_t ranks = ends.size() - 1;
     ExpertOwners owners(layers, std::vector<std::vector<std::uint32_t>>(ranks));
     std::vector<std::uint32_t> order(experts);
+    std::vector<double> shares;
+    for (std::size_t r = 0; r < ranks; ++r) { shares.push_back(double(ends[r + 1] - ends[r])); }
     for (std::size_t layer = 0; layer < layers; ++layer) {
         std::iota(order.begin(), order.end(), 0U);
         if (!counts.empty()) {
@@ -132,10 +153,21 @@ ExpertOwners place_experts(std::uint32_t experts, std::size_t layers,
                 return routed[a] > routed[b];
             });
         }
+        std::vector<std::uint64_t> cuts(ends.begin(), ends.end());
+        if (!bytes.empty()) {
+            std::vector<std::uint64_t> filled; // the bytes of the order's first i + 1 experts
+            for (const std::uint32_t e : order) {
+                filled.push_back((filled.empty() ? 0 : filled.back()) + bytes[layer].at(e));
+            }
+            const auto at = split_shares(filled.back(), std::span(filled).first(experts - 1), shares);
+            for (std::size_t r = 1; r < ranks; ++r) {
+                cuts[r] = std::uint64_t(std::ranges::lower_bound(filled, at[r]) - filled.begin()) + 1;
+            }
+        }
         for (std::size_t r = 0; r < ranks; ++r) {
             auto& held = owners[layer][r];
-            held.assign(order.begin() + std::ptrdiff_t(ends[r]),
-                        order.begin() + std::ptrdiff_t(ends[r + 1]));
+            held.assign(order.begin() + std::ptrdiff_t(cuts[r]),
+                        order.begin() + std::ptrdiff_t(cuts[r + 1]));
             std::sort(held.begin(), held.end());
         }
     }
@@ -175,13 +207,20 @@ std::string describe_expert_owners(const ExpertOwners& owners,
         }
     }
     for (std::size_t r = 0; r < ranks; ++r) {
+        std::size_t least = owners.front()[r].size(), most = least;
+        for (const auto& layer : owners) {
+            least = std::min(least, layer[r].size());
+            most  = std::max(most, layer[r].size());
+        }
+        out += (r == 0 ? "" : ", ") + std::to_string(least) +
+               (most != least ? " to " + std::to_string(most) : "");
+        if (counts.empty()) { continue; }
         char percent[32];
         std::snprintf(percent, sizeof(percent), "%.1f%%", total > 0 ? 100.0 * share[r] / total : 0.0);
-        out += (r == 0 ? "" : ", ") + std::to_string(owners.front()[r].size()) +
-               (r == 0 ? " (" + std::string(percent) + " of the profile's routes)"
-                       : " (" + std::string(percent) + ")");
+        out += r == 0 ? " (" + std::string(percent) + " of the profile's routes)"
+                      : " (" + std::string(percent) + ")";
     }
-    return out;
+    return counts.empty() ? out + " a block" : out;
 }
 
 } // namespace ninfer::models

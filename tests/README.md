@@ -253,11 +253,11 @@ uses native Program storage and the production prefill route; select the draft c
 the artifact:
 
 ```bash
-cmake --build build -j --target ninfer_qwen3_5_dflash_prefill_real_test
+cmake --build build -j --target ninfer_tests
 NINFER_TEST_ARTIFACT=$PWD/out/qwen3_8_27b_nvfp4.ninfer \
-  build/tests/ninfer_qwen3_5_dflash_prefill_real_test dflash2
+  build/tests/ninfer_tests ninfer_qwen3_5_dflash_prefill_real_test dflash2
 NINFER_TEST_ARTIFACT=$PWD/out/qwen3_6_35b_a3b.ninfer \
-  build/tests/ninfer_qwen3_5_dflash_prefill_real_test dflash
+  build/tests/ninfer_tests ninfer_qwen3_5_dflash_prefill_real_test dflash
 ```
 
 The Engine test uses an artifact containing DFlash2 and checks output budgets, speculative activity,
@@ -292,13 +292,14 @@ the fixed Engine fixture does not define bit parity across arbitrary floating-po
 named, as the CLI does without `--spec`: one request drafts with the drafter the Engine chooses
 (Qwen3.5-core DFlash2 or MTP, DeepSeek-V4.1 DSpark), whose rounds run and keep drafts; the
 configuration `options()` reports, named, writes the same greedy tokens; two requests run without
+drafts, or with DeepSeek-V4.1's host or disk experts draft and write the tokens of decoding without
 drafts. `NINFER_AUTO_SPEC_FIT_CONTEXT` names a window that fits the device without the drafts but
 not beside them, where the Engine loads again without drafts and generates;
 `NINFER_AUTO_SPEC_MTP_CONTEXT` names one that fits beside the MTP block but not beside DFlash2,
 where the Engine loads again with the block and drafts. `NINFER_AUTO_SPEC_EXPERTS`
 (`host` or `disk`) places the routed experts, `NINFER_AUTO_SPEC_NGRAM_TABLE=off` leaves out
 DeepSeek-V4.1's Engram table, and `NINFER_AUTO_SPEC_EXPECT=none` checks a configuration that runs
-without drafts:
+without drafts, as DeepSeek-V4.1's disk experts do on a card with less than 30 GiB of memory:
 
 ```bash
 cmake --build build -j --target ninfer_tests
@@ -318,6 +319,14 @@ The CPU grammar and protocol tests and the GPU sampling/speculative tests qualif
 ```bash
 ctest --test-dir build --output-on-failure -R 'ninfer_(structured_output|sampling|speculative_round|openai_schema|openai_responses|anthropic_schema|cli_options|prompt_input|tool_call_parser|qwen3_5_frontend|qwen3_5_structured_round)_test$'
 ```
+
+For the Mistral 5 [tool replay check](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html#prefix-reuse),
+start a fresh loopback server with NemoChonk Nano 95B A7B Preview MXFP4,
+`--max-context 8192 --host-cache-mib 2048 --spec mtp --draft-tokens 2`. Run
+`python3.11 tests/test_mistral5_tool_replay_live.py --port 8080`. It changes one argument
+after a long reply and checks how many tokens the next request reuses. Exit 77 means
+the model did not produce the required conversation. Use `--spec none` on the server
+to check ordinary decoding.
 
 `tests/test_structured_output_live.py` runs a temporary loopback server and validates completed
 outputs with the independent Python `jsonschema` validator. Use Python 3.11 with `requests` and
@@ -372,7 +381,7 @@ an optional JSON list of `{name, schema}` application schemas; these are compile
 No model or inference HTTP server is used by these tools.
 
 ```bash
-cmake --build build --target ninfer_structured_output_test ninfer_unicode_scalar_output_test ninfer_native_schema_probe --parallel 2
+cmake --build build --target ninfer_tests ninfer_native_schema_probe --parallel 2
 ctest --test-dir build -R '^ninfer_(structured_output|unicode_scalar_output)_test$' --output-on-failure
 python3 tests/text/native_schema_oracle.py --emit-corpus corpus.jsonl --report oracle.json
 build/tests/ninfer_native_schema_probe < corpus.jsonl > native.jsonl

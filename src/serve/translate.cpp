@@ -316,6 +316,9 @@ ninfer::PromptInput to_prompt_input(const GenerationRequest& request,
             if (part.kind == ContentKind::Text) {
                 ninfer::MessagePart text;
                 text.text = part.text;
+                // A result's first text follows its error mark.
+                text.continues_previous =
+                    part.continues_previous || (part_index == 0 && !message.parts.empty());
                 message.parts.push_back(std::move(text));
                 if (part.text.size() > std::numeric_limits<std::uint32_t>::max() - text_bytes) {
                     throw std::invalid_argument("cacheable instruction text exceeds uint32");
@@ -486,6 +489,7 @@ ninfer::RequestOptions to_request_options(const GenerationRequest& request,
     options.execution.banned_scripts = request.banned_scripts.value_or(server.banned_scripts);
     options.execution.logprobs       = request.logprobs;
     options.execution.readout_tokens = request.readout_tokens;
+    options.execution.prompt_logprobs = request.prompt_logprobs;
     options.execution.speculative_drafting = request.speculative_drafting;
     options.output.raw                     = request.raw_output;
     options.output.preserve_special_tokens =

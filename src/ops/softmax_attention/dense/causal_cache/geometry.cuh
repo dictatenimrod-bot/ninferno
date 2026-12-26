@@ -23,10 +23,14 @@ struct CausalAttentionGeometry {
     static constexpr int ModelQHeads         = GroupSize * ModelKVHeads;
     static constexpr int SmallTSplitScale    = SmallTSplitScaleValue;
     static constexpr int SmallTMaximumSplits = 85 * SmallTSplitScale;
+    // The widest call the small-T kernels take: at most 48 query rows a KV head, and eight columns.
+    static constexpr int SmallTWidest = 48 / GroupSize < 8 ? 48 / GroupSize : 8;
 };
 
 using CausalD256H24Kv4 = CausalAttentionGeometry<6, 4, 1>;
 using CausalD256H16Kv2 = CausalAttentionGeometry<8, 2, 2>;
+// Qwen3.5's 9B and 4B (16 over 4) and, as a run of two KV heads, its 2B and 0.8B (8 over 2).
+using CausalD256H16Kv4 = CausalAttentionGeometry<4, 4, 1>;
 
 // Dense Qwen3.5 4B/9B: 16 query heads over 4 KV heads (group 4), head dimension 256. Volta's
 // split-KV small-T kernels are compiled for it as a third compile-time profile, so decode and
@@ -64,6 +68,10 @@ decltype(auto) with_causal_geometry(std::int32_t query_heads, std::int32_t kv_he
     const std::int32_t group = query_heads / kv_heads;
     if (group == CausalD256H24Kv4::GroupSize) {
         return f.template operator()<CausalD256H24Kv4>();
+    case CausalD256H16Kv4::GroupSize:
+        return f.template operator()<CausalD256H16Kv4>();
+    default:
+        return f.template operator()<CausalD256H16Kv2>();
     }
     if (group == CausalD256H16Kv4::GroupSize) {
         return f.template operator()<CausalD256H16Kv4>();

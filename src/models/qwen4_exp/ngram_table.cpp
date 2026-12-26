@@ -17,14 +17,15 @@
 #include <thread>
 #include <utility>
 
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+#    include <xmmintrin.h>
+#endif
+
 #ifdef _WIN32
 #    ifndef _WIN32_WINNT
 #        define _WIN32_WINNT 0x0602
 #    endif
-#    ifndef NOMINMAX
-#        define NOMINMAX
-#    endif
-#    include <windows.h>
+#    include "core/windows_read.h"
 #else
 #    include <cerrno>
 #    include <fcntl.h>
@@ -39,6 +40,29 @@
 
 namespace ninfer::models::qwen4_exp {
 namespace {
+
+// A fully resident table has no misses to sort. Request the cache lines of a later row
+// while copying the current one. Every id has already passed the batch bounds check.
+void gather_resident(const std::uint8_t* base, std::size_t stride,
+                     std::span<const std::uint64_t> ids, std::uint8_t* out) {
+    constexpr std::size_t ahead = 12;
+    for (std::size_t i = 0; i < ids.size(); ++i) {
+        if (i + ahead < ids.size()) {
+            const auto* row = base + ids[i + ahead] * stride;
+            for (std::size_t offset = 0; offset < stride; offset += 64) {
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+                _mm_prefetch(reinterpret_cast<const char*>(row + offset), _MM_HINT_T2);
+#elif defined(__GNUC__) || defined(__clang__)
+                __builtin_prefetch(row + offset, 0, 1);
+#else
+                (void)row;
+#endif
+            }
+        }
+        std::memcpy(out + i * stride, base + ids[i] * stride, stride);
+    }
+}
+
 
 // Direct reads cover whole 4 KiB blocks at 4 KiB-aligned file offsets into 4 KiB-aligned memory.
 constexpr std::uint64_t kAlign = 4096;
@@ -131,7 +155,7 @@ struct NgramTableReader::File {
     File(std::filesystem::path file, NgramIo mode) : io(mode), path(std::move(file)) {
 #ifdef _WIN32
         // Random access: the cache manager does not read ahead past each row.
-        DWORD flags = FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS;
+        DWORD flags = FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS;
         if (io == NgramIo::Direct) { flags |= FILE_FLAG_NO_BUFFERING; }
         handle = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
                              flags, nullptr);
@@ -226,15 +250,9 @@ struct NgramTableReader::File {
         bytes = std::min<std::size_t>(bytes, 1U << 30U);
         for (;;) {
 #ifdef _WIN32
-            OVERLAPPED position{};
-            position.Offset     = static_cast<DWORD>(offset & 0xffffffffULL);
-            position.OffsetHigh = static_cast<DWORD>(offset >> 32U);
-            DWORD done          = 0;
-            if (!ReadFile(handle, destination, static_cast<DWORD>(bytes), &done, &position)) {
-                if (GetLastError() == ERROR_HANDLE_EOF) { return 0; }
-                fail_read();
-            }
-            return done;
+            const auto done = read_overlapped(handle, offset, destination, bytes);
+            if (!done) { fail_read(); }
+            return *done;
 #else
             const ssize_t done =
                 ::pread(descriptor, destination, bytes, static_cast<off_t>(offset));
@@ -1055,32 +1073,34 @@ void NgramTableReader::submit(std::span<const std::uint64_t> row_ids, std::span<
     admissions_.clear();
     copies_.clear();
     std::uint64_t hits = 0;
-    std::unique_lock cache_lock(cache_mutex_, std::defer_lock);
-    if (cache_) { cache_lock.lock(); }
-    for (std::size_t i = 0; i < row_ids.size(); ++i) {
-        if (cache_ && cache_->copy(row_ids[i], out.data() + i * rb)) {
+    if (options_.residency == NgramResidency::Ram) {
+        gather_resident(resident_->data(), rb, row_ids, out.data());
+        hits = row_ids.size();
+    } else {
+        std::unique_lock cache_lock(cache_mutex_, std::defer_lock);
+        if (cache_) { cache_lock.lock(); }
+        for (std::size_t i = 0; i < row_ids.size(); ++i) {
+            if (cache_ && cache_->copy(row_ids[i], out.data() + i * rb)) {
+                ++hits;
+                continue;
+            }
+            if (lookahead_ && lookahead_->copy(row_ids[i], out.data() + i * rb)) {
+                ++hits;
+                if (cache_) { admissions_.push_back(static_cast<std::uint32_t>(i)); }
+                continue;
+            }
+            std::int64_t slot = -1;
+            if (options_.residency == NgramResidency::RamHot && resident_) {
+                slot = hot_slot(row_ids[i]);
+            }
+            if (slot < 0) {
+                misses_.push_back(static_cast<std::uint32_t>(i));
+                continue;
+            }
+            std::memcpy(out.data() + i * rb, resident_->data() + std::uint64_t(slot) * rb, rb);
             ++hits;
-            continue;
         }
-        if (lookahead_ && lookahead_->copy(row_ids[i], out.data() + i * rb)) {
-            ++hits;
-            if (cache_) { admissions_.push_back(static_cast<std::uint32_t>(i)); }
-            continue;
-        }
-        std::int64_t slot = -1;
-        if (options_.residency == NgramResidency::Ram) {
-            slot = static_cast<std::int64_t>(row_ids[i]);
-        } else if (options_.residency == NgramResidency::RamHot && resident_) {
-            slot = hot_slot(row_ids[i]);
-        }
-        if (slot < 0) {
-            misses_.push_back(static_cast<std::uint32_t>(i));
-            continue;
-        }
-        std::memcpy(out.data() + i * rb, resident_->data() + std::uint64_t(slot) * rb, rb);
-        ++hits;
     }
-    if (cache_lock.owns_lock()) { cache_lock.unlock(); }
 #ifndef _WIN32
     // A mapped read past a shortened file can return zeros in the last page or raise SIGBUS.
     // Check once per segment before dispatch. The files must stay immutable during the batch.

@@ -96,7 +96,7 @@ ConstructedFlint construct_flint(const EngineOptions& options, DeviceContext& de
     }
     // A context lookup's drafts a round, apart from the drafter's: a verification takes at most
     // eight rows, the anchor and seven drafts.
-    const std::uint32_t lookup_drafts = runtime::lookup_round_width(
+    const runtime::LookupWidths lookups = runtime::lookup_widths(
         speculative, 7, SpeculativeOptions::kAutomaticLookupDraftTokens, "Flint");
     if (dspine && (speculative.draft_tokens == 0 || speculative.draft_tokens > 7)) {
         throw std::invalid_argument("Flint verifies 1 to 7 drafts a round (--draft-tokens)");
@@ -148,7 +148,7 @@ ConstructedFlint construct_flint(const EngineOptions& options, DeviceContext& de
                                     .experts           = options.expert_residency,
                                     .expert_host_bytes = options.hybrid_experts.host_bytes,
                                     .expert_locked_bytes = options.hybrid_experts.locked_bytes,
-                                    .expert_pinning = {hybrid.routing_profile, options.expert_cache_bytes}};
+                                    .expert_pinning = models::expert_pinning(options)};
     if (dspine) { load.dspine = speculative.draft_model; }
     // Expert parallelism: the routed experts divided over the devices, everything else on the
     // first. Without --tensor-split each device takes a share of its speed that fits beside what
@@ -157,7 +157,8 @@ ConstructedFlint construct_flint(const EngineOptions& options, DeviceContext& de
         load.expert_split = options.tensor_split;
         if (load.expert_split.empty()) {
             load.expert_split = models::flint::default_expert_split(
-                reader, rank_free_bytes(device), rank_copy_bandwidth(device), load.dspine);
+                reader, rank_free_bytes(device), rank_copy_bandwidth(device), load.dspine,
+                options.first_device_reserve_bytes);
         }
         if (hot) {
             const auto config = models::flint::parse_text_config(
@@ -165,7 +166,7 @@ ConstructedFlint construct_flint(const EngineOptions& options, DeviceContext& de
             const std::vector<std::size_t> widths(config.moe_layers(),
                                                   std::size_t(config.num_experts));
             load.expert_counts =
-                models::placement_profile(hybrid.routing_profile, reader.artifact_id(), "flint",
+                models::placement_profile(hybrid.routing_profile, reader.base_artifact_id(), "flint",
                                           widths, reader.directory().expert_counts);
         }
     }
@@ -183,10 +184,11 @@ ConstructedFlint construct_flint(const EngineOptions& options, DeviceContext& de
     auto instance = std::make_unique<FlintInstance>(FlintInstance{
         .model    = nullptr,
         .frontend = models::qwen3_5::make_frontend(
-            model->resources(), {.chat_template_path = options.chat_template_path,
-                                 .architecture       = models::Architecture::Flint,
-                                 .vision_enabled     = false,
-                                 .max_context        = options.max_context}),
+            model->resources(), {.chat_template_path      = options.chat_template_path,
+                                 .architecture            = models::Architecture::Flint,
+                                 .vision_enabled          = false,
+                                 .max_context             = options.max_context,
+                                 .thinking_budget_message = options.thinking_budget_message}),
         .executor = nullptr,
         .capacity = options.max_context});
     frontend_phase.complete();
@@ -197,7 +199,12 @@ ConstructedFlint construct_flint(const EngineOptions& options, DeviceContext& de
     executor.sequences     = std::clamp<std::uint32_t>(options.max_concurrency, 1, kMaximumConcurrency);
     executor.cuda_graphs   = resolve_cuda_graphs(options, !model->expert_banks().empty());
     executor.draft_tokens  = dspine ? speculative.draft_tokens : 0;
-    executor.lookup_tokens = lookup_drafts;
+    executor.lookup_tokens = lookups.rows;
+    // Several requests verify their drafts in one pass while its rows are few; the Engine plans how
+    // many each request's drafts are worth.
+    executor.shared_rows               = executor.sequences > 1 && (dspine || lookups.rows != 0)
+                                             ? models::flint::Executor::kMaxSharedRows
+                                             : 0;
     executor.dspine        = dspine;
     executor.expert_cache_bytes = options.expert_cache_bytes;
     executor.expert_lock        = hybrid.lock_cache;
@@ -208,6 +215,7 @@ ConstructedFlint construct_flint(const EngineOptions& options, DeviceContext& de
     executor.expert_route_bias_prompts = hybrid.route_bias_prompts;
     executor.expert_disk        = {hybrid.mirror, hybrid.direct};
     executor.kv_cache           = options.kv_cache;
+    executor.kv_page_budget_bytes = std::uint64_t(options.kv_page_budget_mib) << 20;
     // The full-attention blocks carry no rotation and the sliding ones never rotate a distance past
     // their window, so no position takes scaling.
     if (options.rope_yarn || options.rope_yarn_factor > 1.0F || options.rope_scaling_factor > 1.0F) {
@@ -225,7 +233,7 @@ ConstructedFlint construct_flint(const EngineOptions& options, DeviceContext& de
         const std::vector<std::size_t> widths(model->expert_banks().size(),
                                               std::size_t(model->config().num_experts));
         executor.expert_profile =
-            models::expert_profile(hybrid.routing_profile, model->info().artifact_id, "flint",
+            models::expert_profile(hybrid.routing_profile, model->info().base_artifact_id, "flint",
                                    widths, model->info().expert_counts);
     }
     // Causal scoring keeps no context between requests.
@@ -236,16 +244,33 @@ ConstructedFlint construct_flint(const EngineOptions& options, DeviceContext& de
     // sliding-window rings (window + chunk). Where the device cache lacks experts, host and disk
     // experts' prompt steps are spans of several chunks run block by block (Executor::prompt_step),
     // each chunk computing the bits it would alone. A device without room for that chunk's
-    // workspace takes the widest of 1024 and 512 that fits.
-    for (const std::uint32_t chunk : {2048u, 1024u, 512u}) {
-        executor.prefill_chunk = chunk;
-        try {
-            instance->executor =
-                std::make_unique<models::flint::Executor>(*model, device, executor);
-            break;
-        } catch (const models::flint::InsufficientMemory&) {
-            if (chunk == 512) { throw; }
+    // workspace takes the widest of 1024 and 512 that fits. Where the sequences' growing
+    // full-attention caches do not all reach max_context even at the narrowest chunk, they share
+    // the room there is (ExecutorOptions::share_context), as Qwen3.8-Flash-Next's sequences share
+    // their sparse-attention KV: a request waits for the rows of its prompt and output. Drafts the
+    // Engine chose go first (Engine::construct). A KV page pool (--kv-page-budget) takes the place
+    // of the growing caches, and its budget is the room.
+    const bool chosen_drafts =
+        options.speculative.automatic && options.speculative.backend != SpeculativeBackend::None;
+    std::string unshared;
+    for (executor.share_context = false;; executor.share_context = true) {
+        for (const std::uint32_t chunk : {2048u, 1024u, 512u}) {
+            executor.prefill_chunk = chunk;
+            try {
+                instance->executor =
+                    std::make_unique<models::flint::Executor>(*model, device, executor);
+                break;
+            } catch (const models::flint::InsufficientMemory& error) {
+                if (chunk != 512) { continue; }
+                if (executor.share_context || chosen_drafts || executor.sequences < 2 ||
+                    model->expert_banks().empty() || executor.expert_cache_bytes ||
+                    executor.kv_page_budget_bytes) {
+                    throw;
+                }
+                unshared = error.what();
+            }
         }
+        if (instance->executor) { break; }
     }
     device.synchronize();
     program.complete();
@@ -273,6 +298,14 @@ ConstructedFlint construct_flint(const EngineOptions& options, DeviceContext& de
                            ? " at most, growing with the sequences beside an elastic expert cache"
                            : "",
                        double(instance->executor->memory().workspace_bytes) / 1048576.0);
+    if (instance->executor->shared_bytes()) {
+        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Warning,
+                           "Flint: %u sequences of %u positions do not fit (%s); they share the "
+                           "full-attention caches of %u positions, and a request waits for the "
+                           "rows of its prompt and output",
+                           executor.sequences, executor.max_context, unshared.c_str(),
+                           instance->executor->shared_positions());
+    }
     if (model->expert_parallel()) {
         publish_diagnostic(
             options.diagnostic_observer, DiagnosticLevel::Info,
@@ -307,11 +340,11 @@ ConstructedFlint construct_flint(const EngineOptions& options, DeviceContext& de
                                     : "by the first requests");
     }
     instance->record_profile = hybrid.record_profile;
-    if (lookup_drafts != 0) {
+    if (lookups.copies != 0) {
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
                            "Flint: context-lookup speculative decoding, %u-token match, up to %u "
-                           "drafts a round",
-                           speculative.lookup_ngram, lookup_drafts);
+                           "drafts a round for a copy and %u for a table's rows",
+                           speculative.lookup_ngram, lookups.copies, lookups.rows);
     }
     if (dspine) {
         const auto& drafter = *model->dspine();
@@ -319,7 +352,7 @@ ConstructedFlint construct_flint(const EngineOptions& options, DeviceContext& de
                            "Flint: DSpine drafter %s, up to %u drafts a round%s, ring of %u "
                            "positions; weights %.0f MiB, ring, table and workspace %.0f MiB",
                            drafter.name().c_str(), speculative.draft_tokens,
-                           lookup_drafts != 0 ? " where no context lookup matches" : "",
+                           lookups.copies != 0 ? " where no context lookup matches" : "",
                            models::dspine::ring_capacity(drafter.config(), options.max_context),
                            double(drafter.device_bytes()) / 1048576.0,
                            double(instance->executor->memory().drafter_bytes) / 1048576.0);

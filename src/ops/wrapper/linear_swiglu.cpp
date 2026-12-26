@@ -13,6 +13,7 @@
 #include "ops/linear/sm70/sm70_gemm.h"
 #include "ops/linear/sm70/sm70_integer.h"
 #include "ops/linear/sm70/sm70_project.h"
+#include "ops/linear/stq/orbit_linear.h"
 #include "ops/linear/t2/t2_a8.h"
 #include "ops/linear_swiglu/fp8/fp8_linear_swiglu_plan.h"
 #include "ops/linear_swiglu/nvfp4/nvfp4_linear_swiglu_int8_grouped.cuh"
@@ -180,13 +181,29 @@ std::size_t linear_swiglu_workspace_capacity_bytes(QType qtype, std::int32_t gat
                                                    std::int32_t min_tokens,
                                                    std::int32_t max_tokens) {
     validate_policy(policy);
+    if (is_stq(qtype)) {
+        if (min_tokens <= 0 || max_tokens < min_tokens || (gate_up_rows % 2) != 0) {
+            throw std::invalid_argument(
+                "linear_swiglu workspace: invalid profile or token interval");
+        }
+        return detail::orbit_workspace_bytes(gate_up_rows, input_rows, max_tokens);
+    }
+    if (qtype == QType::BF16) {
+        return detail::gguf_swiglu_workspace_bytes({qtype, gate_up_rows, input_rows}, nullptr,
+                                                   min_tokens, max_tokens);
+    }
     const auto routes = [&](std::int32_t lo, std::int32_t hi) {
         return linear_swiglu_route_workspace_bytes(qtype, gate_up_rows, input_rows, policy, lo, hi);
     };
     // Every width of a dense format takes an sm_70 route there, except the NVFP4 int8 family.
     if (policy == LinearPolicy::AllowNvfp4Int8) { return routes(min_tokens, max_tokens); }
-    return detail::sm70::capacity(qtype, gate_up_rows, input_rows, min_tokens, max_tokens,
-                                  sm70_policy(policy), routes);
+    const std::size_t bytes =
+        detail::sm70::capacity(Product::SwiGLU, qtype, gate_up_rows, input_rows, min_tokens,
+                               max_tokens, sm70_policy(policy), routes);
+    // The INT8 prompt route keeps its widths inside the band.
+    return allows_cublas_prefill(policy) && !detail::sm70::precedes_int8_prompts()
+               ? std::max(bytes, routes(min_tokens, max_tokens))
+               : bytes;
 }
 
 std::size_t linear_swiglu_workspace_capacity_bytes(QType qtype, std::int32_t gate_up_rows,
@@ -203,9 +220,13 @@ void linear_swiglu(const Tensor& x, const Weight& gate_up_weight, Tensor& out, L
         throw std::invalid_argument("linear_swiglu: x/out must be BF16");
     }
     const std::int32_t t   = x.ne[1];
-    if (is_gguf(gate_up_weight.qtype)) {
+    if (detail::gguf_or_bf16(gate_up_weight.qtype)) {
         detail::gguf_swiglu(x, gate_up_weight, nullptr, out, ws, stream,
                             gguf::GateActivation::Silu, vector_input);
+        return;
+    }
+    if (is_stq(gate_up_weight.qtype)) {
+        detail::orbit_swiglu(x, gate_up_weight, out, ws, stream);
         return;
     }
     const bool large_shape = x.ne[0] == 5120 && out.ne[0] == 17408 && gate_up_weight.n == 34816 &&
@@ -298,13 +319,7 @@ void linear_swiglu(const Tensor& x, const Weight& gate_up_weight, Tensor& out, L
         throw std::invalid_argument("linear_swiglu: required code/scale alignment is missing");
     }
 
-    // The cuBLAS route first, where it is admitted and wide enough to pay: about 2x the integer
-    // mainloop at 4096 tokens, 1.83x at 1024, and a loss at narrow widths -- hence the width gate
-    // the device profile places rather than an unconditional preference. Everything narrower falls
-    // through to the routes below.
-    if (allows_cublas_prefill(policy) && q4_weight && gate_up_weight.n == 34816 &&
-        gate_up_weight.k == 5120 && detail::cublas_prefill_takes(detail::kCublasGateUp, t) &&
-        detail::w4_cublas_prefill_supported(gate_up_weight, t)) {
+    if (int8_prompt) {
         detail::w4_cublas_swiglu_launch(x, gate_up_weight, out, ws, stream);
         return;
     }
@@ -344,6 +359,11 @@ bool fp32_pair(QType gate, QType up) {
     return packed(gate) && packed(up);
 }
 
+// Two GGUF parents, or one beside a BF16 one as mixed-format files store them.
+bool gguf_pair(QType gate, QType up) {
+    return (is_gguf(gate) || is_gguf(up)) && detail::gguf_or_bf16(gate) && detail::gguf_or_bf16(up);
+}
+
 } // namespace
 
 void linear_swiglu(const Tensor& x, const Weight& gate_weight, const Weight& up_weight, Tensor& out,
@@ -367,8 +387,8 @@ void linear_swiglu(const Tensor& x, const Weight& gate_weight, const Weight& up_
     }
     if (!fp32_pair(gate_weight.qtype, up_weight.qtype)) {
         throw std::invalid_argument(
-            "linear_swiglu: the two-parent form takes GGUF, BF16, row-split Q4/Q5/Q6/Q8/T2, FP8 or "
-            "NVFP4 parents");
+            "linear_swiglu: the two-parent form takes GGUF and BF16 parents, or BF16, row-split "
+            "Q4/Q5/Q6/Q8/T2, FP8 and NVFP4 ones");
     }
     if (x.dtype != DType::BF16 || out.dtype != DType::BF16 || gate_weight.n != up_weight.n ||
         gate_weight.k != up_weight.k || x.ne[0] != gate_weight.k || out.ne[0] != gate_weight.n ||
@@ -376,7 +396,7 @@ void linear_swiglu(const Tensor& x, const Weight& gate_weight, const Weight& up_
         throw std::invalid_argument("linear_swiglu: invalid two-parent shapes");
     }
     // One column through Q4 parents: both rows of a pair in one pass, as the one-parent GEMV.
-    if (x.ne[1] == 1 && !detail::sm70::covers(gate_weight, 1) &&
+    if (x.ne[1] == 1 && !detail::sm70::covers(gate_weight, 1, Product::SwiGLU) &&
         detail::q4_linear_swiglu_two_parent_gemv_supported(gate_weight, up_weight) &&
         x.is_contiguous() && out.is_contiguous() && aligned_to(x.data, 16)) {
         detail::q4_linear_swiglu_two_parent_gemv_launch(x, gate_weight, up_weight, out, stream);
@@ -388,8 +408,8 @@ void linear_swiglu(const Tensor& x, const Weight& gate_weight, const Weight& up_
     // Ternary rows on the integer route: x quantised once for both parents, which share one launch
     // inside the small-T band.
     if (gate_weight.qtype == QType::T2_G128_FP16 && up_weight.qtype == QType::T2_G128_FP16 &&
-        !detail::sm70::covers(gate_weight, x.ne[1]) && detail::t2_a8_admits(policy) &&
-        detail::t2_a8_supported(gate_weight, x.ne[1]) &&
+        !detail::sm70::covers(gate_weight, x.ne[1], Product::Linear) &&
+        detail::t2_a8_admits(policy) && detail::t2_a8_supported(gate_weight, x.ne[1]) &&
         detail::t2_a8_supported(up_weight, x.ne[1]) && x.is_contiguous()) {
         detail::t2_a8_linear_pair(x, gate_weight, up_weight, gate, up, ws, stream);
         silu_mul(gate, up, out, stream);
@@ -407,7 +427,7 @@ std::size_t linear_swiglu_pair_workspace_capacity_bytes(QType gate_qtype, QType 
                                                         std::int32_t min_tokens,
                                                         std::int32_t max_tokens) {
     validate_policy(policy);
-    if (!is_gguf(gate_qtype) || !is_gguf(up_qtype)) {
+    if (!gguf_pair(gate_qtype, up_qtype)) {
         if (!fp32_pair(gate_qtype, up_qtype) || min_tokens <= 0 || max_tokens < min_tokens) {
             throw std::invalid_argument("linear_swiglu workspace: unsupported two-parent form");
         }

@@ -1284,7 +1284,7 @@ std::size_t expert_workspace_bytes(int n, int routes) {
 template <class G>
 void grouped_experts(const Layer& l, const void* const* table, int count, const int* ids,
                      const B* input, B* intermediate, B* products, void* workspace, int n,
-                     int routes, cudaStream_t stream) {
+                     int routes, cudaStream_t stream, bool fast) {
     constexpr int latent = G::latent, width = G::width;
     const int pairs = n * routes;
     const auto r    = ops::gguf::moe_sort_routes(ids, pairs, count, workspace, stream);
@@ -1374,7 +1374,7 @@ void grouped_experts(const Layer& l, const void* const* table, int count, const 
                                     B*, B*, int, int, cudaStream_t, bool);                         \
     template std::size_t expert_workspace_bytes<G>(int, int);                                     \
     template void grouped_experts<G>(const Layer&, const void* const*, int, const int*,           \
-                                     const B*, B*, B*, void*, int, int, cudaStream_t);
+                                     const B*, B*, B*, void*, int, int, cudaStream_t, bool);
 NINFER_MISTRAL5_EXPERTS(Nano)
 NINFER_MISTRAL5_EXPERTS(Flash)
 #undef NINFER_MISTRAL5_EXPERTS

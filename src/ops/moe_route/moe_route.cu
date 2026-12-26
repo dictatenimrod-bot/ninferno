@@ -15,13 +15,13 @@
 #include "core/device_launch.h"
 #include "core/layout.h"
 #include "core/pdl_arch.cuh"
+#include "ops/common/cublas_call.h"
 #include "ops/common/device_route_lookup.h"
 #include "ops/common/device_tier.h"
 #include "ops/common/math.h"
 #include "ops/common/route_order.cuh"
 #include "ops/linear/sm70/sm70_gemm.h"
 
-#include <cublas_v2.h>
 #include <cuda/atomic>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>

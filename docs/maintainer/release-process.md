@@ -112,7 +112,15 @@ The publisher keeps all published releases, tags and assets. A retry can repair 
 draft for the same commit. It never replaces a published asset. The initial local checksum pass
 records the sizes and digests for comparison with the uploaded files. After publication the
 publisher verifies the latest release ID, tag, revision, publication state and complete asset
-inventory against the verified draft. An older published release stays available on its own tag.
+inventory against the verified draft.
+
+If a push returns `master` to an already published commit, a rebuild can produce different bytes
+or a different number of archive parts. The publisher checks the rebuilt files locally. It checks
+the existing release separately by ID, tag, revision and publication state. It downloads only
+the six published checksum manifests, checks their sizes and SHA-256 digests, and compares their
+part lists and checksums with the asset inventory and digests reported by GitHub. A missing,
+extra or mismatched asset fails the check. The retry leaves the assets and the latest tag intact.
+An older published release stays available on its own tag.
 Legacy `native-<commit12>` releases remain valid retry targets; new releases use `YYYY-MM-DD.N`.
 Archive filenames still identify their full source through `<commit12>` and `BUILD-INFO.json`.
 
@@ -219,8 +227,15 @@ files use separate prefixes and are not changed. The client is pinned to `huggin
 Every bucket call of these scripts (`hf_client.py`) retries a transport error or an HTTP 408, 425,
 429 or 5xx answer five times, after 5, 10, 20, 40 and 60 seconds; each call has its own budget,
 so a success restores five retries for the next one. A missing file or another 4xx answer fails at
-once. On 13 November 2026 one `RemoteProtocolError` during a Windows shard's restore failed the
-master release of #340. The noninteractive Hub client disables progress bars before it loads
+once. Retry messages include the HTTP status when available and omit the response text and URLs.
+
+On Windows and Linux, object shards use `--warm-start` for the aggregate and their own snapshot.
+If the service still returns a retryable status or the connection fails after the last retry, the
+shard keeps verified entries and compiles missing objects locally. A cold build can take longer.
+The shard records its baseline even when empty. Invalid credentials, a public bucket and corrupt
+snapshots still fail the native restore. Uploads and required package restores remain mandatory.
+
+The noninteractive Hub client disables progress bars before it loads
 the SDK. Each successful cache save, restore or verified Linux backup prints one summary.
 `quiet-upload-progress.cjs` removes per-chunk updates from GitHub artifact and cache transfers.
 It combines the artifact size, ID, SHA-256 and download link into one line. Transfer retries
@@ -398,8 +413,8 @@ artifact backup of each kind on each of them.
 the branches that have commits master lacks and deletes, under `github-actions/` and
 `native-artifacts/`:
 
-- every cache and backup of a branch that master contains or that no longer exists, so a merge
-  removes the branch's state;
+- every backup of a branch that master contains or that no longer exists, and the branch's compiler
+  caches one day after their last write, so that master's build of the merge can read them;
 - every cache and backup of a branch without a write for three days;
 - on a kept branch, master included, a family or artifact kind whose last write is three days
   older than the branch's newest write: a renamed family or retired Toolkit receives no writes;
@@ -413,8 +428,8 @@ workflow on master may delete. Pod caches, model files and other prefixes are no
 ## Local packaging
 
 Both packagers read CUDA and architecture labels from the configured build tree. Set
-`NINFER_BUILD_ROOT` to that tree. Build release products with benchmarks enabled. Linux accepts
-separate CLI/server binaries or `NINFER_MULTICALL=ON`; CI uses the latter. Run
+`NINFER_BUILD_ROOT` to that tree. Build release products with benchmarks enabled. Both
+packagers require a tree configured with `NINFER_SHARED_RUNTIME=ON`, as CI does. Run
 `scripts/package-release.sh` on the Linux build host, or `scripts\package-release.ps1` on Windows.
 `BUILD-INFO.json` records the version the build's binaries report, which is not part of the archive
 name. Modified local sources add `-dirty`; CI rejects them.
@@ -461,10 +476,11 @@ the archive carries the exact FFmpeg and dav1d release archives in `sources/` wi
 texts, and `BUILD-INFO.json` records their digests and options beside the NInfer source revision.
 Both CUDA packages of a universal archive must link the same releases.
 
-**Asset sizes.** Every executable links every device image. Native packages use 1900 MiB archive
+**Asset sizes.** The private runtime of each CUDA family holds the family's device images, on Windows
+together with the kernel DLL. Native packages use 1900 MiB archive
 volumes to remain below GitHub's 2 GiB asset limit. This does not remove MSVC's linked-image limit
-or the hosted runner's memory and build-time limits. All three CUDA 13.4 Windows executables
-exceeded the linker limit after PTX pruning; see the kernel DLL change and validation record above.
+or the hosted runner's memory and build-time limits. The kernel DLL keeps every Windows image below
+the loader's limit ([Native publication](#native-publication), step 1).
 
 **Smoke-test the launcher default on the real card.** A desktop holding 2-3 GiB of a 24 GB card
 refuses the default DFlash2 profile, both on the engine's runtime reservation and, on Windows, on

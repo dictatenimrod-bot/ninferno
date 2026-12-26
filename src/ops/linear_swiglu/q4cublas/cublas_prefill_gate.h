@@ -47,4 +47,25 @@ inline constexpr CublasPrefillFamily kCublasAttnInput{"w4_cublas/q4_q5_attn_inpu
                                                       std::int32_t min_tokens,
                                                       std::int32_t max_tokens);
 
+// The exact products of NVFP4 matrices (nvfp4_cublas_exact) have no compiled gate: a device profile
+// names their widths, past this many tokens, for the shapes it measured and for no other
+// (`nvfp4_cublas/<rows>x<k>`, ops/linear/nvfp4/nvfp4_general_routes.h).
+inline constexpr std::int32_t kNvfp4CublasFloorTokens = 128;
+
+// Whether some call of min_tokens..max_tokens columns of a [rows, cols] matrix takes that route on
+// the current device; false before Ampere and where cuBLAS cannot start.
+[[nodiscard]] bool nvfp4_cublas_exact_takes(std::int32_t rows, std::int32_t cols,
+                                            std::int32_t min_tokens, std::int32_t max_tokens);
+
+// The int8 forms of NVFP4 matrices (nvfp4_cublas_write), which --fast-prefill admits, are written
+// once a prompt pass whatever its rows. That paid from the same floor on every card measured (RTX
+// 3090, RTX 4090, RTX A5000 and Quadro RTX 6000); a measured shape's profile bands
+// (`nvfp4_cublas_int8/<rows>x<k>`, `on` or `off`) name the passes of a card where it does not.
+
+// Whether some pass of min_tokens..max_tokens rows takes a [rows, cols] matrix in that form on the
+// current device: a card from Turing to Ada, whose int8 tensor cores outrun its BF16 ones. Pascal
+// and Volta have none, and Blackwell multiplies NVFP4 matrices by NVFP4 rows faster.
+[[nodiscard]] bool nvfp4_cublas_int8_takes(std::int32_t rows, std::int32_t cols,
+                                           std::int32_t min_tokens, std::int32_t max_tokens);
+
 } // namespace ninfer::ops::detail

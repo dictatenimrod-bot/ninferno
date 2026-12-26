@@ -311,11 +311,11 @@ that reads no memory: a routed launch's work list, token map and expert rows are
 so such a kernel waits before it reads them. Attention over the KV cache
 stays an ordinary launch; it has no weights to stage and measured no faster as a dependent.
 
-The Gemma 4, Flint, Inkling 2 and Flash-Next kernels and the GGUF vector products are compiled for
-every architecture of a build, so they use the form in `src/core/pdl_arch.cuh`: the grid dependency
-instructions exist only in the sm_90+ images, and `pdl::launch_arch()` adds the programmatic
+The Gemma 4, Flint, Inkling 2, Muse Glimmer and Flash-Next kernels and the GGUF vector products are
+compiled for every architecture of a build, so they use the form in `src/core/pdl_arch.cuh`: the grid
+dependency instructions exist only in the sm_90+ images, and `pdl::launch_arch()` adds the programmatic
 attribute only on an sm_90+ device, while the stream captures a CUDA Graph, inside a
-`pdl::ArchScope` (`src/core/pdl_scope.h`). Those four executors open the scope around their
+`pdl::ArchScope` (`src/core/pdl_scope.h`). Those five executors open the scope around their
 decode-graph captures (Flash-Next's also runs Qwen4-35B-A3B, Edge0 and dense Qwen4); Qwen3.5-core
 and DeepSeek-V4.1 open none, and their launches stay ordinary: with a scope around its decode
 capture, Qwen3.8-27B in IQ3_S decoded at 107.4 instead of 112.5 tok/s on an RTX 5090. Short kernels
@@ -363,6 +363,16 @@ pending, so the refill can overwrite bytes a lane has not read. The helper's pro
 reads first. Two tensor-parallel ranks on one RTX 5090 showed the race as wrong values in one warp's
 rows of an FP8 share; `ninfer_tma_shared_card_test` runs two ranks' FP8 and NVFP4 shares on two
 streams of one card and compares each output with the same call run alone.
+
+#### cuBLAS
+
+Take cuBLAS through `ops/common/cublas_call.h`. A process keeps one handle a device, and a handle
+runs its products on the stream it was last given, while two models on one GPU, or two ranks of one
+card, launch from threads of their own. A `CublasCall` sets the stream, the pointer mode and the
+math mode and keeps the handle locked until it goes out of scope: open one around the products it
+serves, and no second one for the same device inside it. An object that creates a handle for itself
+(Mistral 5's executor, the vision towers of DeepSeek-V4.1 and Inkling 2) needs no lock.
+`tests/ops/test_cublas_call.cpp` checks both properties with two threads.
 
 ## 5. State, workspace, naming, and dependencies
 
@@ -444,10 +454,10 @@ Enforce the boundary in code and build ownership:
 The owning family registers its implementation in `src/ops/<family>/sources.cmake`; Linear
 delegates to one explicit manifest per numeric format. A family manifest includes its wrappers
 even when they live in the horizontal `wrapper/` directory. Ordinary sources contribute to
-`ninfer_ops`; the three NVFP4 sources requiring non-RDC compilation contribute to
+`ninfer_ops`; the seven NVFP4 sources requiring non-RDC compilation contribute to
 `ninfer_nvfp4_non_rdc` from their owning manifests. The FP8 A8, NVFP4 W4A4/A4, fast NVFP4 prompt
-and Volta projection units contribute to `ninfer_ops` too; `src/ops/CMakeLists.txt` compiles them
-for their tier's architecture alone (`ninfer_ops_route_family`), so their entry points must refuse
+and FP16 projection units contribute to `ninfer_ops` too; `src/ops/CMakeLists.txt` compiles them
+for the architectures of their tiers alone (`ninfer_ops_route_family`), so their entry points must refuse
 other cards before a launch. Shape files retain their `.cpp` or `.cu`
 language and separate translation units. See [Build system](https://iamwavecut.github.io/ninfer-all/docs/maintainer/build-system.html) for the target policy.
 

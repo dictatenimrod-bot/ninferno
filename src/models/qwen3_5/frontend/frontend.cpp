@@ -9,6 +9,7 @@
 #include "models/qwen3_5/frontend/gemma_output.h"
 #include "models/qwen3_5/frontend/hy4_output.h"
 #include "models/qwen3_5/frontend/inkling_output.h"
+#include "models/qwen3_5/frontend/maintained_template.h"
 #include "models/qwen3_5/frontend/muse_output.h"
 #include "models/qwen3_5/frontend/media_cache.h"
 #include "models/qwen3_5/frontend/mistral5_output.h"
@@ -19,6 +20,7 @@
 #include "models/qwen3_5/frontend/tool_call_parser.h"
 #include "models/qwen3_5/frontend/ngram_sources.h"
 #include "models/qwen3_5/program/prefix/block_keys.h"
+#include "runtime/engine/diagnostics.h"
 #include "text/unicode.h"
 #include "text/bad_words.h"
 #include "text/banned_scripts.h"
@@ -389,7 +391,7 @@ void validate_tokenizer_config(const FrontendResources& resources) {
 
 fi::CompiledChatTemplate compile_chat_template(const FrontendResources& resources,
                                                const std::filesystem::path& override_path,
-                                               bool qwen = true) {
+                                               const DiagnosticObserver* diagnostics, bool qwen) {
     if (qwen) { validate_tokenizer_config(resources); }
     nlohmann::ordered_json tokens = nlohmann::ordered_json::object();
     const auto config             = nlohmann::ordered_json::parse(resources.tokenizer_config_json);
@@ -421,7 +423,30 @@ fi::CompiledChatTemplate compile_chat_template(const FrontendResources& resource
             throw std::invalid_argument("cannot read chat template: " + name);
         }
     }
-    return fi::CompiledChatTemplate::resolve(source, std::move(name), std::move(tokens));
+    const auto maintained = override_path.empty() ? fi::maintained_template(source) : std::nullopt;
+    const DiagnosticObserver observer = diagnostics ? *diagnostics : DiagnosticObserver{};
+    if (maintained && maintained->replaces) {
+        runtime::publish_diagnostic(
+            observer, DiagnosticLevel::Info,
+            "chat template: the artifact stores an earlier text of NInfer's %.*s template; the "
+            "current one renders in its place",
+            static_cast<int>(maintained->release.size()), maintained->release.data());
+        return fi::CompiledChatTemplate::resolve(maintained->source, std::string(maintained->name),
+                                                 std::move(tokens));
+    }
+    auto compiled = fi::CompiledChatTemplate::resolve(source, std::move(name), tokens);
+    if (maintained && qwen) {
+        compiled.set_fallback(fi::CompiledChatTemplate::resolve(
+            maintained->source, std::string(maintained->name), std::move(tokens)));
+        runtime::publish_diagnostic(
+            observer, DiagnosticLevel::Info,
+            "chat template: %.*s's official text; NInfer's %.*s renders the conversations it "
+            "refuses (a system or developer message after the first message, tool results without "
+            "their user message)",
+            static_cast<int>(maintained->release.size()), maintained->release.data(),
+            static_cast<int>(maintained->name.size()), maintained->name.data());
+    }
+    return compiled;
 }
 
 [[noreturn]] void throw_processor_error(const fi::ProcessorError& error) {
@@ -461,6 +486,7 @@ std::vector<fi::ChatMessage> convert_messages(std::vector<ChatMessage> messages)
             switch (part.kind) {
             case MessagePartKind::Text:
                 target.parts.push_back(fi::ChatPart::text_part(std::move(part.text)));
+                target.parts.back().continues_previous = part.continues_previous;
                 break;
             case MessagePartKind::Media: {
                 if (part.media.bytes.empty()) {
@@ -1113,7 +1139,8 @@ ModelSamplingDefaults default_sampling(Architecture architecture) {
     }
     if (architecture == Architecture::Inkling2) {
         // Inkling 2's generation_config.json (temperature 1.0, no truncation), thinking or not,
-        // with top_k held at the 64 candidates the sampler keeps.
+        // with top_k held at the 64 candidates the sampler keeps. A model of its architecture may
+        // name its own (artifact_sampling).
         sampling.thinking      = {.temperature       = 1.0F,
                                   .top_k             = kSamplingTopKCap,
                                   .top_p             = 1.0F,
@@ -1184,11 +1211,37 @@ ModelSamplingDefaults default_sampling(Architecture architecture) {
     return with_post_thinking(sampling);
 }
 
+namespace {
+
+// `sampling` with the temperature and top-p of the artifact's generation_config.json where it names
+// them: Neutrino-2, an Inkling 2 by its architecture, recommends 0.6 and 0.95.
+ModelSamplingDefaults artifact_sampling(ModelSamplingDefaults sampling,
+                                        const FrontendResources& resources) {
+    const Json config =
+        parse_resource_json(resources.generation_config_json, "generation_config.json");
+    const auto value = [&](const char* name, float fallback, float least, float most) {
+        if (!config.contains(name) || config.at(name).is_null()) { return fallback; }
+        const Json& stated = config.at(name);
+        const float out    = stated.is_number() ? stated.get<float>() : -1.0F;
+        if (!(out >= least && out <= most)) {
+            throw std::invalid_argument(std::string("generation_config.json: ") + name +
+                                        " outside its range");
+        }
+        return out;
+    };
+    sampling.thinking.temperature = value("temperature", sampling.thinking.temperature, 0.0F, 2.0F);
+    sampling.thinking.top_p       = value("top_p", sampling.thinking.top_p, 1e-6F, 1.0F);
+    sampling.non_thinking         = sampling.thinking;
+    return with_post_thinking(sampling);
+}
+
+} // namespace
+
 class Frontend::Impl {
 public:
     Impl(const FrontendResources& resources, FrontendOptions options)
         : chat_template(
-              compile_chat_template(resources, options.chat_template_path,
+              compile_chat_template(resources, options.chat_template_path, options.diagnostics,
                                     options.architecture != Architecture::Gemma4 &&
                                         options.architecture != Architecture::Mistral5 &&
                                         options.architecture != Architecture::Flint &&
@@ -1246,10 +1299,21 @@ public:
         } else if (gemma_media) {
             fi::GemmaMediaOptions& g = processor.gemma.emplace(gemma_media_options(resources));
             g.max_tokens   = fi::gemma_budget_at_most(options.vision_max_merged_tokens);
+            // At auto detail an image fills its budget: --vision-min-merged takes the next one up.
+            for (const std::uint32_t budget : fi::kGemmaSoftTokenBudgets) {
+                if (g.image_tokens >= options.vision_min_merged_tokens) { break; }
+                g.image_tokens = std::max(g.image_tokens, budget);
+            }
             g.image_tokens = std::min(g.image_tokens, g.max_tokens);
             g.video_tokens = std::min(g.video_tokens, g.max_tokens);
         } else {
             fi::bound_merged_tokens(processor, options.vision_max_merged_tokens);
+        }
+        if (!gemma_media) {
+            processor.image_least_tokens =
+                options.vision_max_merged_tokens == 0
+                    ? options.vision_min_merged_tokens
+                    : std::min(options.vision_min_merged_tokens, options.vision_max_merged_tokens);
         }
         if (options.vision_adaptive_video && vision_enabled &&
             (options.architecture == Architecture::Qwen4Exp ||
@@ -1311,6 +1375,13 @@ public:
             throw std::invalid_argument(
                 "Frontend requires the parsed model tokenizer and public token domain");
         }
+        digits = std::make_shared<const runtime::DigitTokens>(
+            static_cast<TokenId>(tokenizer->vocab_size()),
+            [&](TokenId id) {
+                return tokenizer->is_valid_token(id) ? tokenizer->decode_token_bytes(id)
+                                                     : std::string_view{};
+            },
+            [&](std::string_view text) { return tokenizer->encode(text); });
         ngram_sources_enabled = options.ngram_sources_enabled;
         ngram_archive_enabled = options.ngram_archive_enabled;
         if (ngram_archive_enabled) {
@@ -1323,6 +1394,9 @@ public:
             }
         }
         sampling = default_sampling(options.architecture);
+        if (options.architecture == Architecture::Inkling2) {
+            sampling = artifact_sampling(sampling, resources);
+        }
         for (const int token : tokenizer->default_stop_token_ids()) {
             if (!tokenizer->is_valid_token(token)) {
                 throw std::invalid_argument(
@@ -1371,8 +1445,9 @@ public:
         if (options.architecture == Architecture::Inkling2) {
             // Inkling opens its own <|content_thinking|> block and closes it with <|end_message|>.
             // Early-close control (for --reasoning-loop conclude and --default-thinking-budget)
-            // injects concise conclusion guidance followed by <|end_message|> so Inkling exits
-            // reasoning cleanly and immediately emits either a text answer or a tool call.
+            // injects concise conclusion guidance and <|end_message|>, then opens the next
+            // message, <|message_model|>, whose text or call the model writes. Left to choose
+            // after <|end_message|>, it ended some turns there, without an answer.
             inkling = std::make_shared<const fi::InklingMarkers>(fi::InklingMarkers::from(*tokenizer));
             if (!inkling->complete()) {
                 throw std::invalid_argument("Inkling's tokenizer lacks its block markers");
@@ -1395,6 +1470,7 @@ public:
                                                 "terminal token");
                 }
             }
+            encoded.push_back(inkling->header);
             thinking_control_tokens =
                 std::make_shared<const std::vector<TokenId>>(std::move(encoded));
             return;
@@ -1540,6 +1616,9 @@ public:
     mutable std::unique_ptr<text::BannedScriptsVocabulary> banned_scripts_vocabulary;
     fi::CompiledChatTemplate chat_template;
     std::shared_ptr<const fi::Tokenizer> tokenizer;
+    std::shared_ptr<const runtime::DigitTokens> digits;
+    // The tokens of recent replies (ContextCacheHints::keep_sampled_tokens).
+    std::shared_ptr<fi::SampledRuns> sampled_runs = std::make_shared<fi::SampledRuns>();
     fi::ProcessorOptions processor;
     std::uint32_t video_batch_tokens = 0;
     std::shared_ptr<fi::MediaPreprocessCache> media_cache;
@@ -1642,7 +1721,12 @@ PromptPreparationStats PreparedPrompt::preparation_stats() const noexcept {
         .media_singleflight_waits      = stats.media_singleflight_waits,
         .built_patch_bytes             = stats.built_patch_bytes,
         .reused_patch_bytes            = stats.reused_patch_bytes,
+        .sampled_tokens                = stats.sampled_tokens,
     };
+}
+
+PreparedPrompt::ReplyKeeper PreparedPrompt::take_reply_keeper() noexcept {
+    return data_ == nullptr ? ReplyKeeper{} : std::exchange(data_->reply_keeper, {});
 }
 
 std::span<const TokenId> PreparedPrompt::token_ids() const noexcept {
@@ -1833,6 +1917,7 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
 
     auto prepared              = std::make_unique<PreparedPromptData>();
     PreparedPromptData& result = *prepared;
+    result.digits              = impl_->digits;
     result.tool_call_output    = tool_call_output;
     impl_->assign_lora(result, options.lora);
     // A request that does not draft reads one token: it needs no proposal sources or index.
@@ -1860,6 +1945,9 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
     }
     std::vector<std::optional<std::uint32_t>> message_boundaries;
     std::vector<std::optional<std::uint32_t>> cache_boundaries;
+    fi::SampledRuns* const sampled =
+        cache_hints.keep_sampled_tokens ? impl_->sampled_runs.get() : nullptr;
+    std::optional<fi::OpenRun> open_run;
     if (has_media) {
         fi::Processor processor(*impl_->tokenizer, impl_->chat_template, impl_->processor,
                                 impl_->media_cache);
@@ -1868,7 +1956,7 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
             processed = processor.process(
                 std::move(messages),
                 render_options(options, impl_->tool_call_syntax(), rendered_markers), control,
-                prompt_context);
+                prompt_context, sampled);
         } catch (const fi::ProcessorError& error) { throw_processor_error(error); }
         result.token_ids.assign(processed.input_ids.begin(), processed.input_ids.end());
         result.starts_in_reasoning   = processed.starts_in_reasoning;
@@ -1902,6 +1990,8 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
         result.prepare.media_preprocess_work_seconds =
             processed.stats.media_preprocess_work_seconds;
         result.prepare.tokenize_seconds    = processed.stats.tokenize_seconds;
+        result.prepare.sampled_tokens      = processed.sampled_tokens;
+        open_run                           = processed.open_run;
         result.identity.rewrite_checkpoint = processed.rewrite_checkpoint;
         result.identity.rewrite_execution_frontiers =
             std::move(processed.rewrite_execution_frontiers);
@@ -1916,7 +2006,8 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
         impl_->assign_loop_cd(result);
         const auto tokenize_started = Clock::now();
         fi::EncodedChat encoded     = fi::encode_rendered_chat(
-            *impl_->tokenizer, rendered, static_cast<std::size_t>(prompt_context) + 1U);
+            *impl_->tokenizer, rendered, static_cast<std::size_t>(prompt_context) + 1U,
+            fi::kQwenMediaPads, sampled);
         result.prepare.tokenize_seconds =
             std::chrono::duration<double>(Clock::now() - tokenize_started).count();
         fi::check_preparation_control(control, "tokenization");
@@ -1924,6 +2015,8 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
             throw_context_length_exceeded(impl_->max_context);
         }
         result.token_ids                   = std::move(encoded.input_ids);
+        result.prepare.sampled_tokens      = encoded.sampled_tokens;
+        open_run                           = encoded.open_run;
         result.identity.rewrite_checkpoint = encoded.rewrite_checkpoint;
         result.identity.rewrite_execution_frontiers =
             std::move(encoded.rewrite_execution_frontiers);
@@ -1932,6 +2025,15 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
         assign_text_positions(result);
     }
     (void)checked_token_count(result.token_ids.size());
+    if (open_run) {
+        const auto first = static_cast<std::ptrdiff_t>(open_run->first_token);
+        result.reply_keeper =
+            [tokenizer = impl_->tokenizer, runs = impl_->sampled_runs, before = open_run->before,
+             open = std::vector<int>(result.token_ids.begin() + first, result.token_ids.end())](
+                std::span<const TokenId> reply) {
+                fi::remember_reply(*tokenizer, *runs, before, open, reply);
+            };
+    }
     // A graft occupies positions [0, n) in front of the rendered prompt; every frontier the
     // rendered prompt produced moves by n. Applied before anything holds views into the tokens.
     if (graft) {
@@ -2021,8 +2123,12 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
 std::uint32_t Frontend::count_tokens(PromptInput input, const PreparationControl& control) const {
     fi::check_preparation_control(control);
     const PromptOptions options           = input.options;
+    fi::SampledRuns* const sampled =
+        input.context_cache.keep_sampled_tokens ? impl_->sampled_runs.get() : nullptr;
     const PromptGraft* graft              = impl_->find_graft(options.graft);
     const std::size_t graft_tokens        = graft ? graft_context_slots(*graft) : 0U;
+    const std::size_t prompt_context =
+        impl_->max_context > graft_tokens ? impl_->max_context - graft_tokens : 0U;
     std::vector<fi::ChatMessage> messages = convert_messages(std::move(input.messages));
     const bool has_media =
         std::any_of(messages.begin(), messages.end(),
@@ -2034,7 +2140,8 @@ std::uint32_t Frontend::count_tokens(PromptInput input, const PreparationControl
         const fi::RenderedChat rendered = impl_->chat_template.render(
             messages, render_options(options, impl_->tool_call_syntax()), control);
         const std::uint32_t count = checked_token_count(
-            graft_tokens + fi::encode_rendered_chat(*impl_->tokenizer, rendered).input_ids.size());
+            graft_tokens + fi::count_rendered_chat(*impl_->tokenizer, rendered, prompt_context,
+                                                   fi::kQwenMediaPads, sampled));
         fi::check_preparation_control(control, "tokenization");
         return count;
     }
@@ -2045,7 +2152,8 @@ std::uint32_t Frontend::count_tokens(PromptInput input, const PreparationControl
         return checked_token_count(
             graft_tokens + processor.count_tokens(
                                std::move(messages),
-                               render_options(options, impl_->tool_call_syntax()), control));
+                               render_options(options, impl_->tool_call_syntax()), control,
+                               prompt_context, sampled));
     } catch (const fi::ProcessorError& error) { throw_processor_error(error); }
 }
 
@@ -2053,8 +2161,16 @@ runtime::VisionEmbeddingCache* Frontend::vision_embedding_cache() const noexcept
     return impl_ ? impl_->media_cache.get() : nullptr;
 }
 
-void Frontend::clear_media_cache() const noexcept {
-    if (impl_ && impl_->media_cache) { impl_->media_cache->clear(); }
+void Frontend::clear_caches() const noexcept {
+    if (!impl_) { return; }
+    impl_->sampled_runs->clear();
+    if (impl_->media_cache) { impl_->media_cache->clear(); }
+}
+
+std::shared_ptr<PreparedMediaPayload>
+Frontend::try_allocate_vision_output(std::size_t elements) const {
+    if (!impl_ || !impl_->media_cache) { return {}; }
+    return impl_->media_cache->try_allocate_payload(elements);
 }
 
 MediaCacheSummary Frontend::media_cache_summary() const {
@@ -2094,6 +2210,7 @@ PreparedPrompt Frontend::prepare_tokens(std::vector<TokenId> token_ids, bool all
     }
     auto prepared              = std::make_unique<PreparedPromptData>();
     PreparedPromptData& result = *prepared;
+    result.digits              = impl_->digits;
     result.token_ids           = std::move(token_ids);
     impl_->assign_lora(result, lora);
     if (impl_->ngram_sources_enabled && speculative_drafting) {
@@ -2159,6 +2276,7 @@ PreparedPrompt Frontend::append_read_tokens(PreparedPrompt prompt,
     data.ngram_archive_sources.clear();
     data.ngram_snapshot.reset();
     data.ngram_index.reset();
+    data.reply_keeper = {}; // the reply no longer follows the rendered text
     data.token_ids.insert(data.token_ids.end(), tokens.begin(), tokens.end());
     data.token_types.resize(count, 0);
     data.positions = std::move(positions);
@@ -2218,6 +2336,7 @@ PreparedPrompt Frontend::continue_prompt(const PreparedPrompt& prompt,
     data.graft_frontier        = source.graft_frontier;
     data.lora_scales           = source.lora_scales;
     data.lora_key              = source.lora_key;
+    data.digits                = source.digits;
     data.loop_cd_off           = source.loop_cd_off;
     // A later rewind at or after this one resumes from the end of this prompt.
     if (!generated.empty() && data.identity.reusable) {
@@ -2242,6 +2361,11 @@ PreparedPrompt Frontend::continue_prompt(const PreparedPrompt& prompt,
 std::vector<TokenId> Frontend::tokenize_text(std::string_view text, bool parse_special) const {
     if (impl_ == nullptr) { throw std::logic_error("frontend is empty"); }
     return impl_->tokenizer->encode(text, {.parse_added_tokens = parse_special});
+}
+
+const runtime::DigitTokens& Frontend::digit_tokens() const {
+    if (impl_ == nullptr) { throw std::logic_error("frontend is empty"); }
+    return *impl_->digits;
 }
 
 std::string Frontend::token_bytes(TokenId token) const {
@@ -2469,7 +2593,15 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
         filter  = vocabulary->filter(words);
         grammar = text::GrammarState::with_bad_words(std::move(grammar), filter);
     }
-    if (output.raw) { policy.publish_stop_token = true; }
+    if (output.raw) {
+        // These models open their reasoning themselves, which raw output does not follow.
+        if ((impl_->gemma || impl_->flint || impl_->inkling || impl_->muse) &&
+            (thinking.budget || thinking.loop != ReasoningLoopAction::Off)) {
+            throw std::invalid_argument("raw output of a model that opens its reasoning itself "
+                                        "takes no thinking budget and no reasoning-loop guard");
+        }
+        policy.publish_stop_token = true;
+    }
     // The Muse message the prompt leaves open: a forced call's body, the header of a new turn's
     // first message (`<|start|>assistant`), or else a continued content body.
     std::optional<fi::MuseBlock> muse_start;
@@ -2486,7 +2618,8 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
         impl_->tokenizer, std::move(policy), output, prompt.data_->starts_in_reasoning, thinking,
         impl_->thinking_control_tokens, prompt.data_->tool_call_output, std::move(grammar),
         impl_->gemma, impl_->flint, impl_->deepseek, impl_->inkling, std::move(filter),
-        impl_->compact_close, impl_->hy4, reasoning_call, impl_->mistral5, impl_->muse, muse_start);
+        impl_->compact_close, impl_->hy4, reasoning_call, impl_->mistral5, impl_->muse, muse_start,
+        structured.kind != StructuredOutputKind::None);
 }
 
 const StopPolicy& Frontend::default_stop_policy() const noexcept { return impl_->defaults; }

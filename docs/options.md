@@ -8,6 +8,26 @@ Check syntax and defaults for `ninfer`. The [server flags](https://iamwavecut.gi
 
 Each entry gives the accepted syntax and the default when you omit the flag.
 
+### Input and output format
+
+#### `--prompt`
+
+`--prompt TEXT` · **Default** none
+
+One user message. Exactly one of `--prompt` and `--messages` is required.
+
+#### `--messages`
+
+`--messages FILE` · **Default** none
+
+A JSON chat transcript: a message array, or an object with `messages` and optional `tools` ([structured messages](https://iamwavecut.github.io/ninfer-all/docs/cli.html#structured-messages)).
+
+#### `--json-schema`
+
+`--json`, `--json-schema FILE` · **Default** unconstrained text
+
+Constrain the answer to a JSON object, or to the JSON Schema in `FILE`. The two exclude each other, raw output and custom stops ([JSON output](https://iamwavecut.github.io/ninfer-all/docs/cli.html#json-and-json-schema-output)).
+
 ### Context length and memory
 
 #### `--max-context`
@@ -58,13 +78,19 @@ Device memory in MiB that `--kv-capacity auto` leaves free after sizing the KV p
 
 Qwen3.5 family on one device under Linux: continue the KV pool into N MiB of pinned host memory that the GPU reads in place, exact but slower for the part of a context there ([KV host tier](https://iamwavecut.github.io/ninfer-all/docs/memory.html#kv-host-tier)); `auto` sizes it for `--max-context`.
 
+#### `--kv-recall`
+
+`--kv-recall N` · **Default** `0` (off)
+
+Lossy. Qwen3.5 family on one device: in a decode step every full-attention layer reads the newest 4,096 tokens of its KV cache and the `N` older ones that its queries weigh most, in pages of 64; prompts read all of the cache ([KV recall](https://iamwavecut.github.io/ninfer-all/docs/memory.html#kv-recall)). With `--kv-host-mib` the older part may lie in host memory at a small cost a step.
+
 ### Prompt and output limits
 
 #### `--prefill-chunk`
 
 `--prefill-chunk N` · **Default** `1024`; `4096` for native MoE experts in host memory or files; up to `4096` for one sequence of Qwen4 or Qwen3.8-Flash-Next with every expert and the KV on one GPU and room for it ([prompt steps](https://iamwavecut.github.io/ninfer-all/docs/qwen4-execution.html#prompt-steps-of-one-sequence)); as few as `128` on Qwen3.8-Flash-Next with [streamed KV](https://iamwavecut.github.io/ninfer-all/docs/flash-memory.html#streamed-sparse-attention-kv) under memory pressure; `2048` for Qwen3.8-Flash-Next with `--tensor-parallel` when every device has room ([prompt pieces](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-parallelism.html#tensor-parallelism-of-qwen38-flash-next)); `2048` for DeepSeek-V4.1, which takes at most `4096` and a narrower chunk where the card lacks room ([its prompt chunks](https://iamwavecut.github.io/ninfer-all/docs/deepseek-execution.html#prompt-spans)); `8192` for Mistral 5 Nano with device, host or disk experts, at most the context and halved down to `256` where the card lacks room ([Mistral 5 Nano](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html#model-execution))
 
-Text-prefill chunk, in multiples of 128; with an `int8` or `rk*` KV cache a Qwen3.5-core model runs the nearby multiple of 128 that best fills the GPU's prompt-attention waves, up to 256 tokens more (see [device profiles](https://iamwavecut.github.io/ninfer-all/docs/device-profiles.html)).
+Text-prefill chunk, in multiples of 128; with an `int8` or `rk*` KV cache a Qwen3.5-core model runs the nearby multiple of 128 that best fills the GPU's prompt-attention waves, up to 256 tokens more (see [device profiles](https://iamwavecut.github.io/ninfer-all/docs/device-profiles.html)). With native MoE experts in host memory or files on one GPU, a chunk above 4096 is a whole number of pieces of that width.
 
 #### `--prefill-tail`
 
@@ -90,7 +116,7 @@ CUDA device index.
 
 `--devices A,B,...` · **Default** none
 
-One pipeline stage per listed CUDA device (2 to 8; the cards may differ where the build runs on each; see [pipeline stages](https://iamwavecut.github.io/ninfer-all/docs/maintainer/pipeline-stages.html)); on the Qwen3.5 family MTP, DFlash, DFlash2 and resident or CPU Vision run across the stages (the Vision tower stays on the first device; `--vision-residency overlay` is refused). Prompts longer than one `--prefill-chunk` [overlap the stages](https://iamwavecut.github.io/ninfer-all/docs/maintainer/pipeline-stages.html#overlapped-prompt-chunks); decode runs them in sequence. Overrides `--device`.
+One pipeline stage per listed CUDA device (2 to 8; the cards may differ where the build runs on each; see [pipeline stages](https://iamwavecut.github.io/ninfer-all/docs/maintainer/pipeline-stages.html)); on the Qwen3.5 family MTP, DFlash, DFlash2 and resident or CPU Vision run across the stages (the Vision tower stays on the first device; `--vision-residency overlay` is refused). Prompts longer than one `--prefill-chunk` [overlap the stages](https://iamwavecut.github.io/ninfer-all/docs/maintainer/pipeline-stages.html#overlapped-prompt-chunks); decode runs them in sequence. Excludes `--device`.
 
 #### `--stage-layers`
 
@@ -106,7 +132,7 @@ The `--devices` share every layer instead of dividing the layers: GDN heads, KV 
 
 #### `--tensor-split`
 
-`--tensor-split A,B,...` · **Default** by each card's measured copy bandwidth (cards of one model take the mean of theirs), capped by its free memory beside the Engine's reservation; DeepSeek-V4.1-Flash: by each card's room for its expert cache and its measured bus speed, so every card's expert misses take the same time
+`--tensor-split A,B,...` · **Default** by each card's measured copy bandwidth (cards of one model take the mean of theirs), capped by its free memory beside the Engine's reservation (when the first card then lacks room for the requests' state or for whole prompt chunks of Gemma 4, Flint, Hy4-Flash, Inkling 2 or Mistral 5 Nano, the Engine measures what it needs and loads again with fewer experts there); DeepSeek-V4.1-Flash: by each card's room for its expert cache and its measured bus speed, so every card's expert misses take the same time
 
 With `--tensor-parallel`, the relative size of each device's share, one positive number per `--devices` entry (DeepSeek-V4.1-Flash also takes `0` for the first device, which then holds no routed experts); shares end on whole stored blocks, so the split is the nearest one the weights allow; on a Qwen MoE divided by whole experts the first device's share includes the shared expert it runs, so it takes fewer routed experts.
 
@@ -120,7 +146,7 @@ With `--tensor-parallel` on a Qwen3.5-core model, how attention divides: `heads`
 
 `--expert-placement contiguous|hot` · **Default** `contiguous`
 
-With `--tensor-parallel` over Gemma 4, Flint, Inkling 2 or Mistral 5 Nano device experts, which routed experts each device holds: `contiguous` a run of consecutive experts per device, the same for every layer; `hot` each layer's most routed experts on the first device, the next most routed on the next, by the `--expert-profile` counts, embedded v4 counts or the family's built-in profile. Each device holds as many experts either way (`--tensor-split`), and the results do not change. For Gemma 4, Flint and Inkling 2, `hot` decodes faster where the split gives the first device a small share and slower at an even split ([measurements](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-parallelism.html#expert-parallelism-of-the-other-moe-families)); Mistral 5 Nano decoded slower with `hot` at both an even split and `1,4` ([measurements](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html#expert-parallelism)).
+With `--tensor-parallel` over Gemma 4, Flint, Hy4-Flash, Inkling 2 or Mistral 5 Nano device experts, which routed experts each device holds: `contiguous` a run of consecutive experts per device, the same for every layer; `hot` each layer's most routed experts on the first device, the next most routed on the next, by the `--expert-profile` counts, embedded v4 counts or the family's built-in profile. Each device holds as many experts either way (`--tensor-split`), and the results do not change. For Gemma 4, Flint and Inkling 2, `hot` decodes faster where the split gives the first device a small share and slower at an even split ([measurements](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-parallelism.html#expert-parallelism-of-the-other-moe-families)); Mistral 5 Nano decoded slower with `hot` at both an even split and `1,4` ([measurements](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html#expert-parallelism)).
 
 #### `--tensor-parallel-transport`
 
@@ -196,13 +222,13 @@ Host experts the pinned block does not hold: keep at most `N` MiB of them, in th
 
 `--expert-misses staged|mapped` · **Default** `staged`
 
-Qwen3.8-Flash-Next only, GGUF host experts: copy each missing expert to the device while the cached experts run, into a cache slot when the [expert tier](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html#the-expert-cache) admits it (`staged`), or let the expert kernels read the missing ones across the bus (`mapped`).
+Qwen3.8-Flash-Next only, GGUF host experts: copy each missing expert to the device while the cached experts run, into a slot of the [expert cache](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html#the-expert-cache) (`staged`), or let the expert kernels read the missing ones across the bus (`mapped`).
 
 #### `--expert-dma-share`
 
 `--expert-dma-share F|auto` · **Default** `auto`
 
-Flash-Next, Qwen4-35B-A3B and Edge0 compute all disk experts on the GPU. For their host experts and other families' host or disk experts, this sets the GPU's share of cache misses, `0..1`; the CPU computes the rest (GGUF and Qwen3.5/3.6 MoE experts: the GPU's results bit for bit); `auto` splits each such call by the copy and CPU times measured on earlier calls and copies every miss of Flash-Next native experts. Flash-Next host experts' calls of 9 to 64 tokens give the CPU only missing experts with at most eight pairs, Gemma 4, Flint, DeepSeek-V4.1 and Inkling 2 decode and verification calls of 9 to 64 tokens only when their experts take the vector kernels ([GGUF products](https://iamwavecut.github.io/ninfer-all/docs/gguf.html#products)); wider Flash-Next calls, other Gemma 4, Flint, DeepSeek-V4.1 and Inkling 2 calls of more than eight tokens, and Qwen3.5/3.6 prompt calls at or past the codec's prefill frontier and calls of more than 64 tokens always use the GPU ([the CPU share](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html#the-cpu-share)); DeepSeek-V4.1's `auto` copies every miss of disk experts ([its CPU share](https://iamwavecut.github.io/ninfer-all/docs/deepseek-v41.html#the-cpu-share)).
+Host or disk experts: the GPU's share of a call's cache misses, `0..1`; the CPU computes the rest (GGUF, STQ and Qwen3.5/3.6 MoE experts: the GPU's results bit for bit); `auto` splits each such call by the copy and CPU times measured on earlier calls and copies every miss of Flash-Next native experts. Flash-Next host experts' calls of 9 to 64 tokens give the CPU only missing experts with at most eight pairs, Gemma 4, Flint, DeepSeek-V4.1 and Inkling 2 decode and verification calls of 9 to 64 tokens only when their experts take the vector kernels ([GGUF products](https://iamwavecut.github.io/ninfer-all/docs/gguf.html#products)); wider Flash-Next calls, other Gemma 4, Flint, DeepSeek-V4.1 and Inkling 2 calls of more than eight tokens, and Qwen3.5/3.6 prompt calls at or past the codec's prefill frontier and calls of more than 64 tokens always use the GPU ([the CPU share](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html#the-cpu-share)); DeepSeek-V4.1's `auto` copies every miss of disk experts ([its CPU share](https://iamwavecut.github.io/ninfer-all/docs/deepseek-v41.html#the-cpu-share)).
 
 For partially pinned Qwen4-35B-A3B GGUF, an explicit `1` with automatic cache size selects [shared stream slots](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html#host-experts-that-do-not-all-fit) for single-request decode where the cache would hold less than half of the experts. Long prompts run more slowly there.
 
@@ -211,6 +237,12 @@ For partially pinned Qwen4-35B-A3B GGUF, an explicit `1` with automatic cache si
 `--iq1m-experts matrix|vector` · **Default** `matrix`
 
 DeepSeek-V4.1 and Qwen3.8-Flash-Next: IQ1_M routed experts of calls past eight tokens on the integer matrix kernel once a call routes more than 16 rows to each expert on average for their gate and up products and 6 for their down products (the vector kernel below), or always on the vector kernel in groups of eight columns; the two round the sums differently, so outputs differ slightly ([IQ1_M experts](https://iamwavecut.github.io/ninfer-all/docs/deepseek-execution.html#iq1_m-experts-in-prompt-chunks)).
+
+#### `--bos-expert-guard`
+
+`--bos-expert-guard` · **Default** off
+
+DeepSeek-V4.1-Flash-1214: keeps the 22 routed experts that amplify the first token of a text for that token, against broken answers to short prompts. Lossy: other tokens route to other experts. A model with other routers is refused ([short prompts of 1214](https://iamwavecut.github.io/ninfer-all/docs/deepseek-v41.html#short-prompts-of-1214)).
 
 #### `--expert-tail-skip`
 
@@ -228,11 +260,11 @@ Host or disk experts: `0..1` added to the routing score of each expert the GPU h
 
 `--expert-prefill-buffers 1|2` · **Default** `2` with the automatic expert cache, else `1`
 
-Qwen3.8-Flash-Next only, GGUF host experts: device buffers a long prompt's uncached experts are copied into; `2` copies the next layer's while the current layer's experts run, when half the free memory holds both. Within the cache limit the buffers can hold expert cache slots between prompts ([the expert cache](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html#the-expert-cache)).
+Qwen3.8-Flash-Next only, GGUF host experts: device buffers a long prompt's uncached experts are copied into; `2` copies the next layer's while the current layer's experts run, when half the free memory holds both. Where it holds not even one, long prompts [borrow a buffer from unused context memory](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html#a-prefill-buffer-from-unused-context-memory); this needs the expert cache. Within the cache limit the buffers can hold expert cache slots between prompts ([the expert cache](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html#the-expert-cache)).
 
 #### `--expert-cpu-threads`
 
-`--expert-cpu-threads N` · **Default** one per physical core of the process's affinity mask, under a container's CPU quota as many cores as the quota's share of the mask's CPUs covers, and one usable CPU in eight stays free. A 16-core/32-thread desktop gives 16 threads, a 30-CPU quota on such cores 15, a 24-core processor without hyper-threading 21
+`--expert-cpu-threads N` · **Default** one per physical core of the process's affinity mask, with one usable CPU in eight left free. Under a CPU quota (a container's or a systemd unit's) one GPU's pool takes up to 24 threads, or the quota's share of the cores where that is more, and leaves an eighth of the quota and half a CPU free ([measurements](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html#cpu-threads-under-a-quota)). Pools of several GPUs together take that share. With disk experts one GPU's pool takes at most the cores under one L3 cache, where the processor has several and six or more cores share each ([measurements](https://iamwavecut.github.io/ninfer-all/docs/expert-disk-reads.html#the-cpu-threads-and-the-processors-caches)). A 16-core/32-thread desktop gives 16 threads (8 for disk experts when it has two dies), a 10-CPU quota on it 8, a 24-core processor without hyper-threading 21
 
 Host or disk experts with a CPU share: `1..256` CPU threads including the caller. On Windows the pool uses at most one thread per physical core in the allowed affinity mask of the calling group, even with an explicit count. Under `--tensor-parallel` (Mistral 5 Nano, DeepSeek-V4.1) the count is the total of every GPU's pool, divided among them.
 
@@ -278,25 +310,25 @@ Supply a separate n-gram or Engram table. Use the table for the model and releas
 
 `--ngram-residency disk|ram|ram-hot` · **Default** `disk`
 
-Qwen3.8-Flash-Next: where the n-gram rows come from: the table's file, 16 rows per token, which Linux hosts with the memory to spare read into the page cache after the start; all of the table in RAM; or the rows a hot-row profile ranks first in RAM and the rest from the file (see [the n-gram rows](https://iamwavecut.github.io/ninfer-all/docs/flash-tables.html#the-n-gram-rows)); DeepSeek-V4.1 reads its Engram rows the same three ways (24 per token in each of its two Engram blocks; [the Engram table](https://iamwavecut.github.io/ninfer-all/docs/deepseek-v41.html#the-engram-table)).
+Qwen3.8-Flash-Next: where the n-gram rows come from: the table's file, 16 rows per token, which Linux hosts with the memory to spare read into the page cache after the start; all of the table in RAM; or the rows a hot-row profile ranks first in RAM and the rest from the file (see [the n-gram rows](https://iamwavecut.github.io/ninfer-all/docs/flash-tables.html#the-n-gram-rows)); DeepSeek-V4.1 reads its Engram rows the same three ways (24 per token in each of its two Engram blocks; [the Engram table](https://iamwavecut.github.io/ninfer-all/docs/deepseek-v41.html#the-engram-table)), as [Hy4-Flash](https://iamwavecut.github.io/ninfer-all/docs/hy4-flash.html#serving-and-placements) does its own.
 
 #### `--ngram-io`
 
 `--ngram-io buffered|direct|mmap` · **Default** `buffered`
 
-Qwen3.8-Flash-Next: how rows are read from the file: through the OS page cache, past it, or out of a mapping.
+How the rows of an n-gram or Engram table are read from the file: through the OS page cache, past it, or out of a mapping ([the n-gram rows](https://iamwavecut.github.io/ninfer-all/docs/flash-tables.html#the-n-gram-rows)).
 
 #### `--ngram-io-depth`
 
 `--ngram-io-depth N` · **Default** `64`
 
-Qwen3.8-Flash-Next: row reads in flight, `1..1024`.
+Rows read from the file: reads in flight, `1..1024`.
 
 #### `--ngram-dedupe`
 
 `--ngram-dedupe on|off` · **Default** `on`
 
-Qwen3.8-Flash-Next and DeepSeek-V4.1, rows read from the file: a pass that addresses one row several times (a repeated n-gram) reads it once and copies it to the others; the rows are the same either way.
+Rows read from the file: a pass that addresses one row several times (a repeated n-gram) reads it once and copies it to the others; the rows are the same either way.
 
 #### `--ngram-read-ahead`
 
@@ -459,7 +491,7 @@ DSpark only: each drafter block keeps its `N` most routed experts on the GPU and
 
 #### `--draft-confidence`
 
-`--draft-confidence C` · **Default** `0.5`
+`--draft-confidence C` · **Default** `0.5`; `0.7` with disk experts of which the GPU caches fewer than half
 
 DSpark only: verify a round's drafts up to the first its confidence head scores below `C` (`0..1`); `0` verifies every draft.
 
@@ -525,7 +557,7 @@ Round the activations of GGUF weights' dense matrix products with one scale per 
 
 **Default** off
 
-Hand wide prefill GEMMs to cuBLAS: a large prefill speedup for a small perplexity cost, and it wants a larger `--prefill-chunk` to pay (see [quality trades](https://iamwavecut.github.io/ninfer-all/docs/maintainer/quality-trade-experiments.html)).
+Hand wide prefill GEMMs to cuBLAS: a large prefill speedup for a small perplexity cost, and it wants a larger `--prefill-chunk` to pay (see [quality trades](https://iamwavecut.github.io/ninfer-all/docs/maintainer/quality-trade-experiments.html)). Muse Glimmer's NVFP4 blocks take it at the default chunk on cards from Turing to Ada, Volta apart; [`--fast-prefill`](#--fast-prefill) includes it but on RTX 40 series cards.
 
 #### `--nvfp4-w4a8-int`
 
@@ -549,7 +581,7 @@ On an RTX 50-series card, run NVFP4 weights on the dequantising BF16-activation 
 
 **Default** projections on
 
-With `--prefill-cublas`, keep the attention and GDN input projections off that route.
+With `--prefill-cublas` or `--fast-prefill`, keep the attention and GDN input projections off the int8 cuBLAS route.
 
 #### `--lm-head-q4`
 
@@ -631,6 +663,12 @@ Enable image/video input and load Vision GPU allocations.
 
 Merged-token budget of one media item; larger media downscales at preprocessing. Gemma 4: the most soft tokens an image or video frame may take, rounded down to its budgets 70, 140, 280, 560, 1120 (an image takes 280, 70 with `detail: low` and this bound with `detail: high`; a video frame 70). DeepSeek-V4.1: the most prompt positions an image's span takes, at most the release's 1024 (a quarter with `detail: low`). Mistral 5 Nano: the most cells an image takes, at most 3025 and the context.
 
+#### `--vision-min-merged`
+
+`--vision-min-merged N` · **Default** 0 (the model's own size)
+
+Enlarge an image that takes fewer merged tokens to about `N`, aspect kept, before the Vision tower reads it ([small images](https://iamwavecut.github.io/ninfer-all/docs/media.html#small-images)). At most `--vision-max-merged`. Images at `detail: low` and videos keep their sizes. Gemma 4 takes the next of its budgets 70, 140, 280, 560, 1120.
+
 #### `--vision-adaptive-video`
 
 **Default** off
@@ -669,7 +707,7 @@ Windows builds: budget the KV cache against dedicated memory less the weights an
 
 `--chat-template FILE` · **Default** artifact template
 
-Use a local Jinja template.
+Use a local Jinja template. It must write the images and videos of a message in the order of the input.
 
 #### `--no-thinking`
 
@@ -890,8 +928,8 @@ or a lent prefill bank) before it picks a layer's experts, so a cached expert
 whose score lies within `B` of an uncached one takes its place and the call copies fewer experts
 across the bus or leaves fewer to the CPU. The chosen experts are weighted by their unbiased
 scores. Prompt chunks route as the model was trained, so the prompt's keys and values stay exact.
-Flash-Next, Qwen4-35B-A3B and Edge0 apply this bias only with staged GGUF host experts.
-If the loader switches to disk, the router uses the original scores.
+Flash-Next, Qwen4-35B-A3B and Edge0 apply this bias to GGUF host or disk experts with staged
+misses (`--expert-misses staged`, the default).
 
 The idea is EMBER's "Lite" tier (rb 0.1 on DeepSeek-V4.1).
 

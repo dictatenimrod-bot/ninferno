@@ -18,11 +18,11 @@ that needs them: the next token's mask, or in a speculative round one mask per d
 filled in parallel. Speculation is automatic: a constrained request verifies drafts (MTP,
 DFlash/DFlash2, a context lookup) while its masks take at most 4 ms, which the verification
 hides, and decodes without drafts while they cost more, resuming once they are cheap again.
-A costly mask holds only its own request. Gemma 4, Flint, DeepSeek-V4.1, Hy4-Flash, Inkling 2 and Qwen3.8-Flash-Next run the decode step
+A costly mask holds only its own request. The other families' Engines run the decode step
 without it: the row keeps its logits and samples once the mask is ready, while the other requests
 go on. The Qwen3.5 family computes such a request's next mask after each of its tokens and leaves
 the request out of decode rounds until the mask is ready. A mask over 5 s fails its request with
-an explicit error, and so does a Gemma 4, Flint, DeepSeek-V4.1, Inkling 2 or Flash-Next decoding request without a token for 120 s
+an explicit error, and so does a decoding request of another family without a token for 120 s
 ([Gemma 4](https://iamwavecut.github.io/ninfer-all/docs/gemma4.html#structured-output)). A generated token the grammar does not admit, which the
 masks should have excluded, fails its own request with an internal error (HTTP 500) and leaves
 the others running; in the Qwen3.5 family it still fails the whole engine when it arrives while
@@ -92,12 +92,30 @@ it.
 
 Supported schema constraints are `type`, `properties`, `required`, `additionalProperties`,
 `items`, `prefixItems`, `minItems`, `maxItems`, `minLength`, `maxLength`, `enum`, `const`,
-`anyOf`, `pattern`, asserted `format` (`date`, `date-time`, `time`), `minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum`, `$defs`, `definitions`,
-and local fragment `$ref` (including recursive schemas).
-Annotations `$schema`, `title`, `description`, `default`, `examples`, and `$comment`
-do not impose generation constraints. Other keywords are rejected with HTTP 400: this includes
-`multipleOf`, other formats, `oneOf`, `allOf`, and conditionals.
+`anyOf`, `pattern`, `format` (below), `minimum`, `maximum`, `exclusiveMinimum`,
+`exclusiveMaximum`, `$defs`, `definitions`, and local fragment `$ref` (including recursive schemas).
+Annotations do not impose generation constraints: `$schema`, `title`, `description`, `default`,
+`examples`, `example`, `$comment`, `deprecated`, `readOnly`, `writeOnly`, `contentEncoding`,
+`contentMediaType`, `externalDocs`, `markdownDescription` and `x-...`.
+Schemas written by Pydantic, zod, schemars and OpenAPI tools use some forms that are read as the
+constraints above:
+
+| Form | Read as |
+|---|---|
+| `{"type": ["string", "null"], "enum": ["a", "b"]}` | the listed values whose type is listed; `null` only where `enum` has it |
+| `{"type": ["integer", "null"], "minimum": 0}` | one branch a type, each with the keywords about that type |
+| `oneOf` | `anyOf`, where no value can meet two branches: their types or constants differ, or an object's required property does |
+| `oneOf` or `anyOf` with `discriminator` | the same, with the named property required in each branch and in the definitions they refer to |
+| `allOf` with one schema and annotations beside it | that schema |
+| `"nullable": true` beside `type` | that type or `null`; without `type` it says nothing |
+| `"propertyNames": {"type": "string"}` | nothing: every name is a string |
+
+Other keywords are rejected with HTTP 400: this includes `multipleOf`, `minProperties`,
+`patternProperties`, `allOf` of several schemas, a `oneOf` whose branches may hold together, and
+conditionals.
 Unsupported `uniqueItems` item domains and intersections are also rejected.
+A schema may nest 256 levels, those behind its references included (a recursive definition counts
+once), and a `pattern` 256 groups; a deeper one is rejected.
 Object required lists contain unique string names. A required name forbidden by
 additionalProperties is rejected; required additional names in open objects inherit the
 additional-property value schema. Schema cache identities preserve complete serialized
@@ -121,7 +139,7 @@ proved safe are rejected; arbitrary unique object/number arrays are not advertis
 Semantic state follows accepted tokens, independent forks and speculative draft
 columns, including reasoning-to-JSON boundaries. Ordinary schemas have no semantic
 vocabulary-filter pass.
-Pattern/format require explicit string type. Patterns use JSON Schema search semantics and
+Patterns and asserted formats need `string` among the types. Patterns use JSON Schema search semantics and
 JSON-aware escaping; unsupported regex syntax fails compilation. Anchors must occur at the
 pattern boundaries; anchored top-level alternation requires an explicit group.
 Dot and whitespace classes follow ECMA262 Unicode semantics. Backreferences, boundary
@@ -129,21 +147,27 @@ assertions, inline flags, lookarounds and unknown alphabetic escapes are rejecte
 Whitespace class escapes adjacent to a range hyphen, spaced repetition counts and
 stacked/lazy quantifiers are unsupported. Unicode escapes require scalar values or
 valid paired surrogate spellings; an unsupported branch fails the whole schema.
-Pattern/format cannot be combined with each other or length constraints. Temporal formats
-validate Gregorian month lengths and leap years, positive four-digit years, and RFC 3339
-timezones; leap-second spellings are outside the generated subset.
-Numeric bounds require an explicit `integer` or `number` type and finite values within
+A pattern cannot be combined with length constraints. The formats `date`, `date-time`, `time`,
+`duration`, `uuid`, `email`, `hostname`, `ipv4`, `ipv6`, `uri` and `uri-reference` are asserted. Any
+other `format` is an annotation, as JSON Schema has it: an unknown name, one of a number (`int32`,
+`double`), and one of a string with a pattern or with lengths that the format alone does not keep.
+A `uri` with `maxLength` is a string of that length, a `uuid` with `maxLength: 36` a UUID. Temporal
+formats validate Gregorian month lengths and leap years, positive four-digit years, and RFC 3339
+timezones; leap-second spellings are outside the generated subset. Host names, also those of e-mail
+addresses, have no limit of length, and a URI's host is a name or an IPv4 address (no `[::1]`).
+Numeric bounds need `integer` or `number` among the types, and finite values within
 `+/- (2^53-1)`. Integer bounds must be whole numbers. Bounded numbers use ordinary decimal
 notation with at most six fractional digits; a range with no representable value is rejected.
-Reference-bearing `$id` scopes and external references are rejected. An explicit `$schema` must be JSON Schema 2020-12
-or draft-07. Local references use `#` or literal object paths such as `#/$defs/node`;
-escaped or empty path segments are rejected. Strings accept Unicode scalar values via raw UTF-8, short JSON escapes or Unicode
+Reference-bearing `$id` scopes and external references are rejected. An explicit `$schema` must be
+JSON Schema 2020-12, 2019-09, draft-07 or draft-06. Local references use `#` or literal paths such
+as `#/$defs/node`; escaped or empty path segments are rejected, and so is a reference that leads back
+to itself before any value (`{"$ref": "#"}`). Strings accept Unicode scalar values via raw UTF-8, short JSON escapes or Unicode
 escapes (including valid surrogate pairs); lone surrogates and malformed UTF-8 are
 rejected. Length bounds count decoded Unicode scalars, independent of escape spelling. Nonnegative length/item bounds
 must fit a signed 32-bit integer. `$ref` cannot have sibling constraints; `anyOf` permits
 the proven common `type`/`required` intersections described above. `const` and `enum`
-allow a matching single `type` declaration and compatible const/enum intersections,
-but no other sibling constraints. Move other assertions into the referenced schema
+allow a `type` declaration (values of other types leave the list) and compatible const/enum
+intersections, but no other sibling constraints. Move other assertions into the referenced schema
 or each union branch. Missing `additionalProperties`
 and `items` retain JSON Schema defaults unless the schema is strict (see below). Properties are emitted in schema declaration order;
 this is a valid subset of the requested schema. Whitespace between JSON elements is bounded to
@@ -152,10 +176,16 @@ where necessary to prevent escaped aliases from overwriting declared typed prope
 `strict:false` does not disable enforcement. With `strict:true` (Chat `json_schema.strict`,
 Responses `text.format.strict`), an object schema without `additionalProperties` admits only its
 declared properties, as OpenAI's strict mode requires; Anthropic `output_config.format` schemas are
-always strict.
+always strict. A strict tool's argument whose text could be a string or another value is read as the
+one its schema admits.
 
 Structured responses default to thinking disabled when no reasoning mode or budget is requested.
-Explicit thinking and thinking budgets are supported: reasoning is returned in its normal channel,
+This default takes precedence over `--default-reasoning-effort`. On Mistral 5 it selects
+low effort. Its response grammar starts with final content even if the request sets a higher
+effort in the prompt.
+
+On models that start in reasoning, the server supports explicit thinking and thinking budgets.
+The server returns reasoning in its normal channel,
 and the first reasoning-close delimiter transitions to constrained final content. Active tools are
 also supported. After reasoning, a response can emit native Qwen tool calls or the final JSON value.
 The schema applies to final content, not reasoning or tool arguments. Tool responses have their normal
@@ -290,6 +320,7 @@ stops it, and it continues with another token. How each family goes back:
 | Flint | The rings keep 768 positions for a window of 513; full-attention rows are kept by position. No state is copied. | 255 positions less a round's drafts. |
 | DeepSeek-V4.1 | The window rings and compressor tails are copied when the hold begins and restored; compressed rows are kept by position. | Any distance. With `--structured-output` and the context cache off, the copies take two more copies of each sequence's window rings (5.3 MiB each), as the context cache's checkpoints do. A hold that begins inside a speculative round is copied as the round commits, with no extra pass. |
 | Inkling 2 | The rings and the convolution and recurrent-head histories keep the last 32 positions. No state is copied. | 29 positions less a round's drafts. |
+| Muse Glimmer | The rings keep 2,112 positions for a window of 2,048, and 2,128 with drafts; full-attention rows are kept by position. No state is copied. | 64 positions without drafts, 65 to 79 with them. |
 | Mistral 5 Nano | The recurrent state is copied when the hold begins, into a buffer of its size that `--structured-output` allocates for each sequence, and restored; attention rows are kept by position. | Any distance. The buffer takes a sequence's recurrent state (27 MiB). A hold that begins inside a speculative round is copied from the round's per-token states as it commits; where the round keeps only the state before it (drafts × sequences × that state above 1 GiB), the commit runs the kept tokens again in two parts. |
 
 The kept logits take one BF16 row of the vocabulary a sequence (0.5 MiB for Gemma 4). Bans hold at

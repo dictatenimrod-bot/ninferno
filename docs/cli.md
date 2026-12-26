@@ -3,6 +3,7 @@
 Run `ninfer` for one request against a v3 or v4 `.ninfer` file. Use [the server](https://iamwavecut.github.io/ninfer-all/docs/serving.html) for repeated requests.
 [Install the program](https://iamwavecut.github.io/ninfer-all/docs/) and [download the weights](https://iamwavecut.github.io/ninfer-all/docs/models.html#upstream-weights) first.
 For [Mistral 5 Nano](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html), use the MXFP4 v4 file on one GPU with optional host or disk experts.
+For [OpenUncensored direction adapters](https://iamwavecut.github.io/ninfer-all/docs/adapters.html#openuncensored-direction-adapters), [Muse Glimmer LoRA](https://iamwavecut.github.io/ninfer-all/docs/adapters.html#lora-adapters-on-muse-glimmer) or [Mistral 5 LoRA](https://iamwavecut.github.io/ninfer-all/docs/adapters.html#lora-adapters-on-mistral-5), add `--lora adapter.gguf` or `--lora-scaled adapter.gguf:0.5`.
 The commands use a local build and Qwen3.8-27B `groupwise-int` with INT8 KV storage.
 
 | Reference | Use this page to |
@@ -42,7 +43,8 @@ records prefixed `media |`: FFmpeg errors are warnings and everything milder is 
   > answer.txt 2> run.log
 ```
 
-`--chat-template FILE` overrides the artifact's built-in template with a local Jinja file.
+`--chat-template FILE` overrides the artifact's built-in template with a local Jinja file. The template
+must write the images and videos of a message in the order of the input: placeholders bind by position.
 Changes to the file take effect after restarting NInfer:
 
 ```bash
@@ -50,7 +52,10 @@ Changes to the file take effect after restarting NInfer:
   --chat-template tools/chat_templates/qwen3_8.jinja --prompt "Hello"
 ```
 
-Omitted thinking and effort options use the selected template's defaults. `--no-thinking` or
+For ordinary chat, omitted thinking and effort options use the template's defaults.
+For [structured output](https://iamwavecut.github.io/ninfer-all/docs/structured-output.html),
+the CLI selects final content only unless you set an effort or thinking budget. On Mistral 5
+that default selects low effort. `--no-thinking` or
 `--reasoning-effort none` (alias `off`) requests disabled thinking; other effort values cannot be combined with
 `--no-thinking`. The template interprets the selected effort; a value the template rejects renders
 as the nearest one it accepts, and `none`/`off` maps to whichever disable keyword the template expects (see [serving](https://iamwavecut.github.io/ninfer-all/docs/serving.html)). `--greedy` selects exact argmax
@@ -74,7 +79,7 @@ at most 64 characters, or the last 2,048 do so with their numbers masked while e
 keeps its own step and one of them moves (a loop that counts, `'time1','time2',...`; a counter
 beside values that change otherwise is an enumeration and does not fire). `conclude` stops
 instead when the output left cannot hold the control span and one more token (Inkling 2 closes its
-thinking block with the guidance and `<|end_message|>`, Flint its `<think>` block with the guidance
+thinking block with the guidance, `<|end_message|>` and `<|message_model|>`, Flint its `<think>` block with the guidance
 and `</think>`, Gemma 4 its thought channel with the guidance and `<channel|>`, Mistral 5 Nano its `[THINK]` block
 with the guidance and `[/THINK]`, Muse Glimmer its `self` message with the guidance, `<|eom|>`
 and `<|start|>assistant`). The run summary
@@ -94,7 +99,9 @@ budget` when it differs from the requested one, and nothing extra when the budge
 exact rule is in [Chat Completions](https://iamwavecut.github.io/ninfer-all/docs/chat-completions.html#openai-chat-completions).
 
 Normal output sends the inserted guidance to stderr as reasoning. `--print-token-ids` includes the
-inserted IDs, while `--raw-output` preserves the raw control representation.
+inserted IDs, while `--raw-output` preserves the raw control representation. Gemma 4, Flint,
+Inkling 2, Muse Glimmer and Mistral 5 Nano open their reasoning themselves, which raw output does
+not follow: there `--raw-output` refuses `--thinking-budget` and `--reasoning-loop`.
 
 For example, this allows at most 512 model-origin thinking tokens while retaining enough total
 output capacity for the inserted suffix and the answer:
@@ -115,17 +122,15 @@ output capacity for the inserted suffix and the answer:
 GPU residency is frozen when the Engine starts
 (`ninfer-serve MODEL --memory-plan` [prints it](https://iamwavecut.github.io/ninfer-all/docs/memory.html#memory-plan) without reading the weights):
 
-- no `--spec` omits MTP/DFlash/DFlash2 weights and state and the optimized proposal head, except
-  where the Engine chooses a drafter (Qwen3.8-Flash-Next and Gemma 4 with host experts,
-  Qwen4-35B-A3B also with device experts, Mistral 5 Nano with device experts, with host experts
-  from Volta on and with disk experts on such cards of at least 30 GiB, Qwen3.8-27B,
-  Qwen3.6-35B-A3B and DeepSeek-V4.1 serving one request on one Volta or newer card; see `--spec`
-  below);
+- no `--spec` omits a drafter's weights and state and the optimized proposal head, except where the
+  Engine chooses a drafter by the model, the experts' place and the number of requests: the default of
+  [`--spec`](https://iamwavecut.github.io/ninfer-all/docs/options.html#--spec) lists every rule;
 - `--spec mtp`, `--spec dflash` (35B-A3B), and `--spec dflash2` (Qwen3.8-27B, Qwen3.6-35B-A3B,
-  Qwen3.8-Flash-Next, Qwen4-35B-A3B) load only the selected speculative backend;
+  Qwen3.8-Flash-Next, Qwen4-35B-A3B, Muse Glimmer) load only the selected speculative backend;
 - `--spec dspine --draft-model PATH` loads that drafter artifact on the device of the model's head
   and derives its head-write table from the head;
-- a speculative backend loads the artifact's optimized proposal head when it stores one, unless
+- a speculative backend loads the artifact's optimized proposal head when it stores one, or reads
+  its rows from the output head where they are that head's own GGUF rows, unless
   `--full-draft-head` keeps the drafts on the full output head and omits it;
 - Vision is disabled by default, omitting its weights and Vision-specific unified-workspace extent;
 - `--vision` loads the weights, expands the one Program workspace for Vision encode/handoff, and
@@ -196,9 +201,13 @@ Message content may be a string or an ordered array containing:
 | video / video_url | `video` or `video_url` | local path, HTTP(S) URL, or base64 data URI |
 
 `image_url` and `video_url` may be strings or objects containing a string `url`. The decoded
-formats are listed in [media formats](https://iamwavecut.github.io/ninfer-all/docs/media.html#media-formats). Assistant
-history may include `reasoning_content` and `tool_calls`; a tool result uses role `tool` and
-`tool_call_id`.
+formats are listed in [media formats](https://iamwavecut.github.io/ninfer-all/docs/media.html#media-formats).
+
+Assistant history may include `reasoning_content` and `tool_calls`; a tool result uses role `tool`
+and `tool_call_id`. The results of parallel tool calls enter the template in the order of the calls,
+as on [Chat Completions](https://iamwavecut.github.io/ninfer-all/docs/chat-completions.html#openai-chat-completions).
+If one of them cannot be matched to a call of its own, all keep the file's order. Calls without an ID
+and the results without one that follow them are paired in order.
 
 See [`examples/cli/`](https://iamwavecut.github.io/ninfer-all/examples/cli/) for committed text, image, video, mixed-media, thinking,
 long-decode, and long-context inputs.

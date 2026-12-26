@@ -462,6 +462,16 @@ int run_tests() {
                                        "--kv-host-mib", "-1"});
                       }),
                       "CLI accepted an invalid --kv-host-mib");
+    failures += check(!parse({"ninfer-cli", "model.ninfer", "--prompt", "x"}).kv_recall.enabled() &&
+                          parse({"ninfer-cli", "model.ninfer", "--prompt", "x", "--kv-recall",
+                                 "4096"})
+                                  .kv_recall.tokens == 4096,
+                      "CLI did not default --kv-recall off or keep it");
+    failures += check(rejects([] {
+                          (void)parse({"ninfer-cli", "model.ninfer", "--prompt", "x", "--kv-recall",
+                                       "auto"});
+                      }),
+                      "CLI accepted an invalid --kv-recall");
     failures += check(parse({"ninfer-cli", "model.ninfer", "--prompt", "x", "--expert-residency",
                              "host"}).hybrid_experts.tail_skip_rank == 0 &&
                           parse({"ninfer-cli", "model.ninfer", "--prompt", "x",
@@ -519,15 +529,18 @@ int run_tests() {
         const auto defaults = parse({"ninfer-cli", "model.ninfer", "--prompt", "x"});
         failures += check(defaults.ngram_table.dedupe && defaults.ngram_table.read_ahead &&
                               defaults.prompt_routes.prefill_tail == ninfer::PrefillTail::Exact &&
-                              defaults.prompt_routes.iq1m_expert_matrix,
+                              defaults.prompt_routes.iq1m_expert_matrix &&
+                              !defaults.prompt_routes.first_token_expert_guard,
                           "CLI did not default to deduplicated, read-ahead Engram rows, the exact "
-                          "prefill tail and IQ1_M experts on the matrix kernel");
+                          "prefill tail, IQ1_M experts on the matrix kernel and no first-token "
+                          "expert guard");
         const auto off = parse({"ninfer-cli", "model.ninfer", "--prompt", "x", "--ngram-dedupe",
                                 "off", "--ngram-read-ahead", "off", "--prefill-tail", "full",
-                                "--iq1m-experts", "vector"});
+                                "--iq1m-experts", "vector", "--bos-expert-guard"});
         failures += check(!off.ngram_table.dedupe && !off.ngram_table.read_ahead &&
                               off.prompt_routes.prefill_tail == ninfer::PrefillTail::Full &&
-                              !off.prompt_routes.iq1m_expert_matrix,
+                              !off.prompt_routes.iq1m_expert_matrix &&
+                              off.prompt_routes.first_token_expert_guard,
                           "CLI did not preserve the n-gram read and prompt route switches");
         const auto rows = parse({"ninfer-cli", "model.ninfer", "--prompt", "x", "--prefill-tail",
                                  "512"});
@@ -692,10 +705,23 @@ int run_tests() {
     }
     // Without --draft-tokens Inkling 2's DFlash2 rounds verify the drafter's whole block; the
     // models that need a count refuse its absence in their Engines.
+    failures += check(parse({"ninfer-cli", "model.ninfer", "--prompt", "x", "--spec",
+                             "dflash2", "--draft-tree", "31", "--lookup-ngram", "8",
+                             "--lookup-draft-tokens", "127"}).speculative.draft_tree == 31, "CLI lost tree");
+    const auto no_probes = parse({"ninfer-cli", "model.ninfer", "--prompt", "x", "--spec",
+                                  "dflash2", "--no-draft-probes", "--draft-gemv-order",
+                                  "--draft-min-joint-p", "0.2"});
+    failures += check(no_probes.speculative.draft_min_joint_p == 0.2F, "CLI lost joint floor");
+    failures += check(!no_probes.speculative.draft_probes, "CLI lost --no-draft-probes");
+    failures += check(no_probes.speculative.draft_gemv_order, "CLI lost --draft-gemv-order");
+    failures += check(parse({"ninfer-cli", "model.ninfer", "--prompt", "x", "--spec", "dflash2",
+                             "--batch-draft-tokens", "4,3"}).speculative.batch_draft_tokens ==
+                          std::vector<std::uint32_t>{4, 3},
+                      "CLI lost --batch-draft-tokens");
     const auto dflash2_block =
         parse({"ninfer-cli", "model.ninfer", "--prompt", "hello", "--spec", "dflash2"});
     failures += check(dflash2_block.speculative.backend == ninfer::SpeculativeBackend::DFlash2 &&
-                          dflash2_block.speculative.draft_tokens == 0,
+                          dflash2_block.speculative.draft_tokens == 0 && dflash2_block.speculative.draft_probes,
                       "CLI refused DFlash2 without a draft count");
     failures += check(rejects([&] {
                           (void)parse({"ninfer-cli", "model.ninfer", "--prompt", "hello", "--spec",
@@ -781,6 +807,7 @@ int run_tests() {
                                         "--kv-dtype",
                                         "--kv-headroom-mib",
                                         "--kv-host-mib",
+                                        "--kv-recall",
                                         "--lm-head-draft",
                                         "--lm-head-q4",
                                         "--lm-head-q6",
@@ -828,6 +855,7 @@ int run_tests() {
                                         "--top-p",
                                         "--vision",
                                         "--vision-max-merged",
+                                        "--vision-min-merged",
                                         "--vision-adaptive-video",
                                         "--vision-offload",
                                         "--vision-residency",
@@ -861,10 +889,10 @@ int run_tests() {
     // A context lookup's rounds take a width of their own; --draft-tokens is a drafter's.
     const ninfer::cli::Options lookup_only =
         parse({"ninfer-cli", "model.ninfer", "--prompt", "hello", "--lookup-ngram", "4",
-               "--lookup-draft-tokens", "63"});
+               "--lookup-draft-tokens", "127"});
     failures += check(lookup_only.speculative.backend == ninfer::SpeculativeBackend::None &&
                           lookup_only.speculative.lookup_ngram == 4 &&
-                          lookup_only.speculative.lookup_draft_tokens == 63 &&
+                          lookup_only.speculative.lookup_draft_tokens == 127 &&
                           lookup_only.speculative.draft_tokens == 0,
                       "CLI refused or lost a context lookup's --lookup-draft-tokens");
     const ninfer::cli::Options lookup_beside =
@@ -877,7 +905,7 @@ int run_tests() {
          {std::vector<std::string>{"--draft-tokens", "5"},
           std::vector<std::string>{"--lookup-ngram", "4", "--draft-tokens", "5"},
           std::vector<std::string>{"--lookup-draft-tokens", "5"},
-          std::vector<std::string>{"--lookup-ngram", "4", "--lookup-draft-tokens", "64"}}) {
+          std::vector<std::string>{"--lookup-ngram", "4", "--lookup-draft-tokens", "128"}}) {
         failures += check(rejects([&] {
                               std::vector<std::string> args{"ninfer-cli", "model.ninfer", "--prompt",
                                                             "hello"};
@@ -885,7 +913,7 @@ int run_tests() {
                               (void)parse(args);
                           }),
                           "CLI accepted --draft-tokens without --spec, --lookup-draft-tokens "
-                          "without --lookup-ngram or a lookup width past 15");
+                          "without --lookup-ngram or a lookup width past 127");
     }
     for (const char* flag : {"--prefill-cublas", "--no-prefill-cublas-projections", "--lookup-ngram"}) {
         failures += check(help.find(flag) != std::string::npos,

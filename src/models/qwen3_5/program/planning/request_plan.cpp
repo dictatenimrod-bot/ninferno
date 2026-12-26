@@ -130,17 +130,17 @@ std::uint64_t projected_service_work(const runtime::RequestPlanSummary& summary,
 } // namespace
 
 // The prefill units a branched read's branches take at most: they pack in order into shared passes
-// of prefill_chunk columns and kMaximumPrefillSegments - 1 blocks (the prompt's last chunk may take
+// of pass_columns columns and kMaximumPrefillSegments - 1 blocks (the prompt's last chunk may take
 // the remaining segment), and the prompt's last chunk may take a pass of its own before them.
 std::uint64_t branch_service_work(const std::vector<runtime::ReadBranch>* branches,
-                                  std::uint32_t prefill_chunk) noexcept {
+                                  std::uint32_t pass_columns) noexcept {
     if (branches == nullptr || branches->empty()) { return 0; }
     std::uint64_t passes = 1;
     std::uint32_t tokens = 0, blocks = 0;
     for (const runtime::ReadBranch& branch : *branches) {
         const auto length = static_cast<std::uint32_t>(branch.tokens.size());
         if (blocks != 0 &&
-            (length > prefill_chunk - tokens || blocks == execution::kMaximumPrefillSegments - 1)) {
+            (length > pass_columns - tokens || blocks == execution::kMaximumPrefillSegments - 1)) {
             ++passes;
             tokens = blocks = 0;
         }
@@ -358,6 +358,16 @@ RequestBasePlan ProgramImpl::plan_request(const PreparedPromptData& prompt,
     base->grammar                        = options.grammar;
     base->logprobs                       = options.logprobs;
     base->readout_tokens                 = options.readout_tokens;
+    base->prompt_logprobs                = options.prompt_logprobs;
+    if (base->prompt_logprobs) {
+        if (!prompt_scores) {
+            throw std::invalid_argument("this Program scores no prompts");
+        }
+        if (prompt.has_media() || options.branches || options.allow_prefix_reuse) {
+            throw std::invalid_argument(
+                "a scored prompt is text without branches or prefix reuse");
+        }
+    }
     if (options.penalized_prompt_tokens > base->summary.prompt_tokens) {
         throw std::invalid_argument("penalized prompt tokens exceed the prompt");
     }
@@ -384,8 +394,8 @@ RequestBasePlan ProgramImpl::plan_request(const PreparedPromptData& prompt,
         }
         for (const runtime::ReadBranch& branch : *base->branches) {
             if (branch.tokens.empty() || branch.readout_tokens.size() > kMaximumReadoutTokens ||
-                branch.tokens.size() > prefill_chunk) {
-                throw std::invalid_argument("a read branch needs 1 to one prefill chunk of tokens");
+                branch.tokens.size() > shared_pass_columns) {
+                throw std::invalid_argument("a read branch needs 1 to one shared pass of tokens");
             }
             for (const TokenId id : branch.tokens) {
                 if (id < 0 ||
@@ -611,7 +621,7 @@ RequestBasePlan ProgramImpl::plan_request(const PreparedPromptData& prompt,
     base->summary.service_work_quanta =
         projected_service_work(base->summary, 0, prefill_chunk, cold_prefill_splits,
                                base->capture_groups, prompt.identity.rewrite_execution_frontiers) +
-        branch_service_work(base->branches.get(), prefill_chunk);
+        branch_service_work(base->branches.get(), shared_pass_columns);
     base->root_rebuild_work =
         rebuild_work_at_frontier(prompt, base->summary.prompt_tokens, prefill_chunk,
                                  base->capture_groups, prompt.identity.rewrite_execution_frontiers);
@@ -644,6 +654,7 @@ std::optional<AdmissionCandidate> ProgramImpl::inspect_lane(
     plan->sampling                    = base.sampling;
     plan->grammar                     = base.grammar;
     plan->logprobs                    = base.logprobs;
+    plan->prompt_logprobs             = base.prompt_logprobs;
     plan->readout_tokens              = base.readout_tokens;
     plan->penalized_prompt_tokens     = base.penalized_prompt_tokens;
     plan->branches                    = base.branches;
@@ -968,7 +979,7 @@ std::optional<AdmissionCandidate> ProgramImpl::inspect_lane(
         projected_service_work(plan->summary, service_work_base(*plan), prefill_chunk,
                                prefill_splits, plan->capture_groups,
                                prompt.identity.rewrite_execution_frontiers) +
-        branch_service_work(plan->branches.get(), prefill_chunk);
+        branch_service_work(plan->branches.get(), shared_pass_columns);
     std::uint64_t remaining_vision_items   = 0;
     std::uint64_t remaining_vision_patches = 0;
     if (plan->vision) {
@@ -1523,7 +1534,7 @@ void ProgramImpl::select_shared_captures(AdmissionCandidate& candidate,
     plan.summary.service_work_quanta =
         projected_service_work(plan.summary, service_work_base(plan), prefill_chunk, prefill_splits,
                                plan.capture_groups, prompt.identity.rewrite_execution_frontiers) +
-        branch_service_work(plan.branches.get(), prefill_chunk);
+        branch_service_work(plan.branches.get(), shared_pass_columns);
     std::uint64_t vision_items   = 0;
     std::uint64_t vision_patches = 0;
     if (plan.vision) {

@@ -10,6 +10,8 @@
 #include "core/startup.h"
 #include "core/tensor_split.h"
 #include "models/expert_profile.h"
+#include "models/direction.h"
+#include "models/qwen3_5/frontend/steering.h"
 #include "models/qwen3_5/frontend/prepared_prompt.h"
 #include "models/qwen3_5/frontend/processor.h"
 #include "models/qwen3_5/program/vision_embedding_key.h"
@@ -28,15 +30,19 @@
 #include "runtime/engine/context_image_store.h"
 #include "runtime/engine/session_slots.h"
 #include "runtime/engine/diagnostics.h"
+#include "runtime/engine/numerical_failure.h"
 #include "runtime/engine/worker_fault.h"
 #include "runtime/engine/worker_recovery.h"
 #include "runtime/engine/effective_thinking_budget.h"
 #include "runtime/engine/generation_budget.h"
 #include "runtime/engine/host_memory.h"
+#include "runtime/engine/kv_page_pool.h"
+#include "runtime/engine/shared_context.h"
 #include "runtime/engine/pinned_block.h"
 #include "runtime/engine/score_window.h"
 #include "runtime/engine/cuda_graph_mode.h"
 #include "runtime/engine/model_instance.h"
+#include "runtime/engine/prompt_scores.h"
 #include "runtime/engine/weight_values.h"
 #include "text/structured_output.h"
 
@@ -51,6 +57,7 @@
 #include <cstring>
 #include <deque>
 #include <filesystem>
+#include <functional>
 #include <mutex>
 #include <optional>
 #include <set>
@@ -72,9 +79,23 @@ double seconds(Clock::time_point from, Clock::time_point to) {
     return std::chrono::duration<double>(to - from).count();
 }
 
-// A DSpark round verifies the drafts while each one's confidence is at least this (Strata's
-// default for the release's drafter), unless --draft-confidence sets another floor.
-constexpr float kDSparkConfidenceFloor = 0.5F;
+// The decoding requests DSpark drafts for at most: four at once decoded 206.7 tok/s together on an
+// RTX PRO 6000 with rounds for all of them and 203.9 with the plain steps they take past two.
+constexpr std::size_t kDSparkRequests = 2;
+
+// A DSpark round verifies the drafts while each one's confidence is at least this, unless
+// --draft-confidence sets another floor: Strata's default for the release's drafter, or a higher
+// one where most routed experts are read from the artifact's files, whose reads a failed draft adds.
+// Seven greedy answers of the 1214 GSQ-RCO IQ1_M: with host experts an RTX PRO 6000 decoded 1.6 to
+// 17.6% and an RTX 5090 1.6 to 22.8% faster with 0.5 than with 0.7, and an RTX 4090 as fast (-6.8 to
+// 7.8%); with disk experts the RTX PRO 6000, whose cache held 72% of them, up to 16.9% faster (-0.4%
+// once) and the RTX 5090, whose cache held 13%, 3.0 to 10.6% slower.
+float dspark_confidence_floor(const EngineOptions& options, const ExpertDeliveryMemory& experts) {
+    constexpr float kFloor = 0.5F, kReadingFloor = 0.7F;
+    const bool reads = options.expert_residency == ExpertResidency::Disk &&
+                       2ULL * experts.cache_slots < experts.experts;
+    return options.speculative.draft_confidence.value_or(reads ? kReadingFloor : kFloor);
+}
 
 bool request_error(const std::exception_ptr& error) {
     try {
@@ -134,8 +155,8 @@ ConstructedDeepSeekV41 construct_deepseek_v41(const EngineOptions& options, Devi
     }
     // A speculative round verifies what the release's DSpark drafter proposes (--spec dspark, an
     // artifact converted with it), what a standalone DSpine drafter does (--spec dspine
-    // --draft-model, where no context lookup matches) or what a context lookup does
-    // (--lookup-ngram).
+    // --draft-model) or what a context lookup does (--lookup-ngram), which proposes first where it
+    // matches beside a drafter.
     const SpeculativeOptions& speculative = options.speculative;
     const bool dspark = speculative.backend == SpeculativeBackend::DSpark;
     const bool dspine = speculative.backend == SpeculativeBackend::DSpine;
@@ -144,12 +165,9 @@ ConstructedDeepSeekV41 construct_deepseek_v41(const EngineOptions& options, Devi
                                     "DSpine drafter (--spec dspine --draft-model) or by context "
                                     "lookup (--lookup-ngram)");
     }
-    if (dspark && speculative.lookup_ngram != 0) {
-        throw std::invalid_argument("DeepSeek-V4.1: --spec dspark and --lookup-ngram exclude each other");
-    }
     // A context lookup's drafts a round, apart from the drafter's: a verification takes at most
     // eight rows, the anchor and seven drafts. Three by default, the width measured on it.
-    const std::uint32_t lookup_drafts = runtime::lookup_round_width(
+    const runtime::LookupWidths lookups = runtime::lookup_widths(
         speculative, 7, SpeculativeOptions::kNarrowLookupDraftTokens, "DeepSeek-V4.1");
     if (dspine && (speculative.draft_tokens == 0 || speculative.draft_tokens > 7)) {
         throw std::invalid_argument("DeepSeek-V4.1 verifies 1 to 7 drafts a round (--draft-tokens)");
@@ -190,12 +208,10 @@ ConstructedDeepSeekV41 construct_deepseek_v41(const EngineOptions& options, Devi
         throw std::invalid_argument("DeepSeek-V4.1 runs on one device, or divides its routed "
                                     "experts over several with --tensor-parallel");
     }
-    if (options.tensor_parallel && (options.expert_residency == ExpertResidency::Device ||
-                                    hybrid.dma_share || hybrid.cpu_threads != 0)) {
+    if (options.tensor_parallel && options.expert_residency == ExpertResidency::Device) {
         throw std::invalid_argument("--tensor-parallel divides DeepSeek-V4.1's experts over the "
                                     "devices from host memory or the files "
-                                    "(--expert-residency host|disk), every device copying its "
-                                    "misses (no --expert-dma-share or --expert-cpu-threads)");
+                                    "(--expert-residency host|disk)");
     }
     if (options.rope_yarn || options.rope_yarn_factor > 1.0F || options.rope_scaling_factor > 1.0F) {
         throw std::invalid_argument("DeepSeek-V4.1 takes no rotation scaling: its compressed "
@@ -243,6 +259,7 @@ ConstructedDeepSeekV41 construct_deepseek_v41(const EngineOptions& options, Devi
     // The Engram table, and the hot-row profile of a ram-hot table, are located before anything
     // loads, so a model without them fails at once.
     std::optional<models::qwen4_exp::NgramTableLayout> engram;
+    QType engram_format = QType::GGUF_IQ4_NL;
     std::vector<std::uint32_t> hot_rows;
     if (!table.disabled) {
         const bool ram_hot = table.residency == NgramResidency::RamHot;
@@ -259,7 +276,8 @@ ConstructedDeepSeekV41 construct_deepseek_v41(const EngineOptions& options, Devi
                                         "table artifact or --ngram-hot-profile PATH "
                                         "(ninfer-ngram-profile makes one)");
         }
-        engram = std::move(source.layout);
+        engram        = std::move(source.layout);
+        engram_format = source.row_format;
     }
     inspect.complete();
     install_device_route_profile_for(options, device);
@@ -271,7 +289,7 @@ ConstructedDeepSeekV41 construct_deepseek_v41(const EngineOptions& options, Devi
          .experts  = options.expert_residency,
          .expert_host_bytes = options.hybrid_experts.host_bytes,
          .expert_locked_bytes = options.hybrid_experts.locked_bytes,
-         .expert_pinning = {hybrid.routing_profile, options.expert_cache_bytes},
+         .expert_pinning = models::expert_pinning(options),
          .dspark   = dspark,
          .draft_experts = speculative.draft_experts,
          .vision   = vision,
@@ -308,6 +326,21 @@ ConstructedDeepSeekV41 construct_deepseek_v41(const EngineOptions& options, Devi
     };
     const std::size_t free_after_weights = free_bytes();
 
+    auto steering        = std::make_shared<models::qwen3_5::Steering>();
+    const auto& geometry = model->config();
+    if (!options.lora_adapters.empty()) {
+        // Both releases of the model share one geometry. The converter names the release.
+        const std::string& name = model->info().name;
+        if (name.find("1214") == std::string::npos) {
+            const std::string what = "--lora: the adapter's directions were measured on "
+                                     "DeepSeek-V4.1-Flash-1214, and the model is '" + name + "'";
+            if (name.find("1017") != std::string::npos) { throw std::invalid_argument(what); }
+            std::fprintf(stderr, "engine | %s; its output may be wrong\n", what.c_str());
+        }
+    }
+    auto directions =
+        models::load_directions(models::DirectionModel::DeepSeek1214, geometry.hidden_size,
+                                geometry.num_hidden_layers, options.lora_adapters, *steering);
     StartupPhaseScope frontend_phase(options.startup_observer, StartupPhase::FrontendInitialize);
     auto instance = std::make_unique<DeepSeekV41Instance>(DeepSeekV41Instance{
         .model    = nullptr,
@@ -321,21 +354,33 @@ ConstructedDeepSeekV41 construct_deepseek_v41(const EngineOptions& options, Devi
              .media_live_bytes         = options.media_live_bytes,
              .media_preprocess_threads = options.media_preprocess_threads,
              .vision_max_merged_tokens = options.vision_max_merged_tokens,
+             .vision_min_merged_tokens = options.vision_min_merged_tokens,
+             .thinking_budget_message  = options.thinking_budget_message,
+             .steering                 = directions ? steering : nullptr,
              .loop_cd = text.loop && text.loop->looping() && text.loop->cd_omega != 0}),
         .executor = nullptr,
         .capacity = options.max_context});
     frontend_phase.complete();
     StartupPhaseScope program(options.startup_observer, StartupPhase::ProgramInitialize);
     models::deepseek_v41::ExecutorOptions executor;
+    if (directions) {
+        executor.directions    = std::move(directions);
+        instance->default_lora = models::qwen3_5::resolve_lora_scales(*steering, std::nullopt);
+        instance->default_lora_key =
+            models::qwen3_5::lora_identity(*steering, instance->default_lora);
+    }
     // One more position than the Engine admits: scoring puts <bos> in front of a window.
     executor.image_blocks = options.context_cache.host_cache_sharing.value();
     executor.max_context        = options.max_context + 1;
     executor.sequences          = std::clamp<std::uint32_t>(options.max_concurrency, 1, kMaximumConcurrency);
     executor.cuda_graphs        = resolve_cuda_graphs(options, !model->expert_banks().empty());
     executor.draft_tokens       = drafts;
-    executor.lookup_tokens      = lookup_drafts;
+    executor.lookup_tokens      = lookups.rows;
+    executor.kv_page_budget_bytes = std::uint64_t(options.kv_page_budget_mib) << 20;
     executor.dspine             = dspine;
     executor.sampled_drafts     = dspark && options.gumbel_sampling;
+    executor.loop_early_exit    = options.loop_depth.early_exit;
+    executor.loop_single_rows   = options.loop_depth.scope == LoopScope::Thinking;
     executor.expert_cache_bytes = options.expert_cache_bytes;
     executor.expert_lock        = hybrid.lock_cache;
     executor.expert_dma_share   = hybrid.dma_share;
@@ -350,6 +395,7 @@ ConstructedDeepSeekV41 construct_deepseek_v41(const EngineOptions& options, Devi
     // device's room for its expert cache and its bus speed.
     if (options.tensor_parallel) { executor.expert_split = options.tensor_split; }
     executor.engram_table       = std::move(engram);
+    executor.engram_format      = engram_format;
     // ram-hot holds the profile's leading rows in 4 GiB unless --ngram-ram-mib says otherwise.
     executor.engram_read = {
         .residency    = table.residency,
@@ -365,6 +411,7 @@ ConstructedDeepSeekV41 construct_deepseek_v41(const EngineOptions& options, Devi
     executor.prefill_tail       = options.prefill_tail;
     executor.prefill_tail_rows  = options.prefill_tail_rows;
     executor.iq1m_matrix        = options.iq1m_expert_matrix;
+    executor.first_token_expert_guard = options.first_token_expert_guard;
     // A span of `budget` positions holds rows x (columns + 1) + 2 of them, so its rows x columns
     // aligner cells, of r x r patches each, are at most budget - 3.
     if (vision_budget >= 4) {
@@ -383,7 +430,7 @@ ConstructedDeepSeekV41 construct_deepseek_v41(const EngineOptions& options, Devi
         const std::vector<std::size_t> widths(model->expert_banks().size(),
                                               std::size_t(model->config().num_experts));
         executor.expert_profile =
-            models::expert_profile(hybrid.routing_profile, model->info().artifact_id,
+            models::expert_profile(hybrid.routing_profile, model->info().base_artifact_id,
                                    "deepseek-v4.1", widths, model->info().expert_counts);
     }
     // Causal scoring keeps no context between requests. A banned word's hold (structured output)
@@ -401,15 +448,31 @@ ConstructedDeepSeekV41 construct_deepseek_v41(const EngineOptions& options, Devi
     for (const std::uint32_t smaller : {2048u, 1024u, 512u}) {
         if (smaller < asked) { chunks.push_back(smaller); }
     }
-    for (std::size_t i = 0; i < chunks.size(); ++i) {
-        executor.prefill_chunk = chunks[i];
-        try {
-            instance->executor =
-                std::make_unique<models::deepseek_v41::Executor>(*model, device, executor);
-            break;
-        } catch (const models::deepseek_v41::InsufficientMemory&) {
-            if (i + 1 == chunks.size()) { throw; }
+    // Where the sequences' growing compressed caches do not all reach max_context even at the
+    // narrowest chunk, they share the room there is (ExecutorOptions::share_context): a request
+    // waits for the rows of its prompt and output. Drafts the Engine chose go first
+    // (Engine::construct); a KV page pool (--kv-page-budget) takes the place of the growing caches.
+    const bool chosen_drafts =
+        options.speculative.automatic && options.speculative.backend != SpeculativeBackend::None;
+    std::string unshared;
+    for (executor.share_context = false;; executor.share_context = true) {
+        for (std::size_t i = 0; i < chunks.size(); ++i) {
+            executor.prefill_chunk = chunks[i];
+            try {
+                instance->executor =
+                    std::make_unique<models::deepseek_v41::Executor>(*model, device, executor);
+                break;
+            } catch (const models::deepseek_v41::InsufficientMemory& error) {
+                if (i + 1 != chunks.size()) { continue; }
+                if (executor.share_context || chosen_drafts || executor.sequences < 2 ||
+                    model->expert_banks().empty() || executor.expert_cache_bytes ||
+                    executor.kv_page_budget_bytes) {
+                    throw;
+                }
+                unshared = error.what();
+            }
         }
+        if (instance->executor) { break; }
     }
     const std::uint32_t chunk_tokens = instance->executor->options().prefill_chunk;
     if (options.prefill_chunk != 0 && chunk_tokens != options.prefill_chunk) {
@@ -449,6 +512,14 @@ ConstructedDeepSeekV41 construct_deepseek_v41(const EngineOptions& options, Devi
                            ? " at most, growing with the sequences beside an elastic expert cache"
                            : "",
                        double(memory.workspace_bytes) / 1048576.0);
+    if (instance->executor->shared_bytes()) {
+        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Warning,
+                           "DeepSeek-V4.1: %u sequences of %u positions do not fit (%s); they "
+                           "share the compressed caches of %u positions, and a request waits for "
+                           "the rows of its prompt and output",
+                           executor.sequences, executor.max_context, unshared.c_str(),
+                           instance->executor->shared_positions());
+    }
     if (const auto& loop = model->config().loop) {
         std::string contrast;
         if (loop->looping() && loop->cd_omega != 0) {
@@ -459,6 +530,18 @@ ConstructedDeepSeekV41 construct_deepseek_v41(const EngineOptions& options, Devi
                           double(loop->cd_omega),
                           loop->cd_reference_first && loop->passes >= 3 ? 1U : loop->passes - 1);
             contrast = line;
+        }
+        if (loop->halts()) {
+            char line[96];
+            std::snprintf(line, sizeof(line), ", halting head from pass %u with threshold %g",
+                          loop->halt_min_depth, double(loop->halt_threshold));
+            contrast += line;
+            if (options.loop_depth.early_exit) {
+                contrast += ", decode steps leave the core once every token has halted";
+            }
+        }
+        if (options.loop_depth.scope == LoopScope::Thinking) {
+            contrast += "; one pass for the tokens generated outside the reasoning";
         }
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
                            "DeepSeek-V4.1: loop adapter, core blocks %u-%u in %u pass(es), %zu "
@@ -569,12 +652,13 @@ ConstructedDeepSeekV41 construct_deepseek_v41(const EngineOptions& options, Devi
                            double(memory.vision_encode_bytes) / 1048576.0, vision_budget);
     }
     instance->record_profile = hybrid.record_profile;
-    if (lookup_drafts != 0) {
+    if (lookups.copies != 0) {
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
                            "DeepSeek-V4.1: context-lookup speculative decoding, %u-token match, up "
-                           "to %u drafts a round",
-                           speculative.lookup_ngram, lookup_drafts);
+                           "to %u drafts a round for a copy and %u for a table's rows",
+                           speculative.lookup_ngram, lookups.copies, lookups.rows);
     }
+    const char* const where = lookups.copies != 0 ? " where no context lookup matches" : "";
     if (dspark) {
         const auto& kept = model->dspark_kept();
         const std::string experts =
@@ -585,20 +669,19 @@ ConstructedDeepSeekV41 construct_deepseek_v41(const EngineOptions& options, Devi
                                std::to_string(instance->executor->memory().drafter_expert_bytes >> 20) +
                                " MiB), the rest in pinned memory";
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
-                           "DeepSeek-V4.1: DSpark speculative decoding, up to %u drafts a round "
-                           "while their confidence is at least %.2f, one decoding request at a "
-                           "time, %s",
-                           drafts,
-                           double(speculative.draft_confidence.value_or(kDSparkConfidenceFloor)),
-                           experts.c_str());
+                           "DeepSeek-V4.1: DSpark speculative decoding%s, up to %u drafts a round "
+                           "while their confidence is at least %.2f, for up to %u decoding "
+                           "requests, %s",
+                           where, drafts,
+                           double(dspark_confidence_floor(options, memory.experts)),
+                           unsigned(kDSparkRequests), experts.c_str());
     }
     if (dspine) {
         const auto& drafter = *model->dspine();
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
                            "DeepSeek-V4.1: DSpine drafter %s, up to %u drafts a round%s, ring of "
                            "%u positions; weights %.0f MiB, ring, table and workspace %.0f MiB",
-                           drafter.name().c_str(), drafts,
-                           lookup_drafts != 0 ? " where no context lookup matches" : "",
+                           drafter.name().c_str(), drafts, where,
                            models::dspine::ring_capacity(drafter.config(), options.max_context + 1),
                            double(drafter.device_bytes()) / 1048576.0,
                            double(instance->executor->memory().dspine_bytes) / 1048576.0);
@@ -654,16 +737,27 @@ using MediaMark = ContextMediaMark;
 
 // An image's Engram history, and whether it ran without the loop adapter's LoopCD-Hidden, cross a
 // record beside its position.
-struct DeepSeekImageHeader {
+struct DeepSeekImageHeader : LoraImageHeader<models::deepseek_v41::SequenceImage> {
     static void write(const models::deepseek_v41::SequenceImage& header,
                       std::vector<std::byte>& extra) {
         extra.resize(sizeof(header.history) + 1);
         std::memcpy(extra.data(), &header.history, sizeof(header.history));
         extra.back() = std::byte{header.loop_cd_off ? std::uint8_t(1) : std::uint8_t(0)};
+        if (header.lora != ContextImageIdentity{}) {
+            extra.resize(extra.size() + sizeof(header.lora));
+            std::memcpy(extra.data() + sizeof(header.history) + 1, header.lora.data(),
+                        sizeof(header.lora));
+        }
     }
 
     static bool read(std::span<const std::byte> extra,
                      models::deepseek_v41::SequenceImage& header) {
+        header.lora = {};
+        if (extra.size() == sizeof(header.history) + 1 + sizeof(header.lora)) {
+            std::memcpy(header.lora.data(), extra.data() + sizeof(header.history) + 1,
+                        sizeof(header.lora));
+            extra = extra.first(sizeof(header.history) + 1);
+        }
         if (extra.size() != sizeof(header.history) + 1 || std::to_integer<int>(extra.back()) > 1) {
             return false;
         }
@@ -688,6 +782,8 @@ static std::uint64_t image_key(const models::qwen3_5::VisionItem& item) {
 }
 
 struct DeepSeekV41Core::Request {
+    std::array<float, kMaximumLoraAdapters> lora_scales{};
+    ContextImageIdentity lora_key{};
     std::uint64_t id = 0;
     models::qwen3_5::PreparedPrompt prompt;
     std::vector<TokenId> prompt_tokens;
@@ -711,6 +807,10 @@ struct DeepSeekV41Core::Request {
     GenerationResult result;
     std::string content, reasoning;
     std::vector<TokenLogprob> content_logprobs;
+    // ExecutionOptions::prompt_logprobs: the prompt tokens' records, filled step by step as
+    // the prompt runs (score_prompt).
+    bool scores_prompt = false;
+    std::vector<TokenLogprob> prompt_logprobs;
 
     std::uint32_t anchor_at = 0;
     bool reusable           = true;
@@ -855,7 +955,8 @@ struct DeepSeekV41Core::Impl {
     const std::uint32_t lookup_ngram; // --lookup-ngram: tokens a context lookup matches; 0 is off
     // A context lookup's drafts a round (--lookup-draft-tokens) and the drafter's (--draft-tokens;
     // DSpark's keep to dspark_block too).
-    const std::uint32_t lookup_drafts, drafter_drafts;
+    // A context lookup's drafts a round: the most, which a table's rows take, and a copy's.
+    const std::uint32_t lookup_drafts, copy_drafts, drafter_drafts;
     const std::uint32_t dspark_block; // --spec dspark: the drafter's block; 0 is off
     const float dspark_floor;         // the confidence a kept draft reaches
     const bool dspine;                // --spec dspine: the drafter proposes where no lookup does
@@ -863,6 +964,13 @@ struct DeepSeekV41Core::Impl {
     const float draft_floor;
     const DiagnosticObserver diagnostics;
     static constexpr TokenId kBos = 0; // <｜begin▁of▁sentence｜>
+    // --loop-scope thinking: the tokens that open a reasoning and that end it, </think>, a user's
+    // turn and the end of a turn, as the adapters' releases follow them (append_single_rows).
+    struct LoopScopeMarkers {
+        TokenId open = 0;
+        std::vector<TokenId> close;
+    };
+    std::optional<LoopScopeMarkers> loop_scope;
 
     mutable std::mutex queue_mutex;
     std::condition_variable queue_cv;
@@ -924,6 +1032,8 @@ struct DeepSeekV41Core::Impl {
     DeviceBuffer readout_ids, readout_values;
     std::unique_ptr<PinnedHostBuffer> host_readout;
     std::unique_ptr<PinnedHostBuffer> host_mask, host_sample, host_logprobs;
+    // EngineOptions::prompt_logprobs: a scored prompt's steps, a column per token.
+    std::optional<runtime::PromptScores> prompt_scores;
     std::unique_ptr<WorkspaceArena> sample_workspace;
     // A speculative round's acceptance, a row per verified sequence: its drafts, the verification's
     // greedy targets, the live draft count and the tokens fed before the round, and the licensed
@@ -946,8 +1056,10 @@ struct DeepSeekV41Core::Impl {
           holds_ready(i.executor->options().checkpoints), drafts(i.executor->verify_tokens()),
           lookup_ngram(options.speculative.lookup_ngram),
           lookup_drafts(i.executor->options().lookup_tokens),
+          copy_drafts(runtime::copy_drafts(options.speculative, lookup_drafts,
+                                           SpeculativeOptions::kNarrowLookupDraftTokens)),
           drafter_drafts(i.executor->draft_tokens()), dspark_block(i.executor->dspark_block()),
-          dspark_floor(options.speculative.draft_confidence.value_or(kDSparkConfidenceFloor)),
+          dspark_floor(dspark_confidence_floor(options, i.executor->memory().experts)),
           dspine(options.speculative.backend == SpeculativeBackend::DSpine),
           draft_floor(options.speculative.draft_min_p.value_or(0.0F)),
           diagnostics(options.diagnostic_observer), slots(i.executor->options().sequences),
@@ -955,6 +1067,19 @@ struct DeepSeekV41Core::Impl {
               options.decode_rounds_per_prefill != 0
                   ? options.decode_rounds_per_prefill
                   : std::max<std::uint32_t>(1, i.executor->options().prefill_chunk / 64)) {
+        if (options.loop_depth.scope == LoopScope::Thinking) {
+            const auto marker = [&](std::string_view text) {
+                const std::vector<TokenId> ids = i.frontend.tokenize_text(text);
+                if (ids.size() != 1) {
+                    throw std::invalid_argument("--loop-scope thinking: the tokenizer lacks " +
+                                                std::string(text));
+                }
+                return ids.front();
+            };
+            loop_scope = LoopScopeMarkers{
+                .open  = marker("<think>"),
+                .close = {marker("</think>"), marker("<｜User｜>"), marker("<｜end▁of▁sentence｜>")}};
+        }
         if (reuse_prefixes) {
             // The host tier's budget, sized here once the weights are loaded when it is
             // automatic, and pinned now in whole pages.
@@ -965,13 +1090,21 @@ struct DeepSeekV41Core::Impl {
             auto* executor            = i.executor.get();
             const auto* spine_model   = i.model->dspine();
             // A loop adapter (in the artifact identity, an overlay's included) changes the states
-            // with its passes and LoopCD-Hidden's weight and reference.
+            // with its passes, LoopCD-Hidden's weight and reference, its halting threshold and the
+            // tokens it applies to.
             std::string loop;
             if (const auto& run = i.model->config().loop; run && run->looping()) {
                 loop = "-loop" + std::to_string(run->passes) + "-cd" +
                        std::to_string(std::bit_cast<std::uint32_t>(run->cd_omega)) +
                        (run->cd_reference_first ? "f" : "p");
+                if (run->halts()) {
+                    loop += "-halt" +
+                            std::to_string(std::bit_cast<std::uint32_t>(run->halt_threshold)) +
+                            (options.loop_depth.early_exit ? "-exit" : "");
+                }
+                if (options.loop_depth.scope == LoopScope::Thinking) { loop += "-think"; }
             }
+            if (options.first_token_expert_guard) { loop += "-bosguard"; }
             const std::string profile = context_image_profile(
                 "deepseek_v41", i.model->info().artifact_id, options.kv_cache,
                 executor->image_bytes(0),
@@ -980,7 +1113,7 @@ struct DeepSeekV41Core::Impl {
                     loop,
                 cache.host_cache_sharing.value());
             store.configure(
-                context_image_store_options(cache, budget, budget, profile, device,
+                context_image_store_options(cache, budget, budget, profile, device, diagnostics,
                                             [executor](std::uint32_t position) {
                                                 return executor->image_stable_bytes(position);
                                             }),
@@ -1033,6 +1166,11 @@ struct DeepSeekV41Core::Impl {
         const std::int32_t enabled = 1;
         CUDA_CHECK(ninfer::copy_and_wait(logprob_flag.p, &enabled, sizeof(enabled),
                                          cudaMemcpyHostToDevice));
+        if (options.prompt_logprobs) {
+            prompt_scores.emplace(std::min(models::deepseek_v41::Executor::kMaxLogitRows,
+                                           i.executor->options().prefill_chunk),
+                                  static_cast<std::int32_t>(domain));
+        }
         std::size_t workspace = std::max<std::size_t>(
             {ops::sampling_workspace_capacity_bytes(static_cast<std::int32_t>(domain), 1,
                                                     static_cast<std::int32_t>(rows)),
@@ -1323,13 +1461,15 @@ struct DeepSeekV41Core::Impl {
             ++(slot.request->decoding ? decoding : prefilling);
         }
         const std::uint64_t kv_tokens = device_kv_tokens(*this);
+        const std::uint32_t kv_pages  = device_kv_pages(*this);
         std::lock_guard lock(queue_mutex);
         std::lock_guard stats_lock(stats_mutex);
         stats.waiting_requests      = static_cast<std::uint32_t>(pending.size());
         stats.running_requests      = running;
         stats.prefilling_requests   = prefilling;
         stats.decode_ready_requests = decoding;
-        stats.device_kv_occupied_tokens = kv_tokens;
+        stats.device_kv_occupied_tokens     = kv_tokens;
+        stats.device_main_kv_occupied_pages = kv_pages;
         if (engram) { stats.ngram_table = *engram; }
     }
 
@@ -1364,17 +1504,13 @@ struct DeepSeekV41Core::Impl {
     // its prompt wrong or resumed from a wrong prefix, and no later logits have vouched for the
     // images it stored on the way: every stored prefix of its prompt goes, so the same prompt
     // computes again. Later the prompt's logits were finite, and its images stay.
-    [[noreturn]] void throw_numerical_failure(const Request& r) {
-        const std::string where =
-            r.generated.empty() ? std::string("at the end of the prompt")
-                                : "after " + std::to_string(r.generated.size()) + " generated tokens";
+    [[noreturn]] void throw_numerical_failure(const Request& r, TokenId token) {
         if (r.generated.empty()) { drop_stored_prefixes(r); }
-        publish_diagnostic(diagnostics, DiagnosticLevel::Error,
-                           "request %llu: non-finite logits or a token outside the vocabulary %s - "
-                           "ending the request",
-                           static_cast<unsigned long long>(r.id), where.c_str());
-        throw RequestError(RequestErrorKind::NumericalFailure,
-                           "the model produced non-finite logits " + where);
+        const auto index = r.branch_results.size();
+        const bool reading = r.branches && index < r.branches->size();
+        const auto prompt = r.prompt_tokens.size() + (reading ? (*r.branches)[index].tokens.size() : 0);
+        fail_sample(diagnostics, r.id, token == ops::kSamplerNonFiniteToken, r.generated.size(),
+                    numerical_prompt_context(prompt, r.reused, r.reuse_path, reading ? index + 1 : 0));
     }
 
     void fail(const std::shared_ptr<Request>& request, std::exception_ptr error) {
@@ -1382,6 +1518,7 @@ struct DeepSeekV41Core::Impl {
         Slot& slot = slots.at(request->slot);
         if (slot.request == request) {
             slot.request = nullptr;
+            if (instance.executor->paged_kv()) { instance.executor->reset(request->slot); }
             slot.fed.clear();
             slot.anchor.clear();
             slot.media.clear();
@@ -1415,6 +1552,7 @@ struct DeepSeekV41Core::Impl {
     // The stored image that serves the most of the prompt, and how much.
     [[nodiscard]] std::pair<std::size_t, std::uint32_t> find_stored(const Request& prompt) const {
         return store.best([&](const Store::Image& image) -> std::uint32_t {
+            if (image.header.lora != prompt.lora_key) { return std::uint32_t(0); }
             if (image.header.loop_cd_off != prompt.loop_cd_off) { return 0; }
             return prefix_reuse(image.tokens, image.media, prompt);
         });
@@ -1558,7 +1696,8 @@ struct DeepSeekV41Core::Impl {
             tokens, media, path, position, lineages[s],
             [&](std::span<std::byte* const> pages, std::size_t page_bytes, std::size_t first) {
                 return executor.save_image(s, at, pages, page_bytes, first);
-            });
+            },
+            ImageAdmission::BestEffort, executor.lora_key(s));
         if (!bytes) { return; }
         std::lock_guard lock(stats_mutex);
         stats.state_d2h_count += 1;
@@ -1582,17 +1721,22 @@ struct DeepSeekV41Core::Impl {
         }
     }
 
+    // The store's identity of sequence `s`'s state: the LoRA scales it was computed with.
+    [[nodiscard]] ContextImageIdentity state_identity(std::uint32_t s, std::nullptr_t) const {
+        return instance.executor->lora_key(s);
+    }
+
     // Loads the stored image of `tokens` into sequence `s`; false when the store no longer holds
     // it.
     bool restore_stored(std::uint32_t s, const std::vector<TokenId>& tokens,
-                        const std::vector<MediaMark>& media) {
+                        const std::vector<MediaMark>& media, const ContextImageIdentity& identity) {
         auto& executor   = *instance.executor;
         const auto bytes = store.load(
             tokens, media, lineages[s],
             [&](const models::deepseek_v41::SequenceImage& header,
-                std::span<std::byte* const> pages, std::size_t page_bytes) {
-                executor.load_image(s, header, pages, page_bytes);
-            });
+                std::span<std::byte* const> pages,
+                std::size_t page_bytes) { executor.load_image(s, header, pages, page_bytes); },
+            identity);
         if (!bytes) { return false; }
         std::lock_guard lock(stats_mutex);
         stats.state_h2d_count += 1;
@@ -1604,8 +1748,20 @@ struct DeepSeekV41Core::Impl {
     // Sequence `s` resumes from the stored image of `tokens` and `media`, as a request would;
     // false when the store no longer holds it.
     bool resume_stored(std::uint32_t s, const std::vector<TokenId>& tokens,
-                       const std::vector<MediaMark>& media) {
-        if (!restore_stored(s, tokens, media)) { return false; }
+                       const std::vector<MediaMark>& media, const ContextImageIdentity& identity) {
+        auto& executor = *instance.executor;
+        const auto n   = static_cast<std::uint32_t>(tokens.size());
+        if (!context_fits(s, n)) {
+            throw std::invalid_argument(std::string(executor.paged_kv()
+                                                        ? "the KV page pool"
+                                                        : "the shared attention caches") +
+                                        " has no room for the session beside the running requests");
+        }
+        hold_context(s, n);
+        if (!restore_stored(s, tokens, media, identity)) { return false; }
+        if (executor.paged_kv()) {
+            executor.trim_pages(s, static_cast<std::uint32_t>(tokens.size()));
+        }
         Slot& slot = slots[s];
         slot.fed   = tokens;
         slot.media = media;
@@ -1619,6 +1775,46 @@ struct DeepSeekV41Core::Impl {
     void clear_session(std::uint32_t s) {
         instance.executor->reset(s);
         forget(slots[s]);
+    }
+
+    // Idle sequence `s` gives its KV pages back, what it holds going to the store first.
+    void release(std::uint32_t s) {
+        if (reuse_prefixes) { retire(s); }
+        clear_session(s);
+    }
+
+    // The positions request `r` can write (runtime/engine/kv_page_pool.h).
+    [[nodiscard]] std::uint32_t grant(const Request& r) const {
+        const auto& options = instance.executor->options();
+        return runtime::kv_page_grant(static_cast<std::uint32_t>(r.prompt_tokens.size()),
+                                      r.options.execution.requested_output_tokens, max_context,
+                                      std::max(options.draft_tokens, options.lookup_tokens));
+    }
+
+    // The sequences may share their attention caches' room: the pages of a KV page pool
+    // (--kv-page-budget, runtime/engine/kv_page_pool.h), or the growing compressed caches beside an
+    // elastic expert cache (Executor::shared_bytes, runtime/engine/shared_context.h). A request
+    // holds the rows of its grant while it runs, and an idle sequence keeps its rows until a grant
+    // needs them. Whether sequence `s` can hold `positions` beside the running requests' grants,
+    // the idle sequences giving theirs back; always true where nothing is shared.
+    [[nodiscard]] bool context_fits(std::uint32_t s, std::uint32_t positions) const {
+        const auto& executor = *instance.executor;
+        if (executor.paged_kv()) { return runtime::kv_pages_fit(executor, slots, s, positions); }
+        return runtime::shared_context_fits(executor, slots, s, positions,
+                                            [&](const Request& q) { return grant(q); });
+    }
+
+    // Gives sequence `s` room for its first `positions` positions, taking it from the idle
+    // sequences, the least recently used first: what each holds goes to the store before its rows.
+    void hold_context(std::uint32_t s, std::uint32_t positions) {
+        auto& executor  = *instance.executor;
+        const auto give = [&](std::uint32_t i) { release(i); };
+        if (executor.paged_kv()) {
+            runtime::grant_kv_pages(executor, slots, s, positions, give);
+            return;
+        }
+        runtime::hold_shared_context(executor, slots, s, positions,
+                                     [&](const Request& q) { return grant(q); }, give);
     }
 
     static void forget(Slot& slot) {
@@ -1641,7 +1837,8 @@ struct DeepSeekV41Core::Impl {
     // Whether sequence s's states ran with LoopCD-Hidden on or off as the prompt runs (its live
     // state and its checkpoint alike: restoring the checkpoint keeps the sequence's setting).
     [[nodiscard]] bool same_loop_cd(std::uint32_t s, const Request& prompt) const {
-        return instance.executor->loop_cd_off(s) == prompt.loop_cd_off;
+        return instance.executor->lora_key(s) == prompt.lora_key &&
+               instance.executor->loop_cd_off(s) == prompt.loop_cd_off;
     }
 
     // The reuse path of an anchor at the request's anchor_at: its turn closure before the prompt's
@@ -1681,6 +1878,10 @@ struct DeepSeekV41Core::Impl {
                     }
                 }
                 if (!best) { return moved; }
+                if (Clock::now() <= pending.front()->deadline &&
+                    !context_fits(*best, grant(*pending.front()))) {
+                    return moved;
+                }
                 request = std::move(pending.front());
                 pending.pop_front();
                 moved = true;
@@ -1708,6 +1909,7 @@ struct DeepSeekV41Core::Impl {
             throw RequestError(RequestErrorKind::ContextLengthExceeded,
                                "prepared prompt exceeds Engine max_context");
         }
+        hold_context(s, grant(r));
         r.admitted           = Clock::now();
         // Resume from the sequence's live state when the prompt continues it, else from its
         // checkpoint at the end of its last prompt when the prompt continues that, else from the
@@ -1723,9 +1925,17 @@ struct DeepSeekV41Core::Impl {
                 std::vector<TokenId> tokens  = store.images()[image].tokens;
                 std::vector<MediaMark> media = store.images()[image].media;
                 const PrefixReusePath path   = store.images()[image].path;
+                // What the sequence held is saved only where the chosen image stays; the save may
+                // move it: restore_stored finds it again.
+                const auto guard = store.protect(image);
                 retire(s);
-                // Retiring may have dropped or moved the image: restore_stored finds it again.
-                if (restore_stored(s, tokens, media)) {
+                bool restored = false;
+                try {
+                    restored = restore_stored(s, tokens, media, r.lora_key);
+                } catch (const RequestError&) {
+                    forget(slot);
+                } // the prompt computes from its start
+                if (restored) {
                     slot.fed   = std::move(tokens);
                     slot.media = std::move(media);
                     slot.anchor.clear();
@@ -1751,14 +1961,18 @@ struct DeepSeekV41Core::Impl {
         }
         if (reused == 0) {
             if (reuse_prefixes) { retire(s); }
-            executor.reset(s);
+            executor.reset(s, /*keep_pages=*/executor.paged_kv());
             slot.fed.clear();
             slot.anchor.clear();
             slot.media.clear();
             slot.anchor_media.clear();
         }
+        // retire() and restore_stored() have read the former prefix: what the grant does not
+        // cover goes back.
+        if (executor.paged_kv()) { executor.trim_pages(s, grant(r)); }
         // The sequence runs LoopCD-Hidden as the prompt does from here on.
         executor.set_loop_cd(s, !r.loop_cd_off);
+        executor.set_lora(s, r.lora_scales, r.lora_key);
         slot.request     = request;
         slot.hold_tokens = 0;
         slot.last_used   = ++use_clock;
@@ -1837,6 +2051,8 @@ struct DeepSeekV41Core::Impl {
             return static_cast<std::uint32_t>(
                 std::min<std::size_t>(left, instance.executor->options().prefill_chunk));
         }
+        // A scored prompt keeps no state on the way, and each of its steps' columns is a record.
+        if (r.scores_prompt) { return std::min(prompt_scores->columns(), prompt_n - r.prefilled); }
         return prefill_extent(r, r.prefilled).tokens;
     }
 
@@ -2034,7 +2250,8 @@ struct DeepSeekV41Core::Impl {
             if (token < 0 || std::uint32_t(token) >= domain) {
                 // Non-finite logits (the sampler's marker) or an id outside the vocabulary: the
                 // row's request ends where it takes the token (throw_numerical_failure).
-                out[b] = ops::kSamplerNonFiniteToken;
+                // Keep invalid IDs distinct from the sampler's non-finite marker.
+                out[b] = token == ops::kSamplerNonFiniteToken ? token : kInvalidSampleId;
                 continue;
             }
             out[b] = token;
@@ -2076,7 +2293,7 @@ struct DeepSeekV41Core::Impl {
     // --expert-profile-out: every route since warm-up, rewritten at each request boundary.
     void save_expert_profile() {
         if (instance.record_profile.empty()) { return; }
-        models::write_expert_profile(instance.record_profile, instance.model->info().artifact_id,
+        models::write_expert_profile(instance.record_profile, instance.model->info().base_artifact_id,
                                      instance.executor->expert_totals());
     }
 
@@ -2092,6 +2309,7 @@ struct DeepSeekV41Core::Impl {
             result.reasoning        = std::move(r.reasoning);
             result.content_logprobs = std::move(r.content_logprobs);
         }
+        result.prompt_logprobs = std::move(r.prompt_logprobs);
         const auto now = Clock::now();
         if (r.first_token == Clock::time_point{}) { r.first_token = r.last_token = now; }
         if (r.prefill_end == Clock::time_point{}) { r.prefill_end = now; }
@@ -2119,6 +2337,10 @@ struct DeepSeekV41Core::Impl {
         result.timings.total_seconds = r.prepare_seconds + seconds(r.submitted, now);
         Slot& held = slots.at(r.slot);
         if (reuse_prefixes && !r.reusable) { forget(held); }
+        if (instance.executor->paged_kv()) {
+            instance.executor->trim_pages(
+                r.slot, static_cast<std::uint32_t>(std::max(held.fed.size(), held.anchor.size())));
+        }
         held.request = nullptr;
         // The session the sequence keeps, which /slots lists under this slot.
         if (!held.fed.empty()) {
@@ -2164,7 +2386,7 @@ struct DeepSeekV41Core::Impl {
                 auto tokens = store.images()[image].tokens;
                 auto media  = store.images()[image].media;
                 const auto path = store.images()[image].path;
-                if (restore_stored(r.slot, tokens, media)) {
+                if (restore_stored(r.slot, tokens, media, r.lora_key)) {
                     forget(slot);
                     slot.fed     = std::move(tokens);
                     slot.media   = std::move(media);
@@ -2205,6 +2427,15 @@ struct DeepSeekV41Core::Impl {
         if (r.branches && r.prefilled + n == prompt_n && n < executor.options().prefill_chunk) {
             next_branches(r, executor.options().prefill_chunk - n, branch_tokens, lengths);
         }
+        if (r.scores_prompt) {
+            // Every token of a scored prompt's step leaves its logits; the last one's at the
+            // prompt's end draw the first token as an ordinary prompt's single column does.
+            executor.forward(r.slot, chunk, n);
+            NINFER_CUDA_STAGE("prefill");
+            score_prompt(r, n);
+            end_prefill(request, n, n - 1, n);
+            return;
+        }
         if (lengths.empty()) {
             // Logits at the prompt's end only. The executor runs the blocks past the last key-value
             // source over the rows the state at `until` depends on (--prefill-tail), and reads the
@@ -2220,15 +2451,41 @@ struct DeepSeekV41Core::Impl {
             executor.forward(r.slot, chunk, after == prompt_n ? 1 : 0,
                              chunk_images(r, r.prefilled, after), prefill_extent(r, r.prefilled).until,
                              {next, next_images});
+            NINFER_CUDA_STAGE("prefill");
         } else {
             executor.forward_prompt_branches(r.slot, chunk, branch_tokens, lengths);
         }
         end_prefill(request, n, 0, 1, lengths);
     }
 
-    // A prompt without branches or images, whose step may share a pass with other prompts'.
+    // The records of the prompt tokens that the `n` logits columns of a scored prompt's step
+    // predict, before end_prefill() counts the step: column j predicts token r.prefilled + j + 1
+    // (PromptScores). The last column of the prompt's last step predicts the first generated
+    // token, which finish_prompt() draws.
+    void score_prompt(Request& r, std::uint32_t n) {
+        auto& executor             = *instance.executor;
+        const std::size_t prompt_n = r.prompt_tokens.size();
+        std::vector<runtime::RawTokenLogprob> raw;
+        if (r.prefilled == 0) {
+            r.prompt_logprobs.reserve(prompt_n);
+            raw.push_back(runtime::PromptScores::first(r.prompt_tokens.front()));
+        }
+        if (const std::size_t scored = std::min<std::size_t>(n, prompt_n - r.prefilled - 1)) {
+            prompt_scores->read(executor.logits(n),
+                                std::span<const TokenId>(r.prompt_tokens)
+                                    .subspan(r.prefilled + 1, scored),
+                                executor.head_stream(), raw);
+            executor.check_experts();
+        }
+        for (const runtime::RawTokenLogprob& record : raw) {
+            r.prompt_logprobs.push_back(instance.frontend.token_logprob(record));
+        }
+    }
+
+    // A prompt without branches or images, whose step may share a pass with other prompts'. A
+    // scored prompt runs alone: its steps keep a column per token.
     [[nodiscard]] static bool plain_prompt(const Request& r) {
-        return !r.branches && r.media.empty();
+        return !r.branches && r.media.empty() && !r.scores_prompt;
     }
 
     // A prompt step of `lead` that also takes the steps of other plain prompts that are prefilling,
@@ -2241,7 +2498,7 @@ struct DeepSeekV41Core::Impl {
     // it. A step of a prompt span runs alone.
     void shared_prefill_step(const std::shared_ptr<Request>& lead) {
         auto& executor = *instance.executor;
-        if (!executor.shares_prompt_passes() || !plain_prompt(*lead)) {
+        if (!plain_prompt(*lead)) {
             prefill_step(lead);
             return;
         }
@@ -2279,7 +2536,8 @@ struct DeepSeekV41Core::Impl {
             if (frontier == 0) { return false; }
             return std::any_of(packed.begin(), packed.end(), [&](const Packed& p) {
                 const Request& q = *p.request;
-                return q.reusable && q.prefilled < frontier && q.loop_cd_off == r.loop_cd_off &&
+                return q.reusable && q.lora_key == r.lora_key && q.prefilled < frontier &&
+                       q.loop_cd_off == r.loop_cd_off &&
                        std::binary_search(q.shared_at.begin(), q.shared_at.end(), frontier) &&
                        std::equal(r.prompt_tokens.begin(), r.prompt_tokens.begin() + frontier,
                                   q.prompt_tokens.begin());
@@ -2489,6 +2747,7 @@ struct DeepSeekV41Core::Impl {
         const std::uint32_t n = prefill_step_tokens(r);
         const auto chunk      = std::span<const TokenId>(branch.tokens).subspan(r.branch_fed, n);
         executor.forward(r.slot, chunk, 1);
+        NINFER_CUDA_STAGE("prefill");
         slot.fed.insert(slot.fed.end(), chunk.begin(), chunk.end());
         r.branch_fed += n;
         r.progress = Clock::now();
@@ -2499,6 +2758,7 @@ struct DeepSeekV41Core::Impl {
         runtime::RawTokenLogprob record;
         sample(std::span(&row, 1), ops::kSamplePurposePrefill, std::span(&token, 1),
                std::span(&record, 1));
+        if (token < 0) { throw_numerical_failure(r, token); }
         if (r.branch_results.empty()) {
             r.branch_token  = token;
             r.branch_record = record;
@@ -2564,7 +2824,7 @@ struct DeepSeekV41Core::Impl {
                 logits.slice(1, static_cast<std::int32_t>(at), static_cast<std::int32_t>(n));
             sample(rows, ops::kSamplePurposePrefill, sampled, records, &source);
             for (std::size_t k = 0; k < n; ++k) {
-                if (sampled[k] < 0) { throw_numerical_failure(r); }
+                if (sampled[k] < 0) { throw_numerical_failure(r, sampled[k]); }
                 if (r.branch_results.empty()) {
                     r.branch_token  = sampled[k];
                     r.branch_record = records[k];
@@ -2604,6 +2864,11 @@ struct DeepSeekV41Core::Impl {
         r.prefill_end = Clock::now();
         count_prefill(r, prompt_n - r.reused, r.prefill_end);
         const auto& exec = r.options.execution;
+        if (exec.requested_output_tokens == 0) {
+            // A scored prompt asked for nothing more (ExecutionOptions::prompt_logprobs).
+            finish(request, FinishReason::OutputLimit);
+            return;
+        }
         const std::uint32_t capacity =
             effective_output_capacity(exec.requested_output_tokens, max_context, prompt_n);
         r.budget.emplace(capacity, exec.requested_output_tokens <= capacity
@@ -2663,7 +2928,7 @@ struct DeepSeekV41Core::Impl {
     // finishes the request or queues what its next decode step feeds.
     void accept(const std::shared_ptr<Request>& request, TokenId token,
                 const runtime::RawTokenLogprob* logprob, const Draws& draws) {
-        if (token < 0) { throw_numerical_failure(*request); }
+        if (token < 0) { throw_numerical_failure(*request, token); }
         (void)accept(request, std::span<const TokenId>(&token, 1),
                      logprob != nullptr ? std::span<const runtime::RawTokenLogprob>(logprob, 1)
                                         : std::span<const runtime::RawTokenLogprob>{},
@@ -2900,10 +3165,18 @@ struct DeepSeekV41Core::Impl {
     // decode at once. Each verified row routes to its own experts, so the rows a round adds cost
     // more as requests join; Gemma 4's measurement of this on an RTX 3090 (two requests gain with
     // one draft each and lose with three, four lose with one) sets the same bounds here, for context
-    // lookups and DSpine proposals alike. The DSpark drafter drafts for one request at a time.
+    // lookups and DSpine proposals alike. The DSpark drafter drafts for up to two requests, as many
+    // as their share of a verification's rows holds, while the batch gate finds their rounds faster
+    // than plain steps.
     [[nodiscard]] std::uint32_t round_drafts(std::size_t decoding,
                                              std::uint32_t widest) const noexcept {
-        if (dspark_block != 0) { return decoding == 1 ? widest : 0U; }
+        if (dspark_block != 0) {
+            return decoding == 0 || decoding > kDSparkRequests
+                       ? 0U
+                       : std::min(widest, models::deepseek_v41::Executor::kMaximumVerifiedRows /
+                                                  static_cast<std::uint32_t>(decoding) -
+                                              1U);
+        }
         return decoding == 1 ? widest : decoding <= 3 ? std::min(widest, 1U) : 0U;
     }
 
@@ -2914,36 +3187,42 @@ struct DeepSeekV41Core::Impl {
         std::vector<TokenId>& ledger = slots[r.slot].fed;
         ledger.push_back(r.feed.front());
         const std::uint32_t found = runtime::lookup_draft(
-            ledger, lookup_ngram, steps, out, slots[r.slot].lookup_cursor, &r.lookup_index);
+            ledger, lookup_ngram, std::min(steps, copy_drafts), out, slots[r.slot].lookup_cursor,
+            &r.lookup_index, {&instance.frontend.digit_tokens(), steps});
         ledger.pop_back();
         return found;
     }
 
-    // The drafter's drafts after the request's anchor while their confidence holds (the floor
-    // Strata's DSpark rounds use), at most `steps`; or a context lookup's. The count proposed.
-    // The chain draws them with the keys the verification columns draw the target's tokens with
+    // DSpark's drafts after the request's anchor while their confidence holds (the floor Strata's
+    // DSpark rounds use), at most `steps` and as many as the context has room for. The chain draws
+    // them with the keys the verification columns draw the target's tokens with
     // (runtime::draft_sampling).
-    std::uint32_t propose(Request& r, std::uint32_t steps, TokenId* out) {
-        if (dspark_block == 0) { return lookup(r, steps, out); }
-        if (r.position + dspark_block > max_context) { return 0; }
+    std::vector<TokenId> confident_drafts(Request& r, std::uint32_t steps) {
         std::vector<std::int32_t> drafted(dspark_block);
         std::vector<float> confidence(dspark_block);
         const ops::SamplingConfig sampler = runtime::draft_sampling(*sample_row(r).params);
         instance.executor->draft(r.slot, r.feed.front(), drafted, confidence, &sampler,
                                  static_cast<std::int32_t>(r.position));
-        std::uint32_t kept = 0;
-        while (kept < steps && confidence[kept] >= dspark_floor &&
-               drafted[kept] >= 0 && std::uint32_t(drafted[kept]) < domain) {
-            out[kept] = drafted[kept];
-            ++kept;
+        NINFER_CUDA_STAGE("draft");
+        const std::uint32_t room = std::min(steps, max_context - r.position - 1);
+        std::vector<TokenId> out;
+        while (out.size() < room && confidence[out.size()] >= dspark_floor &&
+               drafted[out.size()] >= 0 && std::uint32_t(drafted[out.size()]) < domain) {
+            out.push_back(drafted[out.size()]);
         }
-        return kept;
+        return out;
     }
 
-    // DSpine proposals of `steps` drafts for each request of `rows` at once, each cut after its
-    // first draft at or below the floor.
+    // The drafter's proposals of at most `steps` drafts for each request of `rows`: DSpark's one
+    // request after another, DSpine's at once, each cut after its first draft at or below the
+    // floor.
     std::vector<std::vector<TokenId>> drafter_proposals(
         const std::vector<std::shared_ptr<Request>>& rows, std::uint32_t steps) {
+        if (dspark_block != 0) {
+            std::vector<std::vector<TokenId>> out;
+            for (const auto& request : rows) { out.push_back(confident_drafts(*request, steps)); }
+            return out;
+        }
         std::vector<std::uint32_t> sequences;
         std::vector<std::int32_t> anchors;
         for (const auto& request : rows) {
@@ -2953,6 +3232,7 @@ struct DeepSeekV41Core::Impl {
         std::vector<std::int32_t> drafted(rows.size() * steps);
         std::vector<float> confidence(rows.size() * steps);
         instance.executor->draft(sequences, anchors, steps, drafted, confidence);
+        NINFER_CUDA_STAGE("draft");
         std::vector<std::vector<TokenId>> out(rows.size());
         for (std::size_t j = 0; j < rows.size(); ++j) {
             std::uint32_t length = steps;
@@ -3007,24 +3287,22 @@ struct DeepSeekV41Core::Impl {
                 continue;
             }
             if ((steps > 0 || lookup_steps > 0) && speculates(*request)) {
-                // DSpark proposes alone, a context lookup otherwise; the lookup keeps to the
-                // context's room.
-                const std::uint32_t room =
-                    dspark_block != 0
-                        ? std::min<std::uint32_t>(steps, max_context - request->position - 1)
-                        : std::min<std::uint32_t>(lookup_steps,
-                                                  max_context - request->position - 1);
+                // A context lookup proposes first, where it runs, within the context's room.
+                const std::uint32_t room = std::min<std::uint32_t>(
+                    lookup_steps, max_context - request->position - 1);
                 std::vector<TokenId> proposal(room);
                 const std::uint32_t found =
-                    room != 0 ? propose(*request, room, proposal.data()) : 0;
+                    room != 0 ? lookup(*request, room, proposal.data()) : 0;
                 if (found != 0) {
                     proposal.resize(found);
                     proposals.push_back(std::move(proposal));
                     speculative.push_back(request);
-                    looked_up.push_back(dspark_block == 0 ? 1 : 0);
+                    looked_up.push_back(1);
                     continue;
                 }
-                if (steps > 0 && dspine && request->position + steps + 1 <= max_context) {
+                if (steps > 0 &&
+                    request->position + (dspark_block != 0 ? dspark_block : steps + 1) <=
+                        max_context) {
                     drafting.push_back(request);
                     continue;
                 }
@@ -3059,7 +3337,16 @@ struct DeepSeekV41Core::Impl {
         const auto start = Clock::now();
         if (!drafting.empty()) {
             auto drafted = drafter_proposals(drafting, steps);
+            // A request whose first draft DSpark does not trust verifies its next token alone in
+            // the others' round; without any draft the step is a plain one.
+            const bool proposed =
+                !speculative.empty() ||
+                std::ranges::any_of(drafted, [](const auto& drafts) { return !drafts.empty(); });
             for (std::size_t j = 0; j < drafting.size(); ++j) {
+                if (!proposed) {
+                    batch.push_back(drafting[j]);
+                    continue;
+                }
                 proposals.push_back(std::move(drafted[j]));
                 speculative.push_back(drafting[j]);
                 looked_up.push_back(0);
@@ -3071,6 +3358,7 @@ struct DeepSeekV41Core::Impl {
             // A structured row without its mask yet starts it now, to fill while the step runs.
             if (r.constrained && !r.mask) { schedule_mask(r); }
             instance.executor->forward(r.slot, r.feed, 1);
+            NINFER_CUDA_STAGE("decode");
             Slot& slot = slots[r.slot];
             slot.fed.insert(slot.fed.end(), r.feed.begin(), r.feed.end());
             r.position += static_cast<std::uint32_t>(r.feed.size());
@@ -3153,6 +3441,26 @@ struct DeepSeekV41Core::Impl {
         }
     }
 
+    // --loop-scope thinking: a flag for each of `tokens`, the next ones of slot `s`'s sequence, that
+    // takes one pass of the loop: it lies outside a reasoning, </think> itself included. The last
+    // marker of the tokens read so far decides.
+    void append_single_rows(std::uint32_t s, std::span<const TokenId> tokens,
+                            std::vector<std::uint8_t>& out) const {
+        const LoopScopeMarkers& m = *loop_scope;
+        const auto closes         = [&](TokenId token) {
+            return std::find(m.close.begin(), m.close.end(), token) != m.close.end();
+        };
+        const auto& fed = slots[s].fed;
+        const auto last = std::find_if(fed.rbegin(), fed.rend(), [&](TokenId token) {
+            return token == m.open || closes(token);
+        });
+        bool thinking   = last != fed.rend() && *last == m.open;
+        for (const TokenId token : tokens) {
+            thinking = token == m.open || (thinking && !closes(token));
+            out.push_back(thinking ? 0 : 1);
+        }
+    }
+
     void plain_step(const std::vector<std::shared_ptr<Request>>& batch) {
         auto& executor = *instance.executor;
         std::vector<std::uint32_t> sequences;
@@ -3163,7 +3471,12 @@ struct DeepSeekV41Core::Impl {
             // A structured row without its mask yet starts it now, to fill while the step runs.
             if (request->constrained && !request->mask) { schedule_mask(*request); }
         }
-        executor.decode(sequences, tokens);
+        std::vector<std::uint8_t> single;
+        for (std::size_t j = 0; loop_scope && j < batch.size(); ++j) {
+            append_single_rows(sequences[j], std::span(tokens).subspan(j, 1), single);
+        }
+        executor.decode(sequences, tokens, single);
+        NINFER_CUDA_STAGE("decode");
         // A grammar row whose mask is still being computed keeps its logits for later; the decode
         // step itself did not wait for the mask.
         const Tensor logits = executor.logits(static_cast<std::uint32_t>(batch.size()));
@@ -3240,6 +3553,19 @@ struct DeepSeekV41Core::Impl {
                 batch[j]->budget->remaining());
             draft_extents[j] =
                 static_cast<std::uint32_t>(std::min<std::size_t>(draft_extents[j], remaining - 1));
+            if (loop_scope) {
+                // A draft that opens a reasoning after tokens of one pass waits for the next round
+                // (Executor::verify).
+                std::vector<TokenId> row{anchors[j]};
+                row.insert(row.end(), proposals[j].begin(),
+                           proposals[j].begin() + std::ptrdiff_t(draft_extents[j]));
+                std::vector<std::uint8_t> flags;
+                append_single_rows(sequences[j], row, flags);
+                const auto opens = std::adjacent_find(flags.begin(), flags.end(), std::greater<>{});
+                if (opens != flags.end()) {
+                    draft_extents[j] = static_cast<std::uint32_t>(opens - flags.begin());
+                }
+            }
         }
         const std::size_t k = std::max<std::size_t>(
             1, *std::max_element(draft_extents.begin(), draft_extents.end()));
@@ -3280,7 +3606,18 @@ struct DeepSeekV41Core::Impl {
                 std::vector<TokenId>(proposed.begin() + std::ptrdiff_t(j * k),
                                      proposed.begin() + std::ptrdiff_t(j * k + own)));
         }
-        executor.verify(sequences, tokens, widths);
+        std::vector<std::uint8_t> single;
+        for (std::size_t j = 0; loop_scope && j < b; ++j) {
+            const std::size_t live = draft_extents[j] + 1;
+            append_single_rows(
+                sequences[j],
+                std::span(tokens).subspan(static_cast<std::size_t>(starts[j]), live), single);
+            // The columns past its drafts, which it never takes, run as its last one does.
+            const std::uint8_t last = single.back();
+            single.resize(single.size() + widths[j] - live, last);
+        }
+        executor.verify(sequences, tokens, widths, single);
+        NINFER_CUDA_STAGE("verify.target");
 
         const cudaStream_t stream = executor.head_stream();
         std::vector<SampleRow> rows;
@@ -3406,6 +3743,7 @@ struct DeepSeekV41Core::Impl {
             cudaMemcpyAsync(host + b * w, spec_counts.p, b * 4, cudaMemcpyDeviceToHost, stream));
         CUDA_CHECK(cudaMemcpyAsync(host + b * w + b, spec_accepted.p, b * 4, cudaMemcpyDeviceToHost,
                                    stream));
+        NINFER_CUDA_STAGE("verify.sample");
         CUDA_CHECK(ninfer::wait_for_stream(stream));
         instance.executor->check_experts();
 
@@ -3424,11 +3762,12 @@ struct DeepSeekV41Core::Impl {
             }
             // Non-finite logits (the sampler's marker) or an id outside the vocabulary in the run:
             // this request ends, the round's other rows commit.
-            if (std::any_of(run, run + licensed_n, [&](std::int32_t token) {
-                    return token < 0 || std::uint32_t(token) >= domain;
-                })) {
+            const auto bad = std::find_if(run, run + licensed_n, [&](std::int32_t token) {
+                return token < 0 || std::uint32_t(token) >= domain;
+            });
+            if (bad != run + licensed_n) {
                 try {
-                    throw_numerical_failure(r);
+                    throw_numerical_failure(r, *bad);
                 } catch (...) { fail(request, std::current_exception()); }
                 failed[j] = 1;
                 continue;
@@ -3506,6 +3845,7 @@ struct DeepSeekV41Core::Impl {
             holds[j]      = &slots[batch[j]->slot].hold;
         }
         const std::uint32_t held = executor.commit(sequences, kept, hold_after, holds);
+        NINFER_CUDA_STAGE("commit");
         for (std::size_t j = 0; j < b; ++j) {
             Request& r = *batch[j];
             if (failed[j]) { continue; }
@@ -3552,12 +3892,21 @@ struct DeepSeekV41Core::Impl {
         }
         tokens.insert(tokens.end(), window.begin(), window.end());
         executor.reset(0);
+        executor.set_lora(0, instance.default_lora, instance.default_lora_key);
         // Scoring reads the model as a completion runs it, LoopCD-Hidden on.
         executor.set_loop_cd(0, true);
         slots[0].fed.clear();
         slots[0].anchor.clear();
         slots[0].media.clear();
         slots[0].anchor_media.clear();
+        if (const auto n = static_cast<std::uint32_t>(tokens.size()); !context_fits(0, n)) {
+            throw std::invalid_argument(std::string("score: ") +
+                                        (executor.paged_kv() ? "the KV page pool"
+                                                             : "the shared attention caches") +
+                                        " cannot hold the window beside the running requests");
+        } else {
+            hold_context(0, n);
+        }
         std::vector<float> out = score_window(executor, tokens, first_target,
                                               static_cast<std::int32_t>(domain), score_targets,
                                               score_out);
@@ -3751,6 +4100,8 @@ DeepSeekV41Core::make_request(GroupMember& member, std::optional<std::uint32_t>&
         std::vector<TokenId>(prompt.token_ids().begin(), prompt.token_ids().end());
     {
         const auto& data     = models::qwen3_5::PreparedPromptAccess::view(prompt);
+        request->lora_scales = data.lora_scales;
+        request->lora_key    = data.lora_key;
         const auto& identity = data.identity;
         if (options.execution.branches && data.has_media()) {
             throw std::invalid_argument("a branched read needs a text prompt");
@@ -3768,7 +4119,13 @@ DeepSeekV41Core::make_request(GroupMember& member, std::optional<std::uint32_t>&
         std::sort(request->media.begin(), request->media.end(),
                   [](const MediaMark& a, const MediaMark& b) { return a.begin < b.begin; });
         const auto prompt_n  = static_cast<std::uint32_t>(request->prompt_tokens.size());
-        request->reusable    = options.execution.allow_prefix_reuse && identity.reusable;
+        request->scores_prompt = options.execution.prompt_logprobs;
+        if (request->scores_prompt && (data.has_media() || options.execution.branches)) {
+            throw std::invalid_argument("prompt_logprobs scores text prompts without branches");
+        }
+        // A scored prompt computes every position and leaves nothing in the context cache.
+        request->reusable    = options.execution.allow_prefix_reuse && identity.reusable &&
+                               !request->scores_prompt;
         request->disposable  = data.tap_hints.disposable;
         request->loop_cd_off = data.loop_cd_off;
         request->anchor_at   = prompt_n;
@@ -3924,6 +4281,11 @@ MemorySummary DeepSeekV41Core::memory_summary() const {
     out.device      = impl_->device.rank(0).device;
     out.max_context = impl_->max_context;
     out.kv_capacity = device_kv_capacity(*impl_);
+    if (const auto memory = impl_->instance.executor->memory(); memory.kv_pages != 0) {
+        out.kv_capacity = std::min(out.kv_capacity, memory.kv_page_positions);
+        out.kv_capacity_page_groups     = memory.kv_pages;
+        out.kv_capacity_max_page_groups = memory.kv_pages;
+    }
     out.kv_cache    = KvCacheStorage::BFloat16;
     out.host_kv_capacity_bytes = impl_->store.host_budget();
     out.host_cache_refused_bytes = impl_->host_refused;

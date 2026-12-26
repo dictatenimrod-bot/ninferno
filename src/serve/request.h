@@ -93,6 +93,8 @@ struct ContentPart {
     // or refuses it.
     std::string unknown_image_detail;
     std::optional<CacheBoundary> cache_boundary_after;
+    // ninfer::MessagePart::continues_previous: the server divided one text into parts.
+    bool continues_previous = false;
 };
 
 // OpenAI's image detail values; empty for any other (see settle_image_details).
@@ -298,6 +300,9 @@ struct GenerationRequest {
     // kMaximumTokenLogprobs) of its most likely alternatives in the response.
     bool logprobs    = false;
     int top_logprobs = 0;
+    // ninfer::ExecutionOptions::prompt_logprobs: every prompt token's record as well (OpenAI's
+    // legacy echo with logprobs), on a model that scores prompts.
+    bool prompt_logprobs = false;
     // With logprobs: token ids whose exact log probabilities the first content token's record
     // carries (ninfer::ExecutionOptions::readout_tokens), the typed decisions' label readout.
     std::vector<ninfer::TokenId> readout_tokens;

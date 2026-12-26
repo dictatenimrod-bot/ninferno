@@ -208,6 +208,10 @@ struct ProcessorOptions {
     std::optional<DeepSeekMediaOptions> deepseek;
     // The image grid for Inkling 2 or Mistral 5.
     std::optional<ImageGridOptions> image_grid;
+    // Nonzero: an image of fewer merged tokens is enlarged, aspect kept, to about this many within
+    // its bounds (--vision-min-merged). Low-detail images and videos keep the release's size, and
+    // Gemma 4 has its budgets instead (GemmaMediaOptions::image_tokens).
+    std::uint32_t image_least_tokens = 0;
     std::uint64_t image_min_pixels = 32ULL * 32ULL;
     std::uint64_t image_max_pixels = 1024ULL * 1024ULL;
     std::uint64_t video_min_pixels = 128ULL * 32ULL * 32ULL;
@@ -251,6 +255,8 @@ struct ProcessedInput {
     std::vector<std::uint32_t> rewrite_execution_frontiers;
     std::vector<std::optional<std::uint32_t>> message_boundaries;
     std::vector<std::optional<std::uint32_t>> cache_boundaries;
+    std::optional<OpenRun> open_run;
+    std::size_t sampled_tokens = 0;
     PreprocessStats stats;
 
     [[nodiscard]] std::span<const std::int32_t> position_axis(int axis) const;
@@ -271,6 +277,9 @@ struct EncodedChat {
     std::vector<std::uint32_t> rewrite_execution_frontiers;
     std::vector<std::optional<std::uint32_t>> message_boundaries;
     std::vector<std::optional<std::uint32_t>> cache_boundaries;
+    // BoundaryEncodedText's, with `sampled` runs.
+    std::optional<OpenRun> open_run;
+    std::size_t sampled_tokens = 0;
 };
 
 // The placeholder token an image and a video soft token is written as.
@@ -290,7 +299,15 @@ inline constexpr MediaPads kMuseMediaPads{"<|patch|>", "<|video|>"};
 EncodedChat
 encode_rendered_chat(const Tokenizer& tokenizer, const RenderedChat& rendered,
                      std::size_t maximum_tokens = std::numeric_limits<std::size_t>::max(),
-                     MediaPads pads             = kQwenMediaPads);
+                     MediaPads pads             = kQwenMediaPads,
+                     SampledRuns* sampled       = nullptr);
+
+// The tokens a prompt of at most `maximum_prompt_tokens` takes with `sampled` runs; a longer one
+// counts in the tokenizer's tokens.
+[[nodiscard]] std::size_t count_rendered_chat(const Tokenizer& tokenizer,
+                                              const RenderedChat& rendered,
+                                              std::size_t maximum_prompt_tokens, MediaPads pads,
+                                              SampledRuns* sampled);
 
 class Processor {
 public:
@@ -299,12 +316,16 @@ public:
 
     [[nodiscard]] std::size_t count_tokens(std::vector<ChatMessage> messages,
                                            ChatRenderOptions render_options  = {},
-                                           const PreparationControl& control = {}) const;
+                                           const PreparationControl& control = {},
+                                           std::size_t maximum_prompt_tokens =
+                                               std::numeric_limits<std::size_t>::max(),
+                                           SampledRuns* sampled = nullptr) const;
 
     ProcessedInput
     process(std::vector<ChatMessage> messages, ChatRenderOptions render_options = {},
             const PreparationControl& control = {},
-            std::size_t maximum_prompt_tokens = std::numeric_limits<std::size_t>::max()) const;
+            std::size_t maximum_prompt_tokens = std::numeric_limits<std::size_t>::max(),
+            SampledRuns* sampled              = nullptr) const;
 
 private:
     const Tokenizer& tokenizer_;

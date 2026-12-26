@@ -46,6 +46,24 @@ class WindowsInstallerTest(unittest.TestCase):
         self.archive.mkdir(parents=True)
         self.env = {k: v for k, v in os.environ.items() if not k.startswith('NINFER_')}
 
+    def test_downloader_follows_dependencies_once(self):
+        shutil.copy(ROOT / 'scripts' / 'download-model.bat', self.archive)
+        # One adapter needs both a model and its table. Each file already exists.
+        models = self.archive / 'models'
+        models.mkdir()
+        entries = [('adapter', 'base,table'), ('base', 'table'), ('table', '-')]
+        with (self.archive / 'model-catalog.txt').open('w') as catalog:
+            for key, needs in entries:
+                (models / f'{key}.ninfer').write_bytes(b'x')
+                catalog.write(f'{key}|model|local/test|main|{key}.ninfer|1|-|{needs}|-|{key}\n')
+        result = subprocess.run(['cmd.exe', '/d', '/c', 'download-model.bat', 'adapter'],
+                                cwd=self.archive, env={**self.env, 'NINFER_SKIP_SHA256': '1'},
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual([Path(line).name for line in result.stdout.splitlines()
+                          if line.startswith('Model already present: ')],
+                         ['adapter.ninfer', 'base.ninfer', 'table.ninfer'])
+
     def run_powershell(self, command, shell='powershell'):
         return subprocess.run([shell, '-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', command],
                               cwd=self.root, env=self.env, stdin=subprocess.DEVNULL,
@@ -68,7 +86,8 @@ class WindowsInstallerTest(unittest.TestCase):
         return result, key, link
 
     def test_setup_offers_what_was_measured_on_the_card(self):
-        for gib, key, profile in (('23.99', 'qwen38-27b', ''), ('15.9', 'gemma4-26b-a4b', ''),
+        for gib, key, profile in (('23.99', 'qwen38-27b', ''), ('15.9', 'gemma4-26b-a4b', 'gemma4-26b-a4b-16gb'),
+                                  ("'15,9'", 'gemma4-26b-a4b', 'gemma4-26b-a4b-16gb'),
                                   ('12', 'bonsai2-27b', 'bonsai2-27b-12gb'),
                                   ('7.99', 'bonsai2-27b', 'bonsai2-27b-8gb')):
             for shell in ('powershell', 'pwsh'):

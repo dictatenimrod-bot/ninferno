@@ -151,27 +151,43 @@ int i8_partial_ctas_per_sm(std::int32_t tokens, std::int32_t window, KvCacheStor
         return ctas;
     }
 #endif
-    if (const auto routed = small_t_i8_routed_tier(Geometry::GroupSize, Geometry::ModelQHeads,
-                                                   storage, tokens, window)) {
-        return small_t_i8_tier_shape(*routed).ctas_per_sm;
-    }
-    if (tokens >= 6) { return window > 8198 ? 2 : 1; }
-    if (tokens == 5) { return window > (Geometry::GroupSize == 6 ? 1029 : 4096) ? 2 : 1; }
-    if (tokens == 4) { return window > 1029 ? 2 : 1; }
-    return 2;
+    return small_t_i8_tier_shape(small_t_i8_select_tier(Geometry::GroupSize, Geometry::ModelQHeads,
+                                                        tokens, storage, CausalKeyPartition{},
+                                                        window))
+        .ctas_per_sm;
 }
 
-// Splits per full wave of a single-row INT8-family launch. The split tiers were set where their
-// largest count (85 splits of four KV heads at two CTAs per SM) is exactly one wave of a 170-SM
-// part; on a part with fewer SMs the same counts leave a nearly empty last wave that costs a full
-// CTA time. The partial kernel and the reducer take this count and hold their per-window split
-// count to whole waves (causal_small_t_active_splits); zero leaves the tiers alone.
+// CTAs per SM of a full wave of the BF16 and FP8 partial kernels (their MinBlocksPerSm), or zero
+// where the split tiers stand. Decode after 64,000 tokens with whole waves against the tiers,
+// tok/s: Bonsai 2 9B (four KV heads) 181 against 163 on an RTX 3090 (FP8 cache 179 against 169),
+// 218 against 216 on an RTX 4090 (FP8 262 against 256), 70.5 against 67.9 on a Quadro RTX 6000 (FP8
+// 34.4 against 32.9) and 83 against 82 on an RTX 3060; Bonsai 2 2B (two heads) 423 against 343, 511
+// against 511, 167 against 143 and 216 against 214. Blackwell's last wave costs less: whole waves
+// gained where they keep a split within 1,024 keys on 2B (365 against 351 on an RTX PRO 4000, 466
+// against 432 on an RTX 5070 Ti), took 2% from Qwen3.6-35B-A3B (two heads: 133 against 135) and
+// lost where a split grows wider (9B: 133 against 140, 177 against 186).
+int float_partial_ctas_per_sm(std::int32_t kv_heads, std::int32_t window) {
+    constexpr int kCtas  = 2;
+    const int capability = current_device_compute_capability(0);
+    if (capability < 75) { return 0; }
+    const int wave = current_device_multiprocessors(0) * kCtas / kv_heads;
+    return capability < 120 || window <= 1024 * wave ? kCtas : 0;
+}
+
+// Splits per full wave of a single-row launch. The split tiers were set where their largest count
+// (85 splits of four KV heads at two CTAs per SM) is exactly one wave of a 170-SM part; on a part
+// with fewer SMs the same counts leave a nearly empty last wave that costs a full CTA time. The
+// launch capacity is held to whole waves (causal_small_t_wave_capacity); the INT8 family's partial
+// kernel and reducer also take this count and hold a shorter window's splits to it
+// (causal_small_t_active_splits). Zero leaves the tiers alone.
 template <typename Geometry>
 std::int32_t causal_small_t_wave_splits(std::int32_t kv_heads, std::int32_t tokens,
                                         std::int32_t implementation_window,
                                         KvCacheStorage storage) {
-    return current_device_multiprocessors(0) *
-           i8_partial_ctas_per_sm<Geometry>(tokens, implementation_window, storage) / kv_heads;
+    const int ctas = kv_cache_is_int8_family(storage)
+                         ? i8_partial_ctas_per_sm<Geometry>(tokens, implementation_window, storage)
+                         : float_partial_ctas_per_sm(kv_heads, implementation_window);
+    return current_device_multiprocessors(0) * ctas / kv_heads;
 }
 
 // The launch capacity the whole-wave policy can reach over the envelope.
@@ -203,10 +219,9 @@ std::int32_t causal_attention_split_capacity(std::int32_t q_heads, std::int32_t 
             return static_cast<std::int32_t>(
                 div_up(envelope.max_visible_keys, envelope.invariant_segment_keys));
         }
-        const bool i8_family = kv_cache_is_int8_family(cache_storage);
         const int capacity =
             causal_small_t_launch_capacity<Geometry>(envelope, tokens, cache_storage);
-        if constexpr (Geometry::GroupSize == 6) {
+        if constexpr (Geometry::SmallTSplitScale == 1) {
             if (batch_size > 1) {
                 // Keep complete grids within one or two waves of the current device. Rounding
                 // from sms - sms/16 CTAs (160 on the 170-SM part these targets were set on) leaves
@@ -232,14 +247,12 @@ std::int32_t causal_attention_split_capacity(std::int32_t q_heads, std::int32_t 
                     div_up(static_cast<int>(envelope.max_visible_keys), kCausalSmallTSplitKeyLimit);
                 return std::min(capacity, std::max({4, grid_limit, page_limit}));
             }
-            return i8_family ? causal_small_t_wave_capacity<Geometry>(capacity, kv_heads, tokens,
-                                                                      envelope, cache_storage)
-                             : capacity;
+            return causal_small_t_wave_capacity<Geometry>(capacity, kv_heads, tokens, envelope,
+                                                          cache_storage);
         } else {
-            return i8_family && batch_size == 1
-                       ? causal_small_t_wave_capacity<Geometry>(capacity, kv_heads, tokens,
-                                                                envelope, cache_storage)
-                       : capacity;
+            return batch_size == 1 ? causal_small_t_wave_capacity<Geometry>(
+                                         capacity, kv_heads, tokens, envelope, cache_storage)
+                                   : capacity;
         }
     });
 }
@@ -427,7 +440,7 @@ void causal_attention_small_t_load_modules(std::int32_t q_heads, std::int32_t kv
     // Every INT8-family storage runs the same units (one per tier, width, geometry and input;
     // int8/small_t_launch.h), so loading them serves them all.
     with_causal_geometry(q_heads, kv_heads, [&]<typename Geometry>() {
-        constexpr int kWidest = Geometry::ModelQHeads == 24 ? 8 : 6;
+        constexpr int kWidest = Geometry::SmallTWidest;
         if (cached_input) {
             small_t_i8_load_modules<Geometry, CausalCachedInput>(std::min(max_width, kWidest));
             return;
@@ -437,14 +450,14 @@ void causal_attention_small_t_load_modules(std::int32_t q_heads, std::int32_t kv
         std::int32_t widest_tile = 0;
         for (std::int32_t width = 4; width <= std::min(max_width, 2 * kWidest); ++width) {
             widest_tile = std::max(widest_tile, causal_attention_parallel_tile_width(
-                                                    Geometry::ModelQHeads, width, 1, storage));
+                                                    q_heads, kv_heads, width, 1, storage));
         }
         small_t_i8_load_modules<Geometry, CausalCachedInput>(widest_tile);
     });
 }
 
-std::int32_t causal_attention_parallel_tile_width(std::int32_t q_heads, std::int32_t width,
-                                                  std::int32_t batch_size,
+std::int32_t causal_attention_parallel_tile_width(std::int32_t q_heads, std::int32_t kv_heads,
+                                                  std::int32_t width, std::int32_t batch_size,
                                                   KvCacheStorage storage) {
     if (batch_size != 1 || !kv_cache_is_int8_family(storage)) { return 0; }
     static const int forced = [] {
@@ -457,7 +470,7 @@ std::int32_t causal_attention_parallel_tile_width(std::int32_t q_heads, std::int
     // The widest tile the small-T kernel instantiates for this geometry that divides the width
     // exactly: the tiles are views of one contiguous [D, H, width] block, so a ragged last tile
     // would read past it. A width without such a divisor keeps the serial chunks.
-    const std::int32_t widest = causal_attention_model_query_heads(q_heads) == 24 ? 8 : 6;
+    const std::int32_t widest = causal_attention_small_t_widest(q_heads, kv_heads);
     for (std::int32_t tile = widest; tile >= 2; --tile) {
         if (width % tile == 0 && width / tile >= 2) { return tile; }
     }

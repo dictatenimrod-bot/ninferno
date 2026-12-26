@@ -137,7 +137,7 @@ The ranges are two runs.
   resident.
 - **CUDA graphs** add 27% to the short-answer decode on the two RTX 5090s (107.0 tok/s eager), 23
   to 26% on the PRO 6000, 11% on the two RTX 3090 Ti, and 1% and 10% on the two RTX 4090s in their
-  two runs (91.5-91.7 tok/s eager); disk experts decode eagerly.
+  two runs (91.5-91.7 tok/s eager); disk experts decoded eagerly in these builds.
 
 Every GSQ-RCO release (Q2_0, IQ2_XS, IQ3_XXS, IQ3_S and the Coder IQ1_M) answers the generate
 test's prompts with disk and host experts, with and without CUDA graphs; with disk experts the
@@ -218,14 +218,14 @@ per row):
 | defaults, 59 CPU threads, `--kv-resident all` | 15,264 MiB | 68.7-76.9 (71.8) tok/s | 63.2-75.2 tok/s | 2,833-2,859 tok/s | 226 GB |
 
 The bus bytes are every expert byte the server copied to the GPU over its ten requests. The rows
-with 59 CPU threads (the pool's size before it took half the CPUs) ran in one sitting with the
-baseline; the defaults ran about an hour later on the same host. The defaults copy a quarter of the baseline MTP row's bytes and decode the
+with 59 CPU threads ran in one sitting with the baseline; the defaults (30 threads) ran about an hour
+later on the same host. The defaults copy a quarter of the baseline MTP row's bytes and decode the
 short prompts 7.8% faster on its mean, with overlapping ranges; streamed and resident KV decode
 alike at this context. Before the prefill buffers became cache slots the 59-thread defaults' cache
 held 14,776 MiB and decoded the short prompts at 64.9-72.0 (68.3) tok/s.
 
 An Nsight Systems trace of one 256-token code answer shows where the step goes instead. With the
-defaults (then a 59-thread CPU pool) the GPU spent 39% of the answer computing, 38% in the kernels
+defaults and a 59-thread CPU pool the GPU spent 39% of the answer computing, 38% in the kernels
 that wait for the host's expert service (the missing experts' copies and the CPU's products) and
 23% idle, and the copies took 23.8 GB; the baseline's MTP row spent 41%, 38% and 21%, with
 42.5 GB of copies.
@@ -250,6 +250,22 @@ did not change. The defaults' configurations (with and without lent buffers, 30 
 streamed or resident KV) give each other's answers token for token with equal log probabilities, and
 the 40 KB perplexity slice scores 1.980071 on both builds.
 
+### Coder IQ1_M with disk experts on one RTX 5090
+
+The [Coder IQ1_M](https://huggingface.co/WaveCut/Qwen3.8-Flash-Next-GSQ-RCO-Coder-IQ1_M-NInfer-all) artifact with the FP8 n-gram table and `--expert-residency disk` on a
+GeForce RTX 5090 (32 GB, 600 W, PCIe 5.0 x16, 259 GB of RAM, Linux, driver 620.70.06), NInfer-all
+2026-12-24.5, one greedy request, 256 tokens an answer, one server a row, December 24, 2026. The cold
+row drops the model from the page cache before each request:
+
+| File in RAM | Drafts | Code, tok/s | Prose | 4K | 64K | First token, 4K | First token, 64K |
+|---|---|---:|---:|---:|---:|---:|---:|
+| cold | none (the default) | 110.0 | 120.1 | 86.8 | 106.5 | 1.60 s | 7.9 s |
+| 76% | none | 169.1 | 171.5 | 152.6 | 121.7 | 0.58 s | 7.0 s |
+| 76% | DFlash2, four, floor 0.7 | 127.5 | 134.7 | 112.4 | 97.3 | 0.59 s | 7.0 s |
+
+The answers are the same in every row. DFlash2 kept 35% of its drafts and slowed every prompt down, by
+20% to 26%.
+
 ### The CPU share on one RTX 4090
 
 The RTX 4090 host of the previous section, servers pinned to the GPU's NUMA node, the IQ3_S release
@@ -270,7 +286,7 @@ gains less, 4% with 59 threads and 8% with 16: the bus no longer bounds a step o
 59 threads the CPU took a larger share of the misses and still decoded slower than with 16 in 11 of
 the 12 pairs of answers. A second sweep (the same three prompts once per server, two rounds) decoded
 at a mean of 72.5 tok/s with 8 threads, 74.4 with 16, 74.3 with 24, 73.4 with 32 and 71.3 with 59,
-every answer equal; the default pool takes half the process's CPUs (30 here). Spinning on all 61
+every answer equal; that build's default pool took half the process's CPUs (30 here). Spinning on all 61
 CPUs of the container's quota, the pool had the process throttled in 208 of 211 scheduling periods
 while it decoded.
 
@@ -280,17 +296,18 @@ build) answered the Python and blue-sky prompts twice and a 31,865-token prompt 
 | `--expert-cpu-threads` | Decode, tok/s: Python, blue sky, 32K prompt, Python, blue sky | Throttled periods |
 |---|---|---:|
 | 8 | 81.8, 76.4, 70.4, 82.0, 76.4 | 4 of 291 |
-| 15 (the default here) | 84.8, 79.5, 75.2, 84.5, 84.0 | 3 of 278 |
+| 15 (that build's default) | 84.8, 79.5, 75.2, 84.5, 84.0 | 3 of 278 |
 | 22 | 91.3, 82.8, 77.4, 91.4, 87.0 | 4 of 270 |
 | 29 | 92.3, 85.2, 76.5, 92.6, 86.7 | 13 of 271 |
 
-Every answer was equal. Here more threads decoded 3-8% faster at 22 than at the default, where the
-first host gained nothing past 16; the default stays at half the CPUs, and `--expert-cpu-threads`
-tunes a host.
+Every answer was equal. Here 22 threads decoded 3-8% faster than 15, where the first host gained
+nothing past 16. The default is one thread per physical core with one usable CPU in eight left free,
+and [under a quota](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html#cpu-threads-under-a-quota) up to 24 threads or the quota's share of the cores, whichever is more: 24 on
+the second host and 30 on the first.
 
 ### The expert tier's paced rounds on one RTX 4090
 
-One RTX 4090 with a Ryzen 9 9950X (32 CPUs, the default 15-thread pool), the IQ3_S release at a
+One RTX 4090 with a Ryzen 9 9950X (32 CPUs, a 15-thread pool), the IQ3_S release at a
 65,536-position context with its other defaults, 2026-10-20: one server per `--kv-dtype` format and
 build, the Python LRU cache and blue-sky prompts twice and the 31,865-token prompt once, 256 greedy
 output tokens. Starting a round's swaps a quarter per pass instead of all after the round's pass

@@ -26,6 +26,9 @@ struct InstanceInfo {
     std::string metadata_json;
     std::string provenance_json;
     artifact::ArtifactId artifact_id{};
+    // The artifact's own identity, whatever overlays are attached (artifact::Reader): the one a
+    // routing profile names, since an overlay leaves the text layers' routed experts as they are.
+    artifact::ArtifactId base_artifact_id{};
     std::vector<std::vector<std::uint64_t>> expert_counts;
 };
 
@@ -142,6 +145,9 @@ private:
           std::optional<VisionOverlayLayout> vision_overlay,
           std::shared_ptr<const CpuVisionWeights> cpu_vision,
           NativeExpertSources experts);
+
+    // The input basis of an STQ matrix's Use in the memory of device `rank`; empty without one.
+    [[nodiscard]] RpbhInput rpbh_input(const WeightUse& use, std::size_t rank) const;
 
     // Destroy all borrowers before backing. The caller keeps DeviceContext alive through cleanup.
     artifact::MaterializedArtifact backing_;

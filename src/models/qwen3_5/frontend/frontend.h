@@ -3,16 +3,19 @@
 #include "ninfer/base.h"
 #include "ninfer/observability/resources.h"
 #include "ninfer/request.h"
+#include "ninfer/types_fwd.h"
 #include "models/qwen3_5/ngram.h"
 #include "models/qwen3_5/frontend/graft.h"
 #include "models/qwen3_5/frontend/output_session.h"
 #include "models/registry.h"
 #include "runtime/contract/request.h"
+#include "runtime/contract/series_draft.h"
 #include "runtime/contract/vision_embedding_cache.h"
 
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -28,6 +31,8 @@ struct Steering;
 
 struct FrontendOptions {
     std::filesystem::path chat_template_path;
+    // Receives the startup diagnostics of the frontend; read only while it is constructed.
+    const DiagnosticObserver* diagnostics = nullptr;
     Architecture architecture              = Architecture::Qwen3_5;
     bool vision_enabled                    = true;
     std::uint32_t max_context              = 2'048;
@@ -37,6 +42,7 @@ struct FrontendOptions {
     // Largest merged-token count one media item may occupy; larger media is downscaled at
     // preprocessing instead of being rejected. Zero leaves the artifact's pixel ceilings.
     std::uint32_t vision_max_merged_tokens = 16384;
+    std::uint32_t vision_min_merged_tokens = 0;
     bool vision_adaptive_video             = false;
     // End-of-thinking message injected when a request hits its thinking budget. Empty
     // preserves the built-in canonical control suffix; a message lacking the canonical
@@ -70,6 +76,7 @@ struct FrontendOptions {
 
 struct FrontendResources;
 struct PreparedPromptData;
+struct PreparedMediaPayload;
 class Frontend;
 class FrontendTestAccess;
 class PreparedPromptAccess;
@@ -102,6 +109,10 @@ public:
     [[nodiscard]] explicit operator bool() const noexcept;
     [[nodiscard]] std::unique_ptr<NgramArchive::Request> bind_ngram(NgramArchive& archive,
                                                                     const NgramSessionHints& hints);
+    // Keeps the reply's tokens for the prompts that repeat it (ContextCacheHints::
+    // keep_sampled_tokens). Empty when the prompt keeps none; the prompt gives it up.
+    using ReplyKeeper = std::function<void(std::span<const TokenId>)>;
+    [[nodiscard]] ReplyKeeper take_reply_keeper() noexcept;
 
 private:
     explicit PreparedPrompt(std::unique_ptr<PreparedPromptData> data) noexcept;
@@ -147,13 +158,19 @@ public:
     [[nodiscard]] std::vector<TokenId> tokenize_text(std::string_view text,
                                                      bool parse_special = true) const;
     [[nodiscard]] std::string token_bytes(TokenId token) const;
+    // How the tokenizer writes numbers, for the drafting of a table's rows (SeriesDraft).
+    [[nodiscard]] const runtime::DigitTokens& digit_tokens() const;
     // The public record of a raw logprob record: the bytes of its token and of each alternative,
     // and its typed readout.
     [[nodiscard]] TokenLogprob token_logprob(const runtime::RawTokenLogprob& raw) const;
     [[nodiscard]] MediaCacheSummary media_cache_summary() const;
-    void clear_media_cache() const noexcept;
+    // Forgets the prepared media and the tokens of earlier replies.
+    void clear_caches() const noexcept;
     // Borrowed from the model frontend; the executor does not own it.
     [[nodiscard]] runtime::VisionEmbeddingCache* vision_embedding_cache() const noexcept;
+    // Request-owned temporary BF16 output; no eviction or blocking on the media budget.
+    [[nodiscard]] std::shared_ptr<PreparedMediaPayload>
+    try_allocate_vision_output(std::size_t elements) const;
     [[nodiscard]] OutputSession
     make_output_session(const PreparedPrompt& prompt, const StopPolicy& caller_stop,
                         const OutputOptions& output               = {},

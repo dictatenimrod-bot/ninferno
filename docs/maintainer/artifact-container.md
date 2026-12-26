@@ -263,10 +263,18 @@ Shared activation quantization must satisfy the intersection of permissions and 
 The optional `auxiliaries` map binds extra inputs by role.
 
 - `activation_input_divisor` is a positive finite FP32 scalar. A part can select one vector element.
-- `hadamard_signs` is a contiguous BF16 vector of K signs, each +1 or −1. K must be divisible by 1,024.
+- `hadamard_signs` holds K contiguous BF16 signs, each +1 or −1: `[K]` for transform blocks of 1,024 values,
+  `[K / block, block]` for blocks of 512 or 4,096. K must be a whole number of blocks.
   Apply the signs before the normalized Sylvester Walsh–Hadamard transform in each block. Reject unsupported input positions.
 - `input_columns` is a contiguous INT32 permutation of `0..K-1` for GGUF weights.
   Stored column c consumes input element `input_columns[c]`. Read in that order during activation quantization.
+- `rpbh_permutation` and `rpbh_signs` are the input rotation of an `stq*_row_bf16` weight, which needs both:
+  contiguous INT32 and INT8 tensors `[rounds, K / block, block]` with one or two rounds and a power of two as `block`.
+  Each round permutes `0..K-1`; each sign is 1 or −1. Rounds apply in stored order.
+- `activation_codebook` and `activation_codes` quantize that rotated input to `L` levels (4 to 64, a power of two).
+  The codebook is a contiguous FP32 vector of `L + 1` values: `L - 1` ascending boundaries, the positive scale
+  of the codes and the epsilon added to a row's norm. The codes are `L` INT8 values.
+  Without the pair, the input is INT8 with one absmax scale per input row.
 
 ```json
 {
@@ -343,11 +351,43 @@ The binder checks parameter coverage and component dependencies. The Op checks a
 The converter and codec tests establish code, scale and padding correctness. A valid directory alone cannot establish kernel support.
 
 The [materializer](../../src/artifact/materializer.cpp) reads host data before device uploads.
-The direct I/O path combines aligned spans into 16 MiB blocks for eight workers. Register the populated host pages once.
+The direct I/O path combines aligned spans into 16 MiB blocks for eight workers. After all ranks finish
+uploading or clearing their arenas and release the staging slots, register the mapped and pinned
+blocks. Recheck the automatic pin budget before registering optional parts. Report completion
+only after the host and device weights are ready.
 For device spans over 8 MiB the staging ring uses up to four 8 MiB slots and at most two concurrent reads.
 Wait for the previous transfer before reusing a slot. Submit uploads in file order.
 Order padding, tail clears and uploads on the same rank transfer stream.
 On success or failure, drain reads and streams before releasing storage. This includes ranks that only clear tails.
+
+### Device uploads from the file cache
+
+On Linux the loader checks each aligned device upload block of a file owned by the process user.
+It maps the range without reading it and calls `mincore`. If every page is resident, a buffered
+read copies the bytes into the same pinned slot. This avoids reading the block from storage again.
+A page can leave the cache between the check and the read. The check is a hint and never
+substitutes for reading the bytes. A short last block stops at the file end.
+
+A cold or partly resident block, an unavailable probe or a file owned by another user keeps the
+direct read path. Linux can mask residency for files the caller cannot inspect. Windows keeps its
+existing read path. Host weight loading and reads of experts during inference do not probe the
+cache. No GPU architecture, weight format or KV format enters this decision.
+
+One Linux run per cell on an RTX 4090 at 450 W, Ryzen 9 5950X, CUDA 13.4.92, PCIe 4 x16.
+Muse Glimmer 1.5 30B NVFP4 loaded 16.2 GiB with `--vision --spec none --max-context 4096`
+and `examples/cli/messages/image_natural.json`. The table times the CLI's `weights ready`
+phase. Before each cold run the test discarded the file's cached pages with
+`POSIX_FADV_DONTNEED`. Before each warm run it read the file in full. `mincore` confirmed
+zero or all 4,713,249 pages resident, respectively.
+
+| File cache | Direct reads | Per-block selection |
+|---|---:|---:|
+| Cold | 2.5 s | 2.4 s |
+| Warm | 2.4 s | 1.1 s |
+
+The order was direct then selected for cold reads and the reverse for warm reads. A single
+pair does not resolve a small cold-start difference. Both pairs gave identical sequences of
+32 greedy token IDs. These times depend on the storage system and do not measure generation.
 
 ## Worked directories
 

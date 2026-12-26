@@ -88,6 +88,14 @@ TextConfig parse_text_config(const Json& value) {
         }
         out.full_attention.push_back(full);
     }
+    if (value.contains("scaled_hadamard_block")) {
+        const auto block = integer(value, "scaled_hadamard_block");
+        if ((block != 512 && block != 1024 && block != 4096) || out.hidden_size % block ||
+            out.query_width() % block || out.intermediate_size % block) {
+            throw ArtifactError("Muse Glimmer: incomplete or unsupported scaled Hadamard blocks");
+        }
+        out.scaled_hadamard_block = block;
+    }
     out.image_token_id = token(value, "image_token_id", out.vocab_size);
     out.video_token_id = token(value, "video_token_id", out.vocab_size);
     // The kernels: width-128 heads with sixteen query heads per KV head, rows of whole 512-value
@@ -149,6 +157,7 @@ dflash2::Config parse_dflash2_config(const Json& value, const TextConfig& text) 
     // num_hidden_layers the final hidden after the final norm.
     dflash2::check_target(out, text.hidden_size, text.vocab_size, text.num_hidden_layers + 1,
                           "Muse Glimmer");
+    out.head_padding = text.padded_vocab_size - text.vocab_size;
     if (out.target_layer_ids.front() == 0) {
         throw ArtifactError("Muse Glimmer DFlash2 config: a tap of the first block's input "
                             "(the normed token rows) is not implemented");

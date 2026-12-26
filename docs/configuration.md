@@ -63,13 +63,12 @@ position of `--config` on the command line. A later layer overrides an earlier o
   a file's `draft-tokens` and `adaptive-mtp`, `--spec mtp` its `draft-model`, `--no-thinking` drops
   `thinking-budget`, and `--no-vision` drops `vision-residency`. The same contradiction inside one
   layer is an error.
-- Two choices stay errors across layers: `--device` with `--devices` inside one layer, and in
-  `ninfer-serve` a hybrid prefix cache option (`--device-snapshot-slots`, `--cache-taps-per-request`,
+- `--device` with `--devices` is an error only inside one layer. One choice stays an error across
+  layers: in `ninfer-serve` a hybrid prefix cache option (`--device-snapshot-slots`, `--cache-taps-per-request`,
   `--cache-tap-ladder`, `--cache-tap-min-gap`) together with an option that selects the checkpoint
   catalog (`--use-original-prefix-caching`, `--no-prefix-reuse`, `--devices` with several devices,
   `--graft`). `--prefix-cache-file` beside such an option is refused at startup, except by the
-  families that save their own context caches to it (Gemma 4, Flint, DeepSeek-V4.1, Inkling 2 and
-  Qwen3.8-Flash-Next).
+  families that save their own context caches to it (every family but the Qwen3.5-core models).
 
 Every switch of every program also takes a `--no-` form, so the command line can turn off a switch
 that a file turns on. `ninfer-serve` records the merged options, with the API key and admin
@@ -103,9 +102,11 @@ and the first three where they take a loop adapter (`--loop-adapter`):
 ```
 
 `OWNER/REPO` names the repository's `.ninfer` file and fails, listing them, when it holds several;
-`OWNER/REPO:FILE` names one. An argument is a repository only when nothing exists at that path and it
-is two names of letters, digits, `-`, `_` and `.`; a missing path that ends in `.ninfer` stays a missing
-file.
+`OWNER/REPO:FILE` names one. Where a repository keeps a model's earlier files beside the current one
+(`NAME-ninfer-v3.ninfer` beside `NAME-ninferall-v4.ninfer`, or either beside a later conversion,
+`NAME-r2-ninferall-v4.ninfer`), `OWNER/REPO` names the current one.
+An argument is a repository only when nothing exists at that path and it is two names of letters,
+digits, `-`, `_` and `.`; a missing path that ends in `.ninfer` stays a missing file.
 
 The program asks the Hub for the repository's `main` revision and runs the file from the Hub's cache,
 in the layout `hf download` writes (a renamed repository's old name reaches the new one through the

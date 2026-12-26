@@ -19,6 +19,8 @@ tokenization, the chat template, output parsing and the serving protocols.
 | [GPU comparison](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#inkling-2-mini) | Compare short and long prompts with and without DSpark. |
 | [Inkling 2 results](https://iamwavecut.github.io/ninfer-all/docs/inkling-results.html) | Compare measured rates, quality and numerical checks. |
 
+Use the [OpenUncensored GGUF](https://huggingface.co/WaveCut/Inkling-2-Mini-OpenUncensored-LoRA-NInfer-all) with an unedited Inkling 2 Mini base for [per-request control](https://iamwavecut.github.io/ninfer-all/docs/adapters.html#openuncensored-direction-adapters).
+
 ## What runs
 
 - **The model.** 24 stored layers of width 2304 run as 48 visits: the prelude (layers 0-5), the
@@ -95,14 +97,19 @@ tokenization, the chat template, output parsing and the serving protocols.
   tok/s on an RTX 5090 and from 99.8-99.9 to 100.1 on an RTX A5000, both orders, with the same
   tokens.
 - **Verification experts.** The routed experts of a call of two to eight tokens run in [even
-  shares](https://iamwavecut.github.io/ninfer-all/docs/gguf.html#products) of their rows. Greedy decode with DSpark, 14 prompts of up to 400 tokens on an
-  RTX 3090 (`mxfp8` KV, December 8, 2026), went from 116.3 to 125.1 tok/s. Without drafts the same builds decoded at
-  108.6 and 108.5 tok/s. On the RTX 5090 the same comparison gave 264.4 and 264.7 tok/s with
-  DSpark and 241.1 and 241.2 without drafts. The reasoning and answer bytes matched on every prompt
-  in each comparison. Their `NVFP4` down products, and those of one token, read their rows through
-  a [shared-memory ring](https://iamwavecut.github.io/ninfer-all/docs/gguf.html#products) on sm_80 and newer: on an RTX 3090 (`mxfp8` KV, a
-  2,825-token prompt and 256 greedy tokens, December 12, 2026) decode went from 118.2 to 119.4
-  tok/s without drafts and from 169.3 to 170.2 with DSpark, with the same tokens.
+  shares](https://iamwavecut.github.io/ninfer-all/docs/gguf.html#products) of their rows, or one token a pass where the card's
+  [device profile](https://iamwavecut.github.io/ninfer-all/docs/device-profiles.html#what-is-calibrated) chooses that. Greedy decode with
+  DSpark, 14 prompts of up to 400 tokens on an RTX 3090 (`mxfp8` KV, December 8, 2026), went from
+  116.3 tok/s with a block per expert to 125.1 with the shares; without drafts the same builds
+  decoded at 108.6 and 108.5 tok/s. The reasoning and answer bytes matched on every prompt. On an
+  RTX 5090 the alternative is one token a pass. With the shares in its place for the `NVFP4` banks
+  (UD-IQ4_XS, 575 W, 384 greedy tokens an answer, December 24, 2026), four prompts decoded at 241.6–315.1 instead of 238.4–309.9 tok/s
+  with the automatic drafts and from 4.1% slower to 2.3% faster with seven drafts (means of two
+  runs); four requests at once without drafts were 0.7–0.8% slower (one run). The answers were the
+  same. The `NVFP4` down products, those of one token too, read their rows through a
+  [shared-memory ring](https://iamwavecut.github.io/ninfer-all/docs/gguf.html#products) on sm_80 and newer: on an RTX 3090 (`mxfp8` KV, a
+  2,825-token prompt and 256 greedy tokens, December 12, 2026) decode went from 118.2 to 119.4 tok/s
+  without drafts and from 169.3 to 170.2 with DSpark, with the same tokens.
 - **A prompt chunk's MoE update.** A row's residual update convolves its routed-expert output with
   the three rows before it, which in a prompt chunk are rows of the same call. The chunk forms each
   row's weighted sum of its pairs once, in pair order from zero as the update would, in the place
@@ -190,9 +197,9 @@ tokenization, the chat template, output parsing and the serving protocols.
   strings, causal scoring (`ninfer-perplexity`), and the model's tool calls: a block whose header
   names the function and whose JSON body (`<|content_invoke_tool_json|>{"name":...,"args":{...}}`)
   becomes an OpenAI tool call. A body the model closes with `<|end_message|>` while it lacks only
-  the closing braces or brackets after its last whole value is read with them appended (the
-  request log counts it as a recovered call); a body that ends inside a value, or that the output
-  limit cuts off, returns as text. With
+  the closing braces or brackets after its last whole value, or the opening quote of a declared
+  parameter's name, is read with them supplied (the request log counts it as a recovered call); a
+  body that ends inside a value, or that the output limit cuts off, returns as text. With
   `--structured-output`, a response format and strict tool arguments hold under their grammars: a
   strict call's JSON names a declared function with its arguments under the tool's schema, and
   beside a response format the turn's call blocks come before the text block that holds the
@@ -201,10 +208,11 @@ tokenization, the chat template, output parsing and the serving protocols.
   reasoning block arrives as `reasoning_content`. The chat template states a thinking effort level
   in a system block: `reasoning_effort` `none`, `minimal`, `low`, `medium`, `high` or `xhigh` (0,
   0.1, 0.2, 0.7, 0.9, 0.99; `high` without one). `enable_thinking: false` sets `none`, the
-  model's own lowest level, which the release notes do not fully disable reasoning. A thinking
+  model's own lowest level, which by the release notes does not fully disable reasoning. A thinking
   budget (`--thinking-budget`, `--default-thinking-budget`, a request's) counts the tokens of the
   thinking blocks the model opens, at `none` too (which a forced tool call also sets); once
   reached, the engine closes the open block with Qwen's early-close guidance and `<|end_message|>`,
+  opens the next message with `<|message_model|>`, so that the turn does not end without an answer,
   masks `<|content_thinking|>` for the rest of the response and decodes it without drafts.
   `--reasoning-loop conclude` closes it the same way ([Serving](https://iamwavecut.github.io/ninfer-all/docs/chat-completions.html#openai-chat-completions)).
 - **Sampling defaults.** The release's: temperature 1.0 (top-k 64, the candidates the sampler
@@ -218,23 +226,29 @@ tokenization, the chat template, output parsing and the serving protocols.
   16,384th), as vLLM's top-k Markov sampling does when a drafter's config asks for it; a draft is
   the best candidate (with `--gumbel-sampling`, a sampled request's draw among the candidates under
   the target's keyed noise, [coupled draws](https://iamwavecut.github.io/ninfer-all/docs/drafting.html#speculative-decoding)) and its probability is
-  taken over the candidates. Without `--spec`, an artifact
-  that carries the drafter drafts with it while the Engine serves one request at a time: 3 drafts a
-  round, the round's width adapting from 1 to 3 by how far the drafts survive and how long the
-  rounds take (`--adaptive-mtp`), each proposal ending after its first draft at or below probability
+  taken over the candidates. The Markov embedding, of which a step reads its predecessor's row,
+  stays in pinned host memory that the GPU reads (98 MiB less device memory); the output table,
+  which a step reads for every candidate, stays on the GPU. Without `--spec`, an artifact
+  that carries the drafter drafts with it while the Engine serves one request at a time or, with
+  device experts, up to [eight slots](#drafts-with-several-slots): 3 drafts a round, the round's
+  width adapting from 1 to 3 by how far the drafts survive and how long the rounds take
+  (`--adaptive-mtp`), each proposal ending after its first draft at or below probability
   0.5 (`--draft-min-p`); the request decodes plainly while its timed rounds commit tokens slower
   than plain steps do, trying the other mode every 64 steps
-  ([Adaptive MTP](https://iamwavecut.github.io/ninfer-all/docs/server-drafting.html#adaptive-mtp)). The target keeps a draft only while it equals the token
-  it draws itself, so the output is plain decoding's. Context lookup (`--lookup-ngram`, up to
-  `--lookup-draft-tokens` drafts, 3 by default, at most 7) also drafts, and so does a [DSpine](https://iamwavecut.github.io/ninfer-all/docs/maintainer/dspine.html) drafter trained
+  ([Adaptive MTP](https://iamwavecut.github.io/ninfer-all/docs/server-drafting.html#adaptive-mtp)). With host or disk experts it starts without the
+  drafter where the cache beside it would hold [less than a tenth of the experts](https://iamwavecut.github.io/ninfer-all/docs/inkling-results.html#drafts-with-a-small-expert-cache). The target keeps a draft only while it equals the token
+  it draws itself, so the output is plain decoding's. Beside that drafter a context lookup proposes the next
+  [rows of a table](https://iamwavecut.github.io/ninfer-all/docs/ngram.html#rows-of-a-table), up to 7 tokens a round, and no copies. Context lookup (`--lookup-ngram`, up to
+  `--lookup-draft-tokens` drafts, at most 7; by default 3 of a copy and 7 of a [table's rows](https://iamwavecut.github.io/ninfer-all/docs/ngram.html#rows-of-a-table)) also drafts, and so does a [DSpine](https://iamwavecut.github.io/ninfer-all/docs/maintainer/dspine.html) drafter trained
   for this model (`--spec dspine --draft-model PATH`; none is published), which taps the visits'
   states; with a random drafter of this geometry the text equals plain decoding's, greedy and
   sampled. incoai's [DFlash2 drafter](https://iamwavecut.github.io/ninfer-all/docs/maintainer/dflash.html#inkling-2) (an artifact's optional
   `dflash2` component, `--spec dflash2`, 7 drafts unless `--draft-tokens` sets 1 to 6) drafts
   the same way for one request, with `--adaptive-mtp` and `--draft-min-p` too: five
   sliding-window layers over the anchor and 7 masks, from the same taps, then the target's head
-  and a conditional selector over each row's 16 best tokens. It sees the last 2,048 positions
-  only. Its drafts survive further than DSpark's in greedy answers that draw on those, and it
+  and a conditional selector over each row's 16 best tokens (with `--gumbel-sampling`, a sampled
+  request's draw among those the request's top-k, top-p and min-p keep, under the target's keyed
+  noise). It sees the last 2,048 positions only. Its drafts survive further than DSpark's in greedy answers that draw on those, and it
   loses to DSpark at temperature 1 and on answers that copy older text, so the default stays
   DSpark; the published artifacts carry it ([measurements](https://iamwavecut.github.io/ninfer-all/docs/inkling-results.html#dflash2)).
 - **Images.** The release's vision tower (the artifact's `vision` component, `--vision`): a ViT
@@ -246,6 +260,8 @@ tokenization, the chat template, output parsing and the serving protocols.
   RTX 3090 a 1,280x960 image took 0.13 s, against 0.26 s with cuBLAS products around a separate
   softmax. The matrices stay on the GPU or, with host or disk experts
   (`--vision-residency overlay`), in pinned host memory through two device slots.
+  The GPU reuses the input patch buffer for the encoded rows once the first projection has read
+  the patches.
 - **Expert residency.** The routed experts stay on the GPU, in pinned host memory or in the
   artifact's files, with a device cache and a CPU share of decode misses
   ([below](#expert-residency)). Several GPUs divide the routed experts on the devices (`--devices
@@ -253,12 +269,11 @@ tokenization, the chat template, output parsing and the serving protocols.
   and DSpark drafts there by default too ([measurements](https://iamwavecut.github.io/ninfer-all/docs/inkling-results.html#measurements)).
 
 Not built for this family: MTP, DFlash, n-gram copy drafts and their archive, `--draft-confidence`,
-rotation scaling (the attention has no rotation), video, pipeline stages, and of
-the context cache the shared paged KV pool; the server refuses their options at startup ([Serving](https://iamwavecut.github.io/ninfer-all/docs/context-cache.html#context-cache-of-the-other-families)). Of the
-`--kv-dtype` formats, MXFP8 (the default), `int8`, `rk8v4`, `rk4v4`, F16 (`bf16` or `fp16`) and the
-[sealed](#sealed-pages) `sk4v4`, `sk4v2` and `sk2v2` are built ([KV cache](#kv-cache)); `fp8`, `nvfp4`, `k8v4`, `rk4v4-e8`, `rk2v4-e8` and `bf16p` are not,
-for the reasons [Flint's KV cache](https://iamwavecut.github.io/ninfer-all/docs/flint.html#kv-cache) lists. DSpark drafts for one request at a
-time; with several requests decoding, each decodes a token a step.
+rotation scaling (the attention has no rotation), video and
+pipeline stages; the server refuses their options at startup ([Serving](https://iamwavecut.github.io/ninfer-all/docs/context-cache.html#context-cache-of-the-other-families)). Of the
+`--kv-dtype` formats, all but `bf16p` are built ([KV cache](#kv-cache)): its packing keeps BF16
+values, and the cache holds F16 ones. Several requests that decode together share the rows of one
+DSpark round ([speeds](#drafts-with-several-slots)).
 
 ## Converting
 
@@ -302,7 +317,7 @@ is refused, and the Engine refuses an artifact converted from it; convert again 
 current artifact (`--spec none` runs such an artifact without the drafter).
 
 IsValorum's APEX-I MiniPlus V2.1 converts the same way with its own Q8_0 mmproj and Unsloth's
-drafter, which its repository does not carry:
+drafter, which its repository carries as the same file:
 
 ```bash
 hf download IsValorum/Inkling-2-Mini-APEX-I-MiniPlus-V2.1-GGUF \
@@ -361,7 +376,8 @@ selector settings and refuses a tensor stored other than BF16.
 
 ## Running
 
-With one request the server selects DSpark automatically when it fits. To reproduce the
+The server selects DSpark automatically when it fits: with one slot, and with up to eight where the
+experts are on one GPU. To reproduce the
 [INT8 KV measurements](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#inkling-2-mini), select `--spec dspark --draft-tokens 3`
 or `--spec none` and use the [comparison settings](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#reproduce-the-comparison).
 
@@ -369,7 +385,7 @@ To change the number of routed experts per token, see
 [experimental MoE routing](https://iamwavecut.github.io/ninfer-all/docs/options.html#experimental-moe-routing).
 
 ```bash
-# A chat server over 64K-token contexts; one request at a time drafts with DSpark.
+# A chat server over 64K-token contexts, which drafts with DSpark.
 ninfer-serve models/Inkling-2-Mini-UD-IQ4_XS-ninfer-v3.ninfer --model-id inkling-2-mini \
   --max-context 65536
 
@@ -385,13 +401,77 @@ ninfer-serve models/Inkling-2-Mini-UD-IQ4_XS-ninfer-v3.ninfer --model-id inkling
   --max-context 32768 --expert-residency host
 ```
 
-With its experts on the GPU the model keeps 14.6 GiB of weights (15.1 GiB with the DSpark drafter)
-and 1.2 GiB of workspace, and a sequence of 12,288 tokens takes 418 MiB of MXFP8 keys and values
+With its experts on the GPU the model keeps 14.6 GiB of weights (15.1 GiB with the DSpark drafter).
+A sequence of 12,288 tokens takes 418 MiB of MXFP8 keys and values
 (16.5 KiB a token in its 8 full-attention visits), sliding-window rings and convolution histories.
-One such sequence plans 16.2 GiB of the GPU, 16.8 GiB with the drafter. With
+At 8,192 tokens with `--spec none`, the CLI planned 15.9 GiB on one RTX 5090,
+including 972 MiB of workspace and 352 MiB of sequence storage. With
 `--expert-residency host` the GPU keeps 1.57 GiB of weights (2.04 GiB with the drafter), two
 whole-layer banks of 1,337 MiB and a cache of as many experts as fit, and the host pins 13.1 GiB
 for the routed experts; `disk` reads them from the artifact through the OS page cache.
+
+### Drafts with several slots
+
+One decoding request takes the full width of its drafts. Two or three share a verification of at most
+eight rows, the token each request reads among them: before every round the Engine gives each request
+the drafts that commit the most tokens a second ([how it weighs them](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#drafts-with-several-slots)),
+up to three to each of two requests and two of three. Four requests and more run plain steps, and so
+do fewer while plain steps are faster.
+
+A server of eight slots, `--spec none` / default, decode tok/s of all clients. Each client sends
+prompt after prompt and takes up to 300 greedy tokens an answer; the edits ask for a file of 45 lines
+back with one change. RTX 3090 (400 W), UD-IQ4_XS with its experts on the GPU, a context of 4,096
+tokens, the mean of two runs (one for four clients and more), December 25, 2026:
+
+| Text | 1 client | 2 | 3 | 4 | 6 | 8 |
+|---|---:|---:|---:|---:|---:|---:|
+| Chat | 129 / 143 | 196 / 201 | 245 / 230 | 285 / 275 | 350 / 346 | 390 / 383 |
+| Code | 134 / 182 | 207 / 248 | 263 / 274 | 304 / 303 | 369 / 370 | 417 / 410 |
+| Edits | 131 / 231 | 205 / 296 | 254 / 316 | 289 / 290 | 349 / 347 | 382 / 371 |
+
+At temperature 1 one client decoded 136-203 tok/s against 128-134, two 197-272 against 196-203 and
+three 229-297 against 241-259 (one run). Chat of three clients is 5-6% slower with drafts, their code
+and edits 4-25% faster.
+
+The experts divided over two RTX PRO 4000 Blackwell (`--devices 0,1 --tensor-parallel`; 24 GB, 145 W,
+PCIe 4.0 x16, peer access), the 2026-12-26.3 package, December 26, 2026: one, two, three, four and
+eight clients that each send a chat, a coding and an editing prompt got 155.7, 228.4, 265.9, 282.0 and
+408.9 tokens a second together, prompts included, against 108.7, 177.9, 239.4, 275.8 and 415.6 without
+drafts.
+
+### Expert workspace
+
+Gate/up and down share one FP32 product buffer. Once gate/up has read
+the packed input, the middle operation can reuse its storage for the
+down input. Each device does this on its own stream. The output head
+runs after the last visit releases its scratch.
+
+The table shows the executor workspace in MiB on the first device
+before and after reuse. It excludes expert banks, cache and the second
+device's allocations. The test used UD-IQ4_XS, Linux, CUDA 13.4, RTX 5090
+cards at 575 W, MXFP8 KV, greedy sampling and 2,048-token prompt chunks.
+The first three rows used a 2,602-token prompt, 64 new tokens, 8,192
+context and no drafts. The last used 429 input tokens, 32 new tokens
+and 4,096 context.
+
+| Placement | Separate buffers | Shared buffers |
+|---|---:|---:|
+| One GPU | 1,188 | 972 |
+| Two GPUs, experts split evenly | 1,224 | 1,008 |
+| Host experts, 8,192 MiB cache limit | 2,772 | 2,556 |
+| One GPU with DSpark | 1,243 | 1,028 |
+
+All 224 output IDs matched the previous build in the same configurations.
+The split differed from one GPU at token five on both builds, consistent
+with the [different rounding of expert sums](https://iamwavecut.github.io/ninfer-all/docs/inkling-results.html#numerical-checks).
+
+One run per row gave prefill rate changes from −0.26% to +0.10%.
+Decode changed by −0.09%, −0.06%, −10.58% and −0.39% in table order.
+The host run shared the machine with a Flint host run. In isolation,
+two runs per build in reference, candidate, candidate, reference order
+gave 103.7, 153.7, 151.2 and 154.2 decode tokens/s. All four outputs
+matched. The measurements establish a memory saving. They do not
+establish a consistent speed change.
 
 ## Prefix reuse
 
@@ -423,7 +503,11 @@ quantize MXFP8 with; the stored codes and scales equal that rule bit for bit
 keys, values as packed int4 over one scale per 32) and `rk4v4` (4-bit Lloyd-Max keys over the same
 values) store the same visits unrotated: the K and V come out of their convolutions clipped and
 RMS-normed, and rotating the keys as [Flint's](https://iamwavecut.github.io/ninfer-all/docs/flint.html#kv-cache) `rk4v4` does raised the mean NLL
-over 67,977 tokens (`rk8v4` 1.784842 against 1.784735, `rk4v4` 1.785690 against 1.785611). Whatever
+over 67,977 tokens (`rk8v4` 1.784842 against 1.784735, `rk4v4` 1.785690 against 1.785611). So do
+`fp8` (E4M3 keys and values over one FP16 scale a row, 16.25 KiB a token), `k8v4` (those E4M3 keys
+over NVFP4 values: E2M1 codes over an E4M3 scale per 16, 12.6 KiB), `nvfp4` (NVFP4 keys and values,
+9 KiB), `rk4v4-e8` (E8-lattice INT4 keys over the int4 values, 8.75 KiB) and `rk2v4-e8` (E8
+root-code keys, 2 bits a value, over the same values, 6.75 KiB), their keys unrotated too. Whatever
 the format, the windowed visits' rings of 1,024 positions, the convolution histories and a DSpark
 drafter's caches stay F16: rounding the rings to MXFP8 as well raised the mean NLL (+0.029% over
 67,977 tokens and +0.091% over 9,718, against +0.024% and +0.015% for the full visits alone) and
@@ -447,6 +531,24 @@ tok/s in all five. On this text `rk8v4` raised the NLL less than MXFP8 in a smal
 `int8` no more than MXFP8 in the same 16.5 KiB; MXFP8 stays the default because the release
 trained with it.
 
+On an RTX 5090 the formats prefill a 4,971-token prompt at F16's rate and decode it up to 1% faster;
+after 58,668 tokens they decode 7-14% faster than F16 and prefill 2-4% slower. `rk2v4-e8` raises the
+mean NLL by 1.8-2.2%, the others by at most 0.20%:
+
+| `--kv-dtype` | KV at 65,536 | Mean NLL, 9,718 tokens | Mean NLL, 67,977 tokens | 4,971-token prompt: prefill, decode | 58,668-token prompt: first token, prefill, decode |
+|---|---:|---:|---:|---:|---:|
+| `bf16` (F16) | 2,272 MiB | 1.860303 | 1.787104 | 10.9k, 263.3 tok/s | 6.0 s, 9.80k, 197.0 tok/s |
+| `mxfp8` (default) | 1,276 MiB | 1.861375 (+0.06%) | 1.787603 (+0.03%) | 10.8k, 265.7 tok/s | 6.3 s, 9.38k, 210.7 tok/s |
+| `fp8` | 1,260 MiB | 1.860379 (+0.00%) | 1.787428 (+0.02%) | 10.9k, 263.4 tok/s | 6.1 s, 9.58k, 212.5 tok/s |
+| `k8v4` | 1,027 MiB | 1.861363 (+0.06%) | 1.787188 (+0.00%) | 10.9k, 266.0 tok/s | 6.1 s, 9.56k, 218.2 tok/s |
+| `nvfp4` | 794 MiB | 1.860531 (+0.01%) | 1.787995 (+0.05%) | 10.9k, 266.1 tok/s | 6.1 s, 9.54k, 224.2 tok/s |
+| `rk4v4-e8` | 778 MiB | 1.863614 (+0.18%) | 1.790739 (+0.20%) | 10.9k, 266.2 tok/s | 6.2 s, 9.53k, 223.8 tok/s |
+| `rk2v4-e8` | 650 MiB | 1.893942 (+1.81%) | 1.826480 (+2.20%) | 10.9k, 265.1 tok/s | 6.2 s, 9.40k, 220.2 tok/s |
+
+UD-IQ4_XS on an RTX 5090 (575 W), a CUDA 13.4.3 build for `75;80;86;89;120a`, December 19, 2026:
+one greedy `ninfer` request per format with `--max-context 65536 --spec none` and 128 new tokens,
+and the same WikiText scoring as above, compared with the F16 run of the same build.
+
 ### Sealed pages
 
 `--kv-dtype sk4v4`, `sk4v2` and `sk2v2` store the full-attention visits in trellis-coded pages of 64
@@ -460,8 +562,9 @@ and 4.9 KiB, and a sequence state holds 4 MiB of INT8 rows beside them.
 
 `ninfer-serve --kv-page-budget N` reserves up to N MiB of device memory for the full-attention
 keys, values and scales of all Inkling 2 sequences together. The default, zero, keeps separate
-caches. Use the pool with MXFP8 (the default), `int8`, `rk8v4` or `rk4v4`. F16 requires separate
-caches. The pool uses the same quantization and attention arithmetic as the separate caches.
+caches; with host or disk experts they grow with the sequences, and sequences whose whole contexts
+do not all fit share the room there is ([Shared growing caches](https://iamwavecut.github.io/ninfer-all/docs/memory.html#shared-growing-caches)). The other families' pools are in [Shared KV page pool](https://iamwavecut.github.io/ninfer-all/docs/memory.html#shared-kv-page-pool). Use the pool with a quantized format: MXFP8 (the default), `int8`, `rk8v4`, `rk4v4`, `fp8`,
+`nvfp4`, `k8v4`, `rk4v4-e8` or `rk2v4-e8`. F16 requires separate caches. The pool uses the same quantization and attention arithmetic as the separate caches.
 
 ```sh
 ninfer-serve Inkling-2-Mini-UD-IQ4_XS.ninfer --max-context 131072 --max-concurrency 8 \

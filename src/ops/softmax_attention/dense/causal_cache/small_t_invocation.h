@@ -75,8 +75,8 @@ small_t_partial_launch(const Tensor& q, const Tensor& positions, float scale,
     return launch;
 }
 
-// The reduction of those partials of `q_heads` query heads into `out`, or into the invocation's
-// partial_out.
+// The reduction of those partials of `q_heads` query heads over `kv_heads` into `out`, or into the
+// invocation's partial_out.
 [[nodiscard]] inline SmallTReduceLaunch
 small_t_reduce_launch(const Tensor& positions, const CausalSmallTInvocation& invocation,
                       std::int32_t q_heads, std::int32_t kv_heads, std::int32_t logical_capacity,

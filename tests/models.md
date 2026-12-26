@@ -61,7 +61,7 @@ after a LoopCD state in the context cache:
 ```bash
 NINFER_DEEPSEEK_ARTIFACT=$PWD/models/DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ1_M-ninfer-v3.ninfer \
 NINFER_DEEPSEEK_ENGRAM_TABLE=$PWD/models/DeepSeek-V4.1-Flash-Engram-IQ4_NL-ninfer-v3.ninfer \
-NINFER_DEEPSEEK_LOOP_ADAPTER=$PWD/models/Looped-DeepSeek-V4.1-Flash-r5a-000300-adapter-ninfer-v3.ninfer \
+NINFER_DEEPSEEK_LOOP_ADAPTER=$PWD/models/Looped-DeepSeek-V4.1-Flash-v41-000060-adapter-ninferall-v4.ninfer \
   ctest --test-dir build -R ninfer_deepseek_v41_loop_real_test --output-on-failure
 ```
 
@@ -75,7 +75,7 @@ an INT8 artifact 1.6 times as far, with one choice in a hundred its own. Each ki
 answer the same with the session's caches and without them:
 
 ```bash
-NINFER_DEXTER_ARTIFACT=$PWD/models/Dexter-1-0.8B-INT8-ninfer-v3.ninfer \
+NINFER_DEXTER_ARTIFACT=$PWD/models/Dexter-1-0.8B-INT8-ninferall-v4.ninfer \
 NINFER_DEXTER_FIRES=$PWD/out/dexter-fires \
   ctest --test-dir build -R ninfer_dexter_real_test --output-on-failure
 ```
@@ -141,6 +141,12 @@ outputs on a Qwen4-35B-A3B GGUF conversion with GPU experts on device 0.
 It compares two overlapping requests across the sliding window with plain greedy decoding.
 `NINFER_FLASH_NEXT_CACHE_ONLY=1` runs the image spill/restore/isolation regression alone.
 `NINFER_FLASH_NEXT_GDN_FP16=1` runs any of these checks with `--gdn-state-fp16`.
+
+`NINFER_FLASH_NEXT_VIDEO=/path/to/clip.mp4` runs a tensor-parallel video request with the
+streamed Vision tower and prefix reuse off. It cancels during prefill and injects a numerical
+fault after prefill. The next request after each must reproduce the original token IDs and
+log probabilities, and the first one the serial encoder's ([parallel items](#parallel-video-items)).
+
 `NINFER_FLASH_NEXT_MEDIA_ONLY=1` runs the media prompt cache regression alone (needs an artifact
 with Vision): a follow-up turn resumes past its image without encoding it again, a new image is
 encoded alone after the reused prefix, a changed image is not reused, a restarted Engine restores
@@ -213,6 +219,14 @@ On Linux, `ninfer_qwen4_exp_peer_copy_order_test` repeats that workload while de
 copies of the first prompt chunk's MTP embeddings from GPU 0 to GPU 1. It checks that the next
 chunk cannot overwrite the source before the peer copy consumes it. The delay fixture assumes
 this prompt's seven MTP cells and device order `0,1`; use that order for this test.
+
+### Parallel video items
+
+Run `ninfer_tests ninfer_qwen4_exp_engine_real` with `NINFER_FLASH_NEXT_ARTIFACT`,
+`NINFER_FLASH_NEXT_DEVICES=0,1` and `NINFER_FLASH_NEXT_VIDEO` set to an MP4 path. Use a clip with at least two full 1,024-token windows
+of equal geometry and set the matching table path or `NINFER_FLASH_NEXT_NO_NGRAM_TABLE=1`.
+The test enables adaptive video and compares tokens and log probabilities with the serial encoder,
+which runs when embeddings are reused. It checks recovery after cancellation and a numerical failure.
 
 ## Checkpoint slices and conversion
 
@@ -338,6 +352,35 @@ structured output on:
 ```bash
 NINFER_FIRST_TOKEN_ARTIFACT=$PWD/out/inkling2.ninfer \
   ctest --test-dir build -R ninfer_engine_first_token_real_test --output-on-failure
+```
+
+## Shared KV page pool
+
+`ninfer_engine_kv_page_pool_real_test` checks `--kv-page-budget` on a real model of a family with an
+Engine core of its own: startup refuses a budget of one page and names the MiB of one whole
+sequence; four greedy requests submitted together give the same tokens with separate caches and
+with a pool of four whole sequences; with a pool of one whole sequence, each request alone gives the
+tokens it gives alone with separate caches, also the first again after the others took its pages
+back; and eight requests at once all finish (the test prints how many tokens agree with the
+requests alone, with no criterion: the batches differ). `NINFER_KV_POOL_ARTIFACT` names the
+artifact, and the test is skipped without it; `NINFER_KV_POOL_CONTEXT` sets `--max-context` (8192),
+`NINFER_KV_POOL_TOKENS` each reply's limit (96), `NINFER_KV_POOL_KV` a `--kv-dtype` name,
+`NINFER_KV_POOL_EXPERTS` `host` or `disk`, and `NINFER_KV_POOL_NGRAM_TABLE` a table or `off`:
+
+```bash
+NINFER_KV_POOL_ARTIFACT=$PWD/out/muse-glimmer.ninfer ctest --test-dir build \
+  -R ninfer_engine_kv_page_pool_real_test --output-on-failure
+```
+
+For Mistral 5 Nano with the experts on two GPUs, set
+`NINFER_KV_POOL_TENSOR_SPLIT` to the relative weights of the visible devices starting at
+device zero. Leave `NINFER_KV_POOL_EXPERTS` unset. A 16384-token context lets the warmup
+prompt start at a nonzero offset and extend beyond one 8192-token chunk of KV rows.
+
+```bash
+NINFER_KV_POOL_ARTIFACT=$PWD/out/NemoChonk-Nano-95B-A7B-Preview-MXFP4-ninferall-v4.ninfer \
+  NINFER_KV_POOL_CONTEXT=16384 NINFER_KV_POOL_TENSOR_SPLIT=37,63 \
+  ctest --test-dir build -R '^ninfer_engine_kv_page_pool_real_test$' --output-on-failure
 ```
 
 ## Excluded words

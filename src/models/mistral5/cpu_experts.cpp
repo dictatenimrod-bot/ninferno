@@ -81,25 +81,13 @@ void cpu_rows_scalar(const CpuRowsCall& call) {
             const std::uint8_t* w = call.weights + r * stride;
             float lane[32]        = {};
             for (int at = 0; at < call.k; at += 32, w += kMxfp4Block) {
-                const float scale =
-                    w[0] ? std::bit_cast<float>(std::uint32_t(w[0]) << 23) : 0x1p-127F;
+                const float scale = block_scale(w[0]);
                 for (int j = 0; j < 32; ++j) {
-                    constexpr float kValues[16] = {0.F,  .5F,  1.F,  1.5F,  2.F,  3.F,  4.F,  6.F,
-                                                   -0.F, -.5F, -1.F, -1.5F, -2.F, -3.F, -4.F, -6.F};
-                    const unsigned code         = unsigned(w[1 + j % 16]) >> (j / 16 * 4) & 15U;
+                    const unsigned code = unsigned(w[1 + j % 16]) >> (j / 16 * 4) & 15U;
                     lane[j] = std::fma(kValues[code] * scale, call.x[c][at + j], lane[j]);
                 }
             }
-            for (int n = 16; n; n /= 2) {
-                // 32 lanes fold on their halves first, then neighbour by neighbour.
-                for (int j = 0; j < n; ++j) {
-                    lane[j] = n == 16 ? lane[j] + lane[j + 16] : lane[2 * j] + lane[2 * j + 1];
-                }
-            }
-            const float sum = call.activate ? expert_relu2(lane[0]) : lane[0];
-            const auto bits = std::bit_cast<std::uint32_t>(sum);
-            call.out[c][r] =
-                std::bit_cast<float>((bits + 0x7FFFU + (bits >> 16 & 1U)) & 0xFFFF0000U);
+            call.out[c][r] = row_sum(lane, call.activate);
         }
     }
 }
@@ -123,6 +111,7 @@ ExpertCpuProducts::Done CpuExperts::compute(const Work& work) {
     if (pairs == 0 || pairs % routes_ != 0) {
         throw std::invalid_argument("Mistral 5 CPU experts: a call of whole tokens");
     }
+    if (blocks(work.layer)) { return compute_blocks(work); }
     const int latent = latent_, width = width_;
     const auto* values = reinterpret_cast<const std::uint16_t*>(work.inputs);
     inputs_.resize(std::size_t(pairs / routes_) * latent);

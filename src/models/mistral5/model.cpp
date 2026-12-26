@@ -196,7 +196,8 @@ std::unique_ptr<Model> load_as(const artifact::Reader& reader, const std::filesy
     out.flash         = std::is_same_v<G, Flash>;
     out.placement     = placement;
     out.identity.name = reader.directory().metadata.value("name", std::string(G::name));
-    out.identity.artifact_id = reader.artifact_id();
+    out.identity.artifact_id      = reader.artifact_id();
+    out.identity.base_artifact_id = reader.base_artifact_id();
     artifact::Binder binder(reader);
     const auto resource = [&](std::string_view role) {
         const auto bytes = binder.host_object(binder.resource("text", role));
@@ -216,9 +217,10 @@ std::unique_ptr<Model> load_as(const artifact::Reader& reader, const std::filesy
     front.public_token_count = vocab;
     std::vector<std::pair<Weight*, artifact::ObjectHandle>> pending, pinned;
     std::vector<std::pair<Matrix*, artifact::ObjectHandle>> mxfp8;
+    std::vector<std::pair<Matrix*, artifact::ParameterReference>> blocks;
     std::string component = "text/";
-    // A Matrix takes BF16 words plain, in 12 bits each or as MXFP8 rows, a Weight the one format
-    // `type`.
+    // A Matrix takes BF16 words plain, in 12 bits each or as MXFP8 rows, or ggml blocks on the
+    // device, a Weight the one format `type`.
     auto bind = [&](auto& slot, const std::string& name, artifact::Shape shape,
                     QType type                = QType::BF16,
                     artifact::Residency where = artifact::Residency::Device) {
@@ -241,9 +243,19 @@ std::unique_ptr<Model> load_as(const artifact::Reader& reader, const std::filesy
                     throw artifact::ArtifactError(name + " needs MXFP8 rows of whole 256 columns");
                 }
                 mxfp8.emplace_back(&slot, object);
+            } else if (geometry.layout == QuantLayout::GgufBlocks &&
+                       where == artifact::Residency::Device &&
+                       !is_gguf_expert_only(geometry.format)) {
+                const auto shaped = gguf_block_shape(geometry.format);
+                if (shape[1] % std::uint64_t(shaped.elements)) {
+                    throw artifact::ArtifactError(name + " needs rows of whole ggml blocks");
+                }
+                slot.row_bytes = std::int64_t(shape[1]) / shaped.elements * shaped.bytes;
+                blocks.emplace_back(&slot, ref);
             } else if (!slot.coded && geometry.format != QType::BF16) {
                 throw artifact::ArtifactError(
-                    name + " needs BF16 words, plain, in 12 bits each or as MXFP8 rows");
+                    name + " needs BF16 words, plain, in 12 bits each or as MXFP8 rows, or ggml "
+                           "blocks");
             }
             const bool encoded = slot.coded || geometry.format == QType::MXFP8;
             out.coded |= encoded;
@@ -473,8 +485,10 @@ std::unique_ptr<Model> load_as(const artifact::Reader& reader, const std::filesy
                 if (found == bindings.end() || found->second.parts.size() != 1 ||
                     found->second.parts[0].begin != 0 ||
                     found->second.elements != std::uint64_t(experts) * rows * columns ||
-                    reader.geometry(found->second.parts[0].object).format != QType::GGUF_MXFP4) {
-                    throw artifact::ArtifactError(name + " needs one MXFP4 object of every expert");
+                    !block_format(name)) {
+                    throw artifact::ArtifactError(name +
+                                                  " needs one object of ggml blocks of every "
+                                                  "expert");
                 }
                 stored_as[second] = found->second.parts[0].object;
                 for (std::size_t r = 0; r < ranks; ++r) {
@@ -596,6 +610,10 @@ std::unique_ptr<Model> load_as(const artifact::Reader& reader, const std::filesy
         }
         matrix->scales = parent.data + parent.geometry.scale_offset;
     }
+    for (auto& [matrix, reference] : blocks) {
+        matrix->blocks =
+            &out.blocks.emplace_back(native_weight(artifact::bind_view(reference, out.backing)));
+    }
     for (const auto& [slot, id] : pinned) { *slot = out.backing.pinned_parent(id).data; }
     if (!out.owners.empty()) {
         out.pieces.assign(ranks, std::vector<Model::Piece>(std::size_t(out.routed)));
@@ -614,6 +632,7 @@ std::unique_ptr<Model> load_as(const artifact::Reader& reader, const std::filesy
     if (host_embedding) {
         out.embedding = out.backing.mapped_parent(table.binding.parts.front().object).data;
     }
+    if (table_format) { out.table = native_weight(artifact::bind_view(table, out.backing)); }
     if (drafts) { out.mtp->head = native_weight(artifact::bind_view(*drafts, out.backing)); }
     out.banks = std::move(stored).resolve(reader, out.backing);
     if (!banks.empty()) {

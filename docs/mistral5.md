@@ -2,7 +2,7 @@
 
 [NemoChonk Nano 95B-A7B Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview)
 is Mistral and NVIDIA's 95.2B model with 6.7B active parameters. NInfer runs this Nano geometry
-on one CUDA GPU, or with its host or disk experts divided over several
+on one CUDA GPU, or with its routed experts divided over several
 ([expert parallelism](#expert-parallelism)). The [v4 artifact](https://huggingface.co/WaveCut/NemoChonk-Nano-95B-A7B-Preview-MXFP4-NInfer-all)
 contains the language model, Tekken v15 tokenizer, chat template, Pixtral image encoder and
 one multi-token prediction (MTP) block. The [Mistral 5 Ecosystem Open-Weight License](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/blob/main/LICENSE.md)
@@ -25,8 +25,8 @@ The [launch recipe](https://iamwavecut.github.io/ninfer-all/docs/recipes.html#mi
 starts the API server. Choose the expert placement for your machine.
 
 - `--expert-residency host` keeps 44.6 GiB of routed text experts in pinned RAM. Use
-  `--expert-host-mib N` to cap pinned experts; the rest stay in locked host memory
-  (`--expert-locked-mib`) or are read from the file.
+  `--expert-host-mib N` to cap pinned experts. The experts routed most often are pinned first; the
+  rarest stay in locked host memory (`--expert-locked-mib`) or are read from the file.
 - `--expert-residency disk` reads selected experts from the file into bounded buffers, [through the
   system's page cache](https://iamwavecut.github.io/ninfer-all/docs/expert-disk-reads.html#how-the-experts-are-read).
   Use a fast local SSD, or a machine with about 60 GiB of free RAM for the file.
@@ -179,7 +179,11 @@ Tool calls follow mistral-common's v15 encoding. The tools come before the first
 assistant's calls follow its text as `[TOOL_CALLS]NAME[ARGS]{...}` without call ids, and each
 result is a `[TOOL_RESULTS]` block in the order of the calls. The model writes its calls after its
 answer's text; text after the calls predicts a tool result and is dropped. A call whose arguments
-are not one JSON object, or that the output limit cuts off, stays in the content. With
+are not one JSON object, or that the output limit cuts off, stays in the content. Where the model ends
+a call itself after a whole object or list and leaves out only the closing brackets around it, or
+leaves out the opening quote of a declared parameter's name (`{"path": "a.txt", line": 1}`), the
+server supplies them. Any other broken call stays in the content alone: the calls behind it are still
+returned, also when a quote it left open runs into them. With
 `--structured-output`, strict tools, a forced function and a response format beside tools constrain
 the calls with a grammar; a response format leaves no room for a reasoning block. Without it, Chat
 Completions runs strict tools non-strict and refuses a response format
@@ -319,6 +323,13 @@ their FP16 tensor cores with FP32 sums; the P40 multiplies them in FP32. The mil
 takes 5.18 GiB of GPU memory, 6.48 GiB with MTP (10.1 and 11.4 GiB with `--kv-dtype bf16`). With 256
 new tokens after the 64,000-token prompt, the RTX 3090 with RAM experts decodes at 72.1 tok/s, and
 at 94.6 tok/s with two drafts.
+
+On the RTX 3060 with the default two drafts, the expert cache has 492 MiB beside the draft block and a
+70,000-token context. It lends a [prompt span](#model-execution) its memory: the first token of the
+two prompts comes after 3.5 and 31.8 s instead of the 5.7 and 75.8 s that single chunks of 2,048
+tokens took in release 2026-12-26.7. The answers and the decode rate stay the same. A wide
+span holds other requests longer at a time: beside a running answer, a document of 48,000 tokens
+stopped it for up to 9.4 s instead of 3.1 s, and for 26 s in all instead of 63 s.
 
 Drafts a round on the PRO 6000 with the experts on the GPU, 256 new tokens; every answer is the same:
 
@@ -558,8 +569,6 @@ so a narrower `--prefill-chunk` can change the answer to a prompt longer than it
 same chunk, a 64,000-token prompt got the same greedy answer from device and host experts (RTX PRO
 6000, chunks of 2048) and from host and disk experts (RTX 5090 and RTX 3090, chunks of 8192).
 
-Two Quadro RTX 6000 cards at 250 W against one of them, greedy requests with 128 new tokens; every
-answer is the same:
 
 | Experts | Input tokens | GPUs | First token | Prompt tok/s | Decode tok/s | Two MTP drafts, tok/s |
 |---|---:|---:|---:|---:|---:|---:|
@@ -699,7 +708,7 @@ largest score is below its bound. The checkpoint specifies up to
 ([Run](#run)); otherwise each sequence reserves its configured capacity at startup.
 
 The routed branch reads the pre-mixer residual, so neither it nor the mixer reads the other's
-result. With the experts on the GPU, a call of up to eight tokens runs the two at the same time, on
+result. With the experts on the GPU, a call of up to 16 tokens runs the two at the same time, on
 two CUDA streams. The router scores 512 experts with a sigmoid,
 adds the learned bias for selection, and normalizes the original ten scores to sum to 3.16.
 `--experts-per-token N` (1 to 16, lossy, [experimental routing](https://iamwavecut.github.io/ninfer-all/docs/options.html#experimental-moe-routing)) takes `N` experts a token
@@ -724,7 +733,7 @@ Answers differ from those of a file with the 112 matrices' BF16 words. With RAM 
 decodes 71.2 tok/s instead of 67.0 after 4,096 tokens and 69.3 instead of 66.4 after 64,000, and
 the perplexity of the quick corpus is 4.3613 instead of 4.3629.
 The router and the experts' latent projections stay BF16, which the GPU reads faster. A call of up
-to eight tokens reads the codes directly. A wider call decodes a whole matrix to BF16 (on Volta
+to 16 tokens reads the codes directly. A wider call decodes a whole matrix to BF16 (on Volta
 and Turing, whose wide calls multiply FP16 values, on to those) and multiplies it as before, so
 both calls multiply by the same weights. In a prompt that runs layer by
 layer, a layer's matrices are decoded once for the whole span; with the experts on the GPU, encoded
@@ -759,11 +768,12 @@ routed experts run as E4M3 products on a card with E4M3 tensor cores (sm_89, Bla
 int8 products on Ampere (including both the RTX 3090 and the RTX A6000)
 ([quality trades](https://iamwavecut.github.io/ninfer-all/docs/maintainer/quality-trade-experiments.html#fast-prefill)).
 
-A call of up to eight tokens multiplies the matrices that share an input in one kernel. On a card
+A call of up to 16 tokens multiplies the matrices that share an input in one kernel. On a card
 with an L2 cache of 16 MiB or more, such a call also reads the weights of the next projections into
 the cache while the mixer runs. Decode steps and verifications of several requests share such calls,
-eight tokens at a time: the fixed weights are read once for all of them, and each request's
-recurrence and attention advance its own state.
+16 tokens at a time: the fixed weights are read once for all of them, and each request's
+recurrence and attention advance its own state. The MTP block takes the rows of all these requests
+in one call too.
 
 ## Checks on a real artifact
 
@@ -891,4 +901,5 @@ python3.11 -m tools.artifact.pack repack NemoChonk-Nano-95B-A7B-Preview-MXFP4-ni
 The same command converts a release with the Preview's tensors and files, such as
 [OpenUncensored's edit](https://huggingface.co/OpenUncensored/NemoChonk-Nano-95B-A7B-Uncensored):
 its [artifact](https://huggingface.co/WaveCut/NemoChonk-Nano-95B-A7B-Uncensored-MXFP4-NInfer-all)
-comes from the edit's v2 weights.
+comes from the edit's v2 weights (revision `ebe02149`), with `w2` in [column tiles](#expert-columns). The
+published Preview file keeps them in rows.

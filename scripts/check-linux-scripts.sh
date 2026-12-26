@@ -70,7 +70,9 @@ while IFS='|' read -r key _ _ _ _ _ _ _ config _; do
   [[ "$config" == '-' || -f "$repo_root/configs/$config" ]] ||
     catalog_problems+=$'\n'"$key: configs/$config is missing"
 done < <(grep -v -e '^#' -e '^[[:space:]]*$' -- "$catalog")
+# A LoRA repository holds a GGUF for --lora, which the launchers do not download.
 while IFS= read -r repository; do
+  [[ "$repository" == *-LoRA-NInfer-all ]] && continue
   grep -qF -- "|$repository|" "$catalog" ||
     catalog_problems+=$'\n'"The download guide links $repository, which model-catalog.txt lacks"
 done < <(grep -vF '| Manual download |' "$repo_root/docs/models.md" |
@@ -191,8 +193,7 @@ expect_flags '27B NINFER_SPEC=mtp' "$recorded" \
   '--vision --vision-residency overlay' '--max-context 262144' '--max-concurrency 2'
 
 recorded="$(record none NINFER_SPEC=none -- qwen38-27b)"
-expect_flags '27B NINFER_SPEC=none' "$recorded" '--prefill-cublas --prefill-chunk 2048' '--embedding-q4'
-refuse_flag '27B NINFER_SPEC=none' "$recorded" '--spec'
+expect_flags '27B NINFER_SPEC=none' "$recorded" '--spec none' '--prefill-cublas --prefill-chunk 2048' '--embedding-q4'
 refuse_flag '27B NINFER_SPEC=none' "$recorded" '--lm-head-q6'
 
 # An explicit override beats the profile's default; vision can be turned off.
@@ -257,7 +258,7 @@ expect_flags '35B default' "$recorded" \
 refuse_flag '35B default' "$recorded" '--prefill-cublas'
 refuse_flag '35B default' "$recorded" '--embedding-q4'
 recorded="$(record 35bnone NINFER_SPEC=none -- qwen36-35b-a3b)"
-refuse_flag '35B NINFER_SPEC=none' "$recorded" '--spec'
+expect_flags '35B NINFER_SPEC=none' "$recorded" '--spec none'
 
 # Bad input is refused rather than falling through to a profile: no model, an unknown model, a
 # profile the model does not have, an unknown speculation setting -- and --help succeeds.
@@ -274,7 +275,7 @@ expect_exit 0 '--help' clear_env "${serve_env[@]}" "$root/run.sh" --help
 # `--` go to the server as they are.
 a3b='Qwen4-35B-A3B-UD-IQ4_XS-ninfer-v3.ninfer'
 a3b_table='Qwen4-35B-A3B-ngram-table-BF16-ninfer-v3.ninfer'
-a3b_adapter='Looped-Qwen4-35B-A3B-adapter-ninfer-v3.ninfer'
+a3b_adapter='Looped-Qwen4-35B-A3B-adapter-ninferall-v4.ninfer'
 touch "$tmp/$a3b" "$tmp/$a3b_table" "$tmp/$a3b_adapter" \
   "$tmp/gemma-4-31B-it-heretic-i1-IQ4_XS-DFlash-DSpark-ninfer-v3.ninfer"
 configs="$(cd -- "$root/../configs" && pwd)"
@@ -689,10 +690,16 @@ chmod +x "$chat/download-model.sh" "$chat/chat.sh"
 setup_calls() { : > "$chat/calls"; "$chat/setup-chat.sh" "$@" >/dev/null; tr '\n' ';' < "$chat/calls"; }
 expect_eq 'setup for 24 GiB' "$(setup_calls --gpu-memory-gib 23.99 --yes)" \
   'download-model.sh qwen38-27b;chat.sh qwen38-27b;'
+expect_eq 'setup for 16 GiB' "$(setup_calls --gpu-memory-gib 15.9 --yes)" \
+  'download-model.sh gemma4-26b-a4b;chat.sh gemma4-26b-a4b gemma4-26b-a4b-16gb;'
+expect_eq 'setup for 16 GiB with a decimal comma' "$(setup_calls --gpu-memory-gib 15,9 --yes)" \
+  'download-model.sh gemma4-26b-a4b;chat.sh gemma4-26b-a4b gemma4-26b-a4b-16gb;'
 expect_eq 'setup for 8 GiB' "$(setup_calls --gpu-memory-gib 7.99 --yes)" \
   'download-model.sh bonsai2-27b;chat.sh bonsai2-27b bonsai2-27b-8gb;'
 expect_eq 'setup with a model' "$(setup_calls inkling2-mini-ud-iq4_xs --gpu-memory-gib 8)" \
   'download-model.sh inkling2-mini-ud-iq4_xs;chat.sh inkling2-mini-ud-iq4_xs inkling2-mini-host;'
+expect_eq 'setup with a model of a larger card' "$(setup_calls gemma4-26b-a4b --gpu-memory-gib 12)" \
+  'download-model.sh gemma4-26b-a4b;chat.sh gemma4-26b-a4b gemma4-26b-a4b-host;'
 expect_eq 'setup without starting' "$(setup_calls --gpu-memory-gib 16 --yes --no-start)" \
   'download-model.sh gemma4-26b-a4b;'
 expect_exit 2 'setup with an unknown model' "$chat/setup-chat.sh" nope --gpu-memory-gib 8

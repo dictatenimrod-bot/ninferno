@@ -104,15 +104,15 @@ python3 -m tools.convert --model /path/to/Qwen3.8-27B --recipe qwen3_8_27b \
   --source dflash2=/path/to/Qwen3.8-27B-DFlash2 \
   --components text,vision,mtp,dflash2,loop \
   --resource chat_template.jinja=tools/chat_templates/qwen3_8.jinja \
-  --proposal --name Looped-Qwen3.8-27B-ninfer-v3 --out models/Looped-Qwen3.8-27B-ninfer-v3.ninfer
+  --proposal --name Looped-Qwen3.8-27B-ninferall-v4 --out models/Looped-Qwen3.8-27B-ninferall-v4.ninfer
 # Ternary Bonsai 2.5 with PrismML's MTP head from its -mtp GGUF.
 python3 -m tools.convert --model /path/to/Qwen3.8-27B --recipe bonsai2_27b_ternary \
   --source ternary=/path/to/Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf \
   --source vision=/path/to/Ternary-Bonsai-2.5-27B-mmproj-BF16.gguf \
   --source loop=loop/v3.1/ckpt_200.safetensors --components text,vision,mtp,loop \
   --resource chat_template.jinja=tools/chat_templates/qwen3_8.jinja \
-  --proposal --name Looped-Ternary-Bonsai-2.5-27B-PTQ1_0-ninfer-v3 \
-  --out models/Looped-Ternary-Bonsai-2.5-27B-PTQ1_0-ninfer-v3.ninfer
+  --proposal --name Looped-Ternary-Bonsai-2.5-27B-PTQ1_0-ninferall-v4 \
+  --out models/Looped-Ternary-Bonsai-2.5-27B-PTQ1_0-ninferall-v4.ninfer
 ```
 
 The GSQ-RCO IQ3_S model takes `--recipe qwen3_8_27b_gguf --source
@@ -134,6 +134,9 @@ LoopCD unless options say otherwise:
 | `--loop-passes N` | passes over the core, 1 to the adapter's 8; 1 runs the base model | the adapter's, 3 |
 | `--loop-cd-omega X\|auto` | LoopCD-Hidden weight on the last pass; 0 turns it off | `auto`: the adapter's 0.15 with three or more passes, 0 below |
 | `--loop-cd-ref prev\|first` | LoopCD's reference: the pass before the last or the first | the adapter's, `prev` |
+| `--loop-halt-threshold X\|auto` | the probability at which an adapter's halting head stops a token, 0 off ([DeepSeek-V4.1's 1214 adapters](https://iamwavecut.github.io/ninfer-all/docs/looped-deepseek.html#the-halting-head); the Qwen adapters have no such head) | the adapter's, 0.5 |
+| `--loop-early-exit on\|off` | a decode step skips the passes left once that head has halted all its tokens; not exact | `off` |
+| `--loop-scope all\|thinking` | `thinking`: only the reasoning takes the passes, the answer takes one ([DeepSeek-V4.1 only](https://iamwavecut.github.io/ninfer-all/docs/looped-deepseek.html#loops-inside-the-reasoning-only)) | `all` |
 | `--loop-cd-mode hidden` | LoopCD's form; an adapter refuses `logits` and `adaptive` ([LoopCD-Logits](#loopcd-logits)) | `hidden` |
 
 ```bash
@@ -143,7 +146,8 @@ ninfer neroued/Qwen3.8-27B-NInfer --loop-adapter WaveCut/Looped-Qwen3.8-27B-Adap
 
 `ninfer`, `ninfer-serve` and `ninfer-perplexity` take them. The overlay joins the artifact's
 identity, and the other values enter the context cache's, so a cache made without the overlay or
-with other values does not load. A request with thinking off runs without
+with other values does not load. An `--expert-profile` names the artifact without its overlay: one
+recorded with or without the adapter serves both. A request with thinking off runs without
 LoopCD, as the author's evaluations do: every decode lane carries its own weight. The pass count is
 fixed at startup because the keys, values and states are laid out per visit.
 
@@ -462,7 +466,7 @@ Decode in tok/s with the code prompt at `T = 3`, one run each:
 | Qwen3.8-27B GSQ-RCO IQ3_S | 44.5 | 44.5 | 57.9 | 121.4 | 151.3 |
 | Ternary Bonsai 2.5 PTQ1_0 | 73.1 | 73.1 | 77.6 | 152.1 | 160.0 |
 
-Two stages decode one request at one device's rate. Tensor parallelism decodes 6 to 41% faster.
+Two stages decode one request at one device's rate. Tensor parallelism decodes 5 to 41% faster.
 
 ### Context cache and serving
 

@@ -18,7 +18,7 @@ without requantization:
 - [Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF);
 - [unsloth/Qwen3.8-Flash-Next-GGUF](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF): UD-IQ2_XS
   (47.0 GB) and UD-IQ3_XXS (54.8 GB) were converted and run. Of its other sizes, UD-IQ1_M was not
-  converted, and UD-Q4_K_XL and the larger ones store Q5_1 tensors, which have no kernel.
+  converted; UD-Q4_K_XL and the larger ones, some with Q5_1 tensors, were not run.
 
 Each GSQ-RCO release is two GGUF shards: the model, and the 28.8 GB n-gram table of the model's
 per-layer embedding (PLE), byte for byte the same in every release, the Coder build's included. The
@@ -41,13 +41,13 @@ The published conversions store the models without the table, which is published
 | [IQ4_NL n-gram table](https://huggingface.co/WaveCut/Qwen3.8-Flash-Next-ngram-table-NInfer-all) | 26.92 GiB | the releases' rows and an optional broad hot-row profile; only when disk space is short |
 | [Q2_0](https://huggingface.co/WaveCut/Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-NInfer-all) | 38.23 GiB | Vision and shared-Q8_0 MTP |
 | [IQ3_S](https://huggingface.co/WaveCut/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-NInfer-all) | 54.24 GiB | Vision and shared-Q8_0 MTP |
-| [Coder IQ1_M](https://huggingface.co/WaveCut/Qwen3.8-Flash-Next-GSQ-RCO-Coder-IQ1_M-NInfer-all) | 30.76 GiB | 256 text experts per layer, Vision and shared-Q8_0 MTP |
+| [Coder IQ1_M](https://huggingface.co/WaveCut/Qwen3.8-Flash-Next-GSQ-RCO-Coder-IQ1_M-NInfer-all) | 30.75 GiB | 256 text experts per layer, Vision, shared-Q8_0 MTP and the DFlash2 drafter |
 | [Unsloth UD-IQ2_XS](https://huggingface.co/WaveCut/Qwen3.8-Flash-Next-UD-IQ2_XS-NInfer-all) | 47.43 GiB | Unsloth Dynamic v3.1, Vision, shared-Q8_0 MTP and the DFlash2 drafter |
 | [Unsloth UD-IQ3_XXS](https://huggingface.co/WaveCut/Qwen3.8-Flash-Next-UD-IQ3_XXS-NInfer-all) | 54.66 GiB | Unsloth Dynamic v3.1, Vision, shared-Q8_0 MTP and the DFlash2 drafter |
 
 The model runs with up to 64 concurrent requests, a context cache of prompt prefixes, structured
 output, images and video through its Vision tower (`--vision`, from an artifact converted with the
-tower), and MTP speculative decoding (`--spec mtp`). The three published NInfer models above now
+tower), and MTP speculative decoding (`--spec mtp`). The five published NInfer models above
 include Unsloth's shared-Q8_0 MTP block. The upstream GSQ-RCO GGUF sources omit it, so new
 conversions must supply it separately; see [MTP](https://iamwavecut.github.io/ninfer-all/docs/flash-drafting.html#mtp-speculative-decoding). `--loop-adapter`
 attaches Jason Titus's loop adapter, which runs layers 16-31 a second time a token
@@ -64,6 +64,52 @@ with the Q2_0 release's experts in host memory a 3,740-token prompt prefills at 
 of 2.28-2.29k tokens/s with the synchronous loop, and 16-token windows score at 283 instead of
 267 tokens/s, with the same perplexity.
 
+## Gyro GGUFs
+
+Agention's Gyro releases store the routed experts in trellis blocks
+([formats](https://iamwavecut.github.io/ninfer-all/docs/gguf.html#formats)) of matrices rotated on their input side: `W H D`, with `D` a
+diagonal of ±1 and `H` the normalized Walsh-Hadamard transform of each 128 consecutive values. The
+GGUF names the rotated tensors and the signs in `prism.hadamard.*`. `qwen3_8_flash_next_gguf` copies
+the blocks, stores the signs as `moe/input_signs` and `moe/middle_signs` in every layer, and sets
+`expert_rotation` in the text config. The routed experts then read `H D m` for `gate` and `up` and
+`H D middle` for `down`, each rounded to BF16, on the GPU, on the CPU share and in every tensor-parallel
+part; the shared expert, router and MTP block read their inputs as in the other releases. The recipe
+refuses a file that rotates some of the text layers' expert banks only. TernaryNet's releases rotate the
+shared expert and the mixers' matrices too ([T-Qwen4-35B-A3B](https://iamwavecut.github.io/ninfer-all/docs/qwen4-conversion.html#from-ternarynets-ggufs)).
+
+The files without the n-gram table (`noPLE`) need `--ngram-table` as the other table-less models do.
+The release's MTP GGUF converts with `--source mtp=`; its copies of the token table and head are
+not stored. Trellis blocks have products in routed experts alone, and only this family reads
+rotated ones: the recipes of the other families and the MTP block refuse them.
+
+Gyro Coder (256 experts, 51,621,689,856 bytes with its n-gram table) on an RTX 4090 (450 W, driver
+620.73, CUDA 13.4), December 23, 2026: one greedy request through `ninfer`, `--max-context 66000`, 256
+tokens after a prompt of Wikipedia text, two runs a cell, the slower shown. The first token is the
+prompt over its rate.
+
+| Experts | Drafts | Prompt | First token | Prefill | Decode |
+|---|---|---:|---:|---:|---:|
+| device | none | 4,063 | 0.70 s | 5,840 tok/s | 126.4 tok/s |
+| device | none | 63,875 | 11.3 s | 5,660 tok/s | 122.9 tok/s |
+| host | MTP 3 | 4,063 | 0.83 s | 4,880 tok/s | 167.5 tok/s |
+| host | MTP 3 | 63,875 | 9.2 s | 6,970 tok/s | 162.0 tok/s |
+
+An RTX 3090 (420 W, driver 610.57, the same build, one run a cell) reads the 4,063 tokens at 3,540
+tok/s and the 63,875 at 3,390 with device experts and decodes at 93.2 and 91.5 tok/s; with host
+experts and MTP 3 the shorter prompt takes 2,470 tok/s and decode reaches 132.8.
+
+With the experts on the 24 GB card no memory is left for the MTP block at this context, so that
+placement decodes without drafts. Mean NLL is the same to the last digit with device, host and disk
+experts: 1.710 over thirteen 2,048-token windows against 1.700 of the CPU build of Agention's
+llama.cpp fork on the same tokens, a single window from 0.014 below to 0.044 above. The fork moves
+as much on its own: with its codebook rounded to the int8 values that these kernels and Agention's
+CUDA kernels multiply by, one window rises by 0.045 and the first five from 1.586 to 1.595 (1.602
+here; [formats](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-formats.html)). Two
+tensor-parallel ranks on one card, with a context of 256 tokens, write the answer of one rank. The
+RTX 3090 writes the RTX 4090's 96-token answer, and its device and host experts agree to the last
+digit; over 2,076 tokens its mean NLL is 1.2902 against the RTX 4090's 1.2889. The other
+architectures compile the same kernels and have not run the model.
+
 ## Convert
 
 For native GGUF text weights plus NVIDIA's original FP8 PLE source, use the
@@ -76,7 +122,10 @@ assembling the published donor combination below.
 
 `--model` needs only the HF checkpoint's configuration and tokenizer files (`config.json`,
 `tokenizer.json`, `tokenizer_config.json`, `chat_template.jinja`, `generation_config.json`) from
-[Qwen/Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next).
+[Qwen/Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next). `--resource` stores NInfer's
+[maintained chat template](https://iamwavecut.github.io/ninfer-all/docs/weight-conversion.html#resources-files-and-inspection)
+in place of the checkpoint's: ordinary conversations render the same, and system messages after the
+first turn are accepted.
 
 ```bash
 # The model with its n-gram table, one self-contained file (--components text,ngram, the default).
@@ -84,6 +133,7 @@ python3 -m tools.convert --model /path/to/Qwen3.8-Flash-Next \
   --recipe qwen3_8_flash_next_gguf \
   --source gguf=/path/to/Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-00001-of-00002.gguf \
   --source ngram=/path/to/Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-00002-of-00002.gguf \
+  --resource chat_template.jinja=tools/chat_templates/qwen3_8.jinja \
   --device cpu --rows-per-chunk 65536 \
   --name qwen3.8-flash-next --out models/flash-next-q2_0.ninfer
 
@@ -96,6 +146,7 @@ python3 -m tools.convert --model /path/to/Qwen3.8-Flash-Next \
   --recipe qwen3_8_flash_next_gguf --components text \
   --source gguf=/path/to/Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-00001-of-00002.gguf \
   --source ngram=/path/to/Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-00002-of-00002.gguf \
+  --resource chat_template.jinja=tools/chat_templates/qwen3_8.jinja \
   --device cpu --rows-per-chunk 65536 \
   --name qwen3.8-flash-next --out models/flash-next-q2_0.ninfer
 ```
@@ -121,6 +172,7 @@ python3 -m tools.convert --model /path/to/Qwen3.8-Flash-Next \
   --source ngram=/path/to/Qwen3.8-Flash-Next-UD-IQ2_XS-00003-of-00003.gguf \
   --source vision=/path/to/mmproj-BF16.gguf \
   --source mtp=/path/to/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf \
+  --resource chat_template.jinja=tools/chat_templates/qwen3_8.jinja \
   --device cpu --rows-per-chunk 65536 \
   --name qwen3.8-flash-next --out models/flash-next-ud-iq2_xs.ninfer
 ```
@@ -201,9 +253,10 @@ MTP block then uses Q4 routed experts and BF16 elsewhere. A server that ignores 
 refused before a full shard is read. Failed copies retain a `.partial` file, never a published
 safetensors file; use a fresh output directory after resolving a failed transfer.
 
-An FP8 table (`fp8_e4m3fn_row_fp16`, 51.8 GB) from the HF BF16 shards is supported but not
-published: it improved held-out perplexity by 1.25% (worse on both code domains) for 80% more
-table storage than IQ4_NL, which stays the release representation.
+An FP8 table (`fp8_e4m3fn_row_fp16`, 51.8 GB) can also be converted from the HF BF16
+shards: it improved held-out perplexity by 1.25% (worse on both code domains) for 80% more table
+storage than IQ4_NL. The published FP8 table is
+[Edge0's](https://huggingface.co/WaveCut/Edge0-ngram-table-FP8-NInfer-all), which this model reads.
 
 `--components text,vision` (with or without `ngram`) adds the Vision tower from the release's
 `mmproj-Qwen3.8-Flash-Next-BF16.gguf` (`--source vision=PATH`): the same tower as Qwen3.5/3.6
@@ -220,6 +273,7 @@ python3 -m tools.convert --model /path/to/Qwen3.8-Flash-Next \
   --source gguf=/path/to/Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-00001-of-00002.gguf \
   --source ngram=/path/to/Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-00002-of-00002.gguf \
   --source mtp=/path/to/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf \
+  --resource chat_template.jinja=tools/chat_templates/qwen3_8.jinja \
   --device cpu --rows-per-chunk 65536 \
   --name qwen3.8-flash-next --out models/flash-next-q2_0-mtp.ninfer
 ```
@@ -236,7 +290,7 @@ of [incoai's drafter](https://huggingface.co/incoai/Qwen3.8-Flash-Next-DFlash2) 
 and adds 339 MB:
 
 ```bash
-python3.11 scripts/pods/attach_dflash2.py --base models/flash-next-q2_0.ninfer \
+python3.11 -m scripts.pods.attach_dflash2 --base models/flash-next-q2_0.ninfer \
   --gguf /path/to/Qwen3.8-Flash-Next-DFlash2-Q4_0.gguf \
   --config /path/to/Qwen3.8-Flash-Next-DFlash2/config.json \
   --output models/flash-next-q2_0-dflash2.ninfer
@@ -268,11 +322,13 @@ To change the number of routed experts per token, see
 ./build/apps/ninfer-serve models/flash-next-q2_0.ninfer --ngram-table models/flash-next-ngram-table.ninfer \
   --max-context 32768
 
-# Two 24 GB GPUs (two 32 GB for IQ3_S): every expert in device memory, one pipeline stage per GPU (Linux).
+# Two 24 GB GPUs (two 32 GB for IQ3_S): every expert in device memory, one pipeline stage per GPU. The
+# MTP block in the artifact drafts for one request at a time (--max-concurrency 1).
 ./build/apps/ninfer-serve models/flash-next-q2_0.ninfer --ngram-table models/flash-next-ngram-table.ninfer \
   --devices 0,1 --max-context 32768
 
-# The same GPUs dividing every layer instead: GDN key heads, attention KV heads, routed experts (Linux).
+# The same GPUs dividing every layer instead: GDN key heads, attention KV heads, routed experts. The
+# DFlash2 drafter in the artifact drafts for one request at a time.
 ./build/apps/ninfer-serve models/flash-next-q2_0.ninfer --ngram-table models/flash-next-ngram-table.ninfer \
   --devices 0,1 --tensor-parallel --max-context 32768
 
@@ -293,15 +349,15 @@ the same options, and the Docker image's `serve` command takes them with the fil
 |---|---|
 | `--expert-residency device\|host\|disk` | expert banks in the stage devices' memory (default); in page-locked host memory that the expert kernels read across the bus; or left in the artifact's files, each layer's routed experts read into a device cache before they run |
 | `--expert-cache-mib N\|auto` | With GGUF host or disk experts, `auto` sizes the cache after warm-up. `N` limits the [expert cache](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html#the-expert-cache) across devices, including workspace loans and elastic pages. `0` requires all host experts pinned. Disk mode requires room for a full layer call. |
-| `--expert-misses staged\|mapped` | GGUF host experts: a decode or verification call copies each routed expert its device cache lacks into device memory by the copy engine while the cached ones run, into a cache slot when one is free or when the expert's routes beat the coldest cached expert the call does not route ([the expert cache](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html#the-expert-cache)), else into staging (`staged`, the default); or its expert kernels read the missing experts across the bus (`mapped`) |
-| `--expert-dma-share F\|auto` | fraction of missing host experts that the GPU runs, `0..1`; the CPU computes the rest from RAM while the GPU runs the cached ones. `auto` (the default) gives each call of GGUF experts the split whose copies and CPU products end soonest by the times measured on earlier calls, and copies every miss of native experts. Calls of up to eight tokens (decode steps, one request's verification) give the CPU any missing expert, calls of 9 to 64 tokens (several requests' verifications, short prompt chunks) those with at most eight pairs; wider calls run every expert on the GPU. GGUF CPU products are the GPU's bit for bit ([the CPU share](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html#the-cpu-share)) |
+| `--expert-misses staged\|mapped` | GGUF host experts: a decode or verification call copies each routed expert its device cache lacks into device memory by the copy engine while the cached ones run, into a free cache slot or that of the coldest cached expert the call does not route ([the expert cache](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html#the-expert-cache)), else into staging (`staged`, the default); or its expert kernels read the missing experts across the bus (`mapped`) |
+| `--expert-dma-share F\|auto` | fraction of a call's missing host or disk experts that the GPU runs, `0..1`; the CPU computes the rest while the GPU runs the cached ones. `auto` (the default) gives each call of GGUF experts the split whose copies and CPU products end soonest by the times measured on earlier calls, and copies every miss of native experts. Calls of up to eight tokens (decode steps, one request's verification) give the CPU any missing expert, calls of 9 to 64 tokens over host experts (several requests' verifications, short prompt chunks) those with at most eight pairs; wider calls run every expert on the GPU. GGUF CPU products are the GPU's bit for bit ([the CPU share](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html#the-cpu-share)) |
 | `--expert-tail-skip N` | GGUF host experts with staged misses: a decode or verification call leaves out each routed expert its device cache lacks when every token of the call ranks it past place `N` (`1..9`) of its top ten, instead of copying it; the remaining experts keep their router weights (no renormalization). Lossy, off by default; prefill always runs every routed expert. On an RTX 3090 with Q2_0 and four short chat prompts, `7` decoded 9.0-17.6% and `6` 11.9-24.4% faster, copying 22-43% and 29-52% fewer expert bytes; perplexity over 5,115 tokens scored one token per call went from 4.667 to 4.710 with `7` and 4.688 with `6`, an order opposite to how much each leaves out, so that sample does not resolve the cost |
-| `--expert-route-bias B` | GGUF host experts with staged misses: `0..1` added to the softmax probability of each expert the GPU holds when a decode or verification call picks a text layer's ten experts, which keep the weights of their unbiased probabilities. Lossy, off by default; prompts and the MTP block route as trained; also Edge0 ([route bias](https://iamwavecut.github.io/ninfer-all/docs/options.html#route-bias-toward-held-experts)) |
-| `--expert-prefill-buffers 1\|2` | GGUF host experts: device buffers a wide prefill call copies its layer's uncached experts into; `2` alternates two, so the next layer's copies run while this layer's experts do, when half the free memory holds both. When half the free memory holds not even one, prompt chunks and verifications copy their missing experts through the staging in rounds instead. Default: `2` with the automatic cache, where both buffers hold cache slots between prompts, else `1`; the cache can borrow space in the buffers up to its limit. On an RTX 4090 with IQ3_S host experts the second buffer prefilled a 31,865-token prompt at 3,430 instead of 2,683 tokens/s and decoded within 2.4% of the one-buffer speed (one run each); on an RTX 3090 with Q2_0, before the buffers became cache slots, 8.5-10.5% faster at 5,462 tokens and 1.9-2.3% at 31,860 |
+| `--expert-route-bias B` | GGUF host or disk experts with staged misses: `0..1` added to the softmax probability of each expert the GPU holds when a decode or verification call picks a text layer's ten experts, which keep the weights of their unbiased probabilities. Lossy, off by default; prompts and the MTP block route as trained; also Edge0 ([route bias](https://iamwavecut.github.io/ninfer-all/docs/options.html#route-bias-toward-held-experts)) |
+| `--expert-prefill-buffers 1\|2` | GGUF host experts: device buffers a wide prefill call copies its layer's uncached experts into; `2` alternates two, so the next layer's copies run while this layer's experts do, when half the free memory holds both. When half the free memory holds not even one, long prompts [borrow it from unused context memory](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html#a-prefill-buffer-from-unused-context-memory), and where that is used up too, prompt chunks copy their missing experts through the staging in rounds, as verifications do. Default: `2` with the automatic cache, where both buffers hold cache slots between prompts, else `1`; the cache can borrow space in the buffers up to its limit. On an RTX 4090 with IQ3_S host experts the second buffer prefilled a 31,865-token prompt at 3,430 instead of 2,683 tokens/s and decoded within 2.4% of the one-buffer speed (one run each); on an RTX 3090 with Q2_0, before the buffers became cache slots, 8.5-10.5% faster at 5,462 tokens and 1.9-2.3% at 31,860 |
 | `--iq1m-experts matrix\|vector` | GGUF IQ1_M experts of calls past eight tokens: ggml's integer matrix kernel once a call routes more than 16 rows to each expert on average for gate and up products and 6 for down products, the vector kernel below (default), or always the vector kernel in groups of eight columns; the two round the sums differently ([IQ1_M experts](https://iamwavecut.github.io/ninfer-all/docs/deepseek-execution.html#iq1_m-experts-in-prompt-chunks)) |
-| `--expert-cpu-threads N` | host experts with a CPU share: `1..256` CPU threads, the calling one included; default is one per physical core the process may use (its affinity mask, under a container CPU quota its share of them), and one usable CPU in eight stays with the threads that drive the GPU and serve requests ([the CPU share on one RTX 4090](https://iamwavecut.github.io/ninfer-all/docs/flash-performance.html#the-cpu-share-on-one-rtx-4090)). On Windows the process affinity mask in the calling group limits even an explicit count to one thread per allowed physical core. |
+| `--expert-cpu-threads N` | host or disk experts with a CPU share: `1..256` CPU threads, the calling one included; default is one per physical core the process may use, with one usable CPU in eight left to the threads that drive the GPU and serve requests; with disk experts at most the cores under [one L3 cache](https://iamwavecut.github.io/ninfer-all/docs/expert-disk-reads.html#the-cpu-threads-and-the-processors-caches); [a container's CPU quota](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html#cpu-threads-under-a-quota) limits the usable CPUs ([the CPU share on one RTX 4090](https://iamwavecut.github.io/ninfer-all/docs/flash-performance.html#the-cpu-share-on-one-rtx-4090)). On Windows the process affinity mask in the calling group limits even an explicit count to one thread per allowed physical core. |
 | `--expert-cache-adaptive` | replace cold cached native experts between calls; off by default because it changes the CPU/GPU arithmetic partition |
-| `--expert-profile PATH` | fill the expert cache at startup from counts recorded for the same artifact (`--expert-profile-out`); The default uses embedded v4 counts, then the built-in profile that matches the family and bank widths. Without the MTP block (no drafts, DFlash2, perplexity) the text layers' counts of a profile recorded with it |
+| `--expert-profile PATH` | fill the expert cache at startup from counts recorded for the same artifact, with or without a `--loop-adapter` overlay (`--expert-profile-out`). The default uses embedded v4 counts, then the built-in profile that matches the family and bank widths. Without the MTP block (no drafts, DFlash2, perplexity) the text layers' counts of a profile recorded with it |
 | `--expert-profile-out PATH` | record every layer's expert routes after requests, for a later `--expert-profile` |
 | `--expert-mirror DIR` | disk experts: copies of the artifact's files on a second drive; reads alternate between the drives by 1 MiB stripe of the file offset ([disk expert reads](https://iamwavecut.github.io/ninfer-all/docs/expert-disk-reads.html)) |
 | `--expert-direct auto\|on\|off` | disk experts on Linux: the NVMe drive writes the experts straight into device memory through NInfer's kernel modules; `auto` (default) when they are loaded and a self-test read passes, `on` fails startup otherwise ([disk expert reads](https://iamwavecut.github.io/ninfer-all/docs/expert-disk-reads.html)) |

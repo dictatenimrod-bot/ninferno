@@ -18,12 +18,14 @@
 #include "models/muse_glimmer/executor.h"
 #include "models/muse_glimmer/model.h"
 #include "models/qwen3_5/frontend/frontend.h"
+#include "runtime/engine/context_image_store.h"
 #include "runtime/engine/sequence_core.h"
 
 #include <cstdint>
 #include <filesystem>
 #include <memory>
 #include <string>
+#include <utility>
 
 namespace ninfer::runtime {
 
@@ -34,22 +36,37 @@ struct MuseGlimmerInstance {
     using Image                  = models::muse_glimmer::SequenceImage;
     using Piece                  = models::muse_glimmer::PromptPiece;
 
-    // A state image holds the drafter's lane when the drafter runs.
+    using ImageHeader = LoraImageHeader<Image>;
+
+    // A state image holds the drafter's lane when the drafter runs, and one part a rank of a
+    // divided model, whose KV heads its size does not tell.
     std::string draft_identity() const {
-        return executor && executor->draft_tokens() > 0 ? "-dflash2" : std::string();
+        std::string identity =
+            executor && executor->draft_tokens() > 0 ? "-dflash2" : std::string();
+        for (std::size_t rank = 0; model->ranks() > 1 && rank < model->ranks(); ++rank) {
+            const auto& share = model->share(rank);
+            identity += "-r" + std::to_string(share.kv_head_end - share.kv_head_begin);
+        }
+        return identity;
     }
 
-    std::uint64_t draft_bytes() const { return drafter_weight_bytes; }
+    // DFlash2 loads through the model binder. Its allocations already contribute
+    // to device_bytes(0), so there are no external drafter weights to add.
+    std::uint64_t draft_bytes() const { return 0; }
 
     std::unique_ptr<models::muse_glimmer::Model> model;
+    // Draft widths a lone request's adaptive rounds step over, first to last (none where last is
+    // below first).
+    std::pair<std::uint32_t, std::uint32_t> costly_drafts{1, 0};
     models::qwen3_5::Frontend frontend;
     std::unique_ptr<Executor> executor;
     std::uint32_t capacity             = 0;
     std::size_t free_after_weights     = 0;
     std::size_t free_after_startup     = 0;
-    std::uint64_t drafter_weight_bytes = 0;
     // No routed experts: no routing profile is ever written.
     std::filesystem::path record_profile;
+    std::vector<float> default_lora;
+    std::array<std::uint64_t, 2> default_lora_key{};
 };
 
 struct ConstructedMuseGlimmer {
@@ -59,6 +76,8 @@ struct ConstructedMuseGlimmer {
 };
 
 [[nodiscard]] bool is_muse_glimmer_artifact(const std::filesystem::path& path);
+// What `--embedding-residency auto` selects for that artifact (muse_glimmer::host_embedding_suits).
+[[nodiscard]] bool muse_glimmer_host_embedding(const std::filesystem::path& path);
 [[nodiscard]] ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& options,
                                                             DeviceContext& device);
 

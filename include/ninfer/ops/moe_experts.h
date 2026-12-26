@@ -77,10 +77,14 @@ void moe_experts_bf16(const Tensor& m, const Tensor& ids, const Tensor& weights,
 inline constexpr std::int32_t kGgufMoeVectorPairs = 8;
 inline constexpr std::int32_t kGgufMoeSplitTokens = 64;
 
+// Set in the base pointer of an expert of a GGUF_T3_2 table whose blocks are GGUF_P5_1: the two
+// formats of one bank run in one product, each expert decoded as its own.
+inline constexpr std::uintptr_t kGgufP51Expert = 1;
+
 struct GgufExpertTable {
     QType format               = QType::GGUF_Q8_0;
     const void* const* experts = nullptr; // device array of expert base pointers
-    std::int64_t row_bytes     = 0;
+    std::int64_t row_bytes     = 0;     // (GGUF_T3_2: of a T3_2 expert; P5_1 rows are whole blocks)
     bool aligned16             = false; // every expert's base pointer is 16-byte aligned
     // NVFP4 experts' matrix products may take NVFP4 activations (gguf::moe_matrix_fp4): the
     // engine's permission, withdrawn by --nvfp4-w4a16 and --nvfp4-w4a8-int.
@@ -111,6 +115,16 @@ struct GgufMoeWeights {
     // the engine's permission, given to device banks only and withdrawn by --nvfp4-w4a8-int.
     bool tensor_core = false;
     std::int32_t top = 0; // 1..16, zero uses the trained count for this geometry
+    // Agention's trellis experts: device FP32 +-1 [hidden] and [width], both or neither. The routed
+    // gate and up rows then multiply H(input_signs * m) and the down rows H(middle_signs * middle),
+    // each rounded to BF16, where H is the normalized Walsh-Hadamard transform of each 128
+    // consecutive values (ops/moe_experts/expert_rotation.h); the shared expert reads m as it is.
+    // The independent oracle rotates in FP64. No expert_scales. TernaryNet's experts: middle_signs
+    // alone, with blocks of 512. The caller has rotated m, which every expert reads as it is, and
+    // the shared expert's down rows read its rotated middle as the routed ones do.
+    const float* input_signs    = nullptr;
+    const float* middle_signs   = nullptr;
+    std::int32_t rotation_block = 128;
 };
 
 // `hidden` selects the geometry as GgufMoeWeights::hidden does, and `experts` is the most experts
@@ -118,7 +132,8 @@ struct GgufMoeWeights {
 [[nodiscard]] std::size_t moe_experts_gguf_workspace_bytes(std::int32_t hidden,
                                                            std::int32_t experts,
                                                            std::int32_t tokens,
-                                                           bool scaled = false, std::int32_t top = 0);
+                                                           bool scaled = false, std::int32_t top = 0,
+                                                           bool rotated = false);
 // A null `shared` leaves the shared expert out of the sum: its tables are not read (a loop
 // adapter's visit computes a shared expert with low-rank updates of its own, moe_experts_add_scaled).
 void moe_experts_gguf(const Tensor& m, const Tensor& ids, const Tensor& weights,
@@ -133,19 +148,26 @@ void moe_experts_gguf(const Tensor& m, const Tensor& ids, const Tensor& weights,
  * `banks`, and the shared expert when `shared` is given. add_products adds `*count` (at most
  * `max_count`) externally computed pair values, FP32 [count][hidden] with their pair indices in
  * `pairs`, weighted by `weights` and rounded per pair as the kernels round theirs; its arrays may be
- * mapped host memory. finish stores y. Adds that divide the experts (every pair of an expert in the
+ * mapped host memory. A caller that already holds what the rotated experts read (moe_experts_rotate
+ * of m) passes it as `rotated`, and begin allocates no second copy. finish stores y. Adds that divide the experts (every pair of an expert in the
  * same add) give exactly the single call's sum; external products carry their own arithmetic.
  */
 struct GgufMoeStage {
     std::int32_t tokens       = 0;
     std::int32_t hidden       = 0; // m's width and the routes a token, from begin
     std::int32_t top          = 0;
-    void* activation          = nullptr;
+    void* activation          = nullptr; // of m
+    // What the routed experts read: m and its activation, or its rotation's (input_signs).
+    const void* routed        = nullptr;
+    void* routed_activation   = nullptr;
     unsigned long long* fixed = nullptr;
 };
 
 [[nodiscard]] GgufMoeStage moe_experts_gguf_begin(const Tensor& m, WorkspaceArena& workspace,
-                                                  cudaStream_t stream, std::int32_t top = 0);
+                                                  cudaStream_t stream, std::int32_t top = 0,
+                                                  const float* input_signs    = nullptr,
+                                                  const Tensor* rotated       = nullptr,
+                                                  std::int32_t rotation_block = 128);
 void moe_experts_gguf_add(const GgufMoeStage& stage, const Tensor& m, const Tensor& ids,
                           const Tensor& weights, const Tensor* shared,
                           const GgufMoeWeights& banks, WorkspaceArena& workspace,
@@ -196,6 +218,7 @@ struct GgufMoeSide {
 struct GgufMoeDecode {
     std::int32_t tokens       = 0;
     std::int32_t hidden = 0, width = 0, top = 0; // the banks' geometry, from begin
+    void* routed              = nullptr; // BF16 [tokens][hidden]: m rotated (input_signs), or null
     void* middle              = nullptr; // BF16 [tokens * top][width]
     void* shared_middle       = nullptr; // BF16 [tokens][width]
     void* shared_q8           = nullptr; // shared middle codes and scales for Q8_0 down rows
@@ -218,7 +241,8 @@ struct GgufMoeDecode {
 [[nodiscard]] bool moe_experts_gguf_decode_supported(const GgufMoeWeights& banks,
                                                      std::int32_t tokens);
 [[nodiscard]] std::size_t moe_experts_gguf_decode_workspace_bytes(std::int32_t hidden,
-                                                                  std::int32_t tokens, std::int32_t top = 0);
+                                                                  std::int32_t tokens, std::int32_t top = 0,
+                                                                  bool rotated = false);
 [[nodiscard]] GgufMoeDecode
 moe_experts_gguf_decode_open(const Tensor& m, const GgufMoeWeights& banks,
                              WorkspaceArena& workspace, cudaStream_t stream,
@@ -239,6 +263,28 @@ void moe_experts_gguf_decode_finish(const GgufMoeDecode& state, const Tensor& id
                                     cudaStream_t stream);
 
 /**
+ * The decode form's sum for a call of 9 to kGgufMoeWideTokens tokens: y holds the bits that calls
+ * of up to eight tokens store. The pairs of the whole call are grouped by expert first, so an
+ * expert's rows are read once for each eight of its pairs; calls of eight tokens read them once a
+ * call. Pairs with a negative `ids` entry add nothing. It takes device-resident banks of at most
+ * 512 experts that the decode form supports in its integer form, without rotated experts, at most
+ * ten experts a token, and a device whose blocks hold the middles of at least 16 pairs
+ * (moe_experts_gguf_wide_supported). A side stream runs the shared expert as the decode form's
+ * does, a null `shared` runs none.
+ * moe_experts_gguf_workspace_bytes covers the form for calls of as many tokens.
+ */
+inline constexpr std::int32_t kGgufMoeWideTokens = 32;
+[[nodiscard]] bool moe_experts_gguf_wide_supported(const GgufMoeWeights& banks,
+                                                   std::int32_t tokens);
+[[nodiscard]] std::size_t moe_experts_gguf_wide_workspace_bytes(std::int32_t hidden,
+                                                                std::int32_t tokens,
+                                                                std::int32_t top = 0);
+void moe_experts_gguf_wide(const Tensor& m, const Tensor& ids, const Tensor& weights,
+                           const Tensor* shared, const GgufMoeWeights& banks,
+                           WorkspaceArena& workspace, Tensor& y, cudaStream_t stream,
+                           const GgufMoeSide* side = nullptr);
+
+/**
  * Expert parallelism over GGUF banks: one device's part of moe_experts_gguf's sum. The part runs
  * the routed pairs whose `ids` entry lies in [expert_begin, expert_end), through `banks`, whose
  * other routed entries are never read, and the shared expert when `shared` is given; `fixed` I64
@@ -255,7 +301,14 @@ void moe_experts_gguf_decode_finish(const GgufMoeDecode& state, const Tensor& id
 [[nodiscard]] std::size_t moe_experts_gguf_part_workspace_bytes(std::int32_t hidden,
                                                                 std::int32_t experts,
                                                                 std::int32_t tokens,
-                                                                bool scaled = false, std::int32_t top = 0);
+                                                                bool scaled = false, std::int32_t top = 0,
+                                                                bool rotated = false);
+/**
+ * out = H(signs * x) of each 128 consecutive values of BF16 [k, columns], rounded to BF16: what a
+ * routed expert of GgufMoeWeights::input_signs reads, for a caller that also computes experts itself.
+ */
+void moe_experts_rotate(const Tensor& x, const float* signs, std::int32_t block, Tensor& out,
+                        cudaStream_t stream);
 void moe_experts_gguf_part(const Tensor& m, const Tensor& ids, const Tensor& weights,
                            const Tensor* shared, const GgufMoeWeights& banks,
                            std::int32_t expert_begin, std::int32_t expert_end,
@@ -270,13 +323,15 @@ void moe_experts_gguf_combine(std::span<const Tensor> parts, Tensor& y, cudaStre
  * (device-resident shared banks past eight tokens). Allocations stay in the caller's workspace
  * scope until the sum is read. Given `side`, a call of up to eight tokens runs there and returns
  * side->join, recorded after its work, for the caller to wait on before it reads the sum; otherwise
- * it returns nullptr.
+ * it returns nullptr. A call of more than eight tokens may take `plane` FP32 [hidden, tokens] in
+ * place of `fixed`: e_shared(m) stays there without `shared`, for a sum that weights it.
  */
 [[nodiscard]] cudaEvent_t moe_experts_gguf_shared(const Tensor& m, const Tensor& shared,
                                                   const GgufMoeWeights& banks,
                                                   WorkspaceArena& workspace,
                                                   unsigned long long* fixed, cudaStream_t stream,
-                                                  const GgufMoeSide* side = nullptr);
+                                                  const GgufMoeSide* side = nullptr,
+                                                  float* plane            = nullptr);
 [[nodiscard]] std::size_t moe_experts_gguf_shared_workspace_bytes(std::int32_t tokens);
 
 /**
@@ -381,7 +436,9 @@ struct GgufLatentStage {
     std::int32_t tokens          = 0;
     std::int32_t top             = 0;
     std::int32_t pairs           = 0;    // routed pairs: tokens * top
-    unsigned long long* fixed    = nullptr; // [tokens][2560]
+    unsigned long long* fixed    = nullptr; // [tokens][2560]; null where U's rows join in one sum
+    const float* shared_plane    = nullptr; // [tokens][2560]: that sum's shared expert, unweighted
+    const float* shared_weights  = nullptr; // [tokens]
     unsigned long long* latent   = nullptr; // S [tokens * groups][width]
     float* encoded               = nullptr; // xl [tokens * groups][width]
     std::int32_t* sources        = nullptr; // [pairs]: the xl column of each pair, or -1

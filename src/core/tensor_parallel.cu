@@ -1189,12 +1189,13 @@ std::vector<std::uint64_t> rank_free_bytes(const DeviceContext& context) {
 
 namespace {
 
-// Whether two ranks' cards are one model: the same name, memory, multiprocessors and capability.
+// Whether two ranks' cards are one model: the same name, multiprocessors, capability and memory.
+// Cards of one model can report a few MiB more or less, versions of one name differ by gigabytes.
 bool same_card_model(const DeviceContext& context, std::size_t a, std::size_t b) {
     const cudaDeviceProp& x = context.rank(a).props;
     const cudaDeviceProp& y = context.rank(b).props;
-    return std::strncmp(x.name, y.name, sizeof(x.name)) == 0 &&
-           x.totalGlobalMem == y.totalGlobalMem &&
+    const auto [less, more] = std::minmax(x.totalGlobalMem, y.totalGlobalMem);
+    return std::strncmp(x.name, y.name, sizeof(x.name)) == 0 && more - less <= more / 100 &&
            x.multiProcessorCount == y.multiProcessorCount && x.major == y.major &&
            x.minor == y.minor;
 }
@@ -1227,13 +1228,13 @@ std::vector<double> measured_copy_bandwidth(const DeviceContext& context, bool f
         DeviceBinding bind(context.rank(rank).device);
         void* source      = nullptr;
         void* destination = nullptr;
-        cudaEvent_t start = nullptr;
-        cudaEvent_t stop  = nullptr;
+        std::array<cudaEvent_t, kTimedCopies + 1> stamps{};
         cudaStream_t stream = nullptr;
         const auto release = [&] {
             if (stream != nullptr) { (void)cudaStreamDestroy(stream); }
-            if (start != nullptr) { (void)cudaEventDestroy(start); }
-            if (stop != nullptr) { (void)cudaEventDestroy(stop); }
+            for (auto event : stamps) {
+                if (event != nullptr) { (void)cudaEventDestroy(event); }
+            }
             if (source != nullptr) {
                 (void)(from_host ? ninfer::free_host_memory(source)
                                  : ninfer::free_device_memory(source));
@@ -1249,21 +1250,30 @@ std::vector<double> measured_copy_bandwidth(const DeviceContext& context, bool f
             }
             check_allocation(cudaMalloc(&destination, kBytes), "bandwidth cudaMalloc");
             check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "bandwidth stream");
-            check(cudaEventCreate(&start), "bandwidth event");
-            check(cudaEventCreate(&stop), "bandwidth event");
+            const int intervals = from_host ? kTimedCopies : 1;
+            for (int i = 0; i <= intervals; ++i) {
+                check(cudaEventCreate(&stamps[i]), "bandwidth event");
+            }
             if (!from_host) { check(cudaMemsetAsync(source, 0, kBytes, stream), "bandwidth memset"); }
             check(cudaMemcpyAsync(destination, source, kBytes, kind, stream), "bandwidth warm-up");
-            check(cudaEventRecord(start, stream), "bandwidth record");
+            check(cudaEventRecord(stamps[0], stream), "bandwidth record");
             for (int copy = 0; copy < kTimedCopies; ++copy) {
                 check(cudaMemcpyAsync(destination, source, kBytes, kind, stream), "bandwidth copy");
+                if (from_host || copy + 1 == kTimedCopies) {
+                    check(cudaEventRecord(stamps[from_host ? copy + 1 : 1], stream),
+                          "bandwidth record");
+                }
             }
-            check(cudaEventRecord(stop, stream), "bandwidth record");
-            check(ninfer::wait_for_event(stop), "bandwidth synchronize");
-            float milliseconds = 0.0F;
-            check(cudaEventElapsedTime(&milliseconds, start, stop), "bandwidth elapsed");
-            // A device copy reads and writes every byte; a host copy crosses the bus once.
-            const double moved = (from_host ? 1.0 : 2.0) * static_cast<double>(kBytes) * kTimedCopies;
-            out[rank] = moved / (std::max(static_cast<double>(milliseconds), 1e-3) * 1e-3);
+            check(ninfer::wait_for_event(stamps[intervals]), "bandwidth synchronize");
+            // One slow host transfer should not move an entire layer's split. Time the same
+            // three transfers individually, with one wait. Keep the device-copy batch intact.
+            std::array<float, kTimedCopies> ms{};
+            for (int i = 0; i < intervals; ++i) {
+                check(cudaEventElapsedTime(&ms[i], stamps[i], stamps[i + 1]), "bandwidth elapsed");
+            }
+            if (from_host) { std::sort(ms.begin(), ms.end()); }
+            const double moved = static_cast<double>(kBytes) * (from_host ? 1 : 2 * kTimedCopies);
+            out[rank] = moved / (std::max(double(ms[intervals / 2]), 1e-3) * 1e-3);
         } catch (...) {
             release();
             throw;
@@ -1306,10 +1316,20 @@ std::vector<double> rank_host_copy_bandwidth(const DeviceContext& context) {
 
 std::size_t TensorParallelExchange::device_bytes(std::size_t slot_bytes, std::size_t ranks,
                                                  bool peer, TensorParallelTransport transport,
-                                                 bool rounded_partials) {
+                                                 TensorParallelPartials rounded_partials,
+                                                 bool stage_pieces) {
     const std::size_t values = slot_bytes / sizeof(float);
     std::size_t bytes        = kSlots * slot_bytes + 2 * sizeof(std::uint32_t);
-    if (rounded_partials) { bytes += kSlots * rounded_bytes(values); }
+    if (rounded_partials != TensorParallelPartials::Fp32) {
+        bytes += kSlots * rounded_bytes(values);
+    }
+    // A measured choice may keep a peer transport's buffers and copies from the host's as well.
+    if (stage_pieces && ranks > 1 &&
+        (!peer || transport == TensorParallelTransport::Host ||
+         transport == TensorParallelTransport::Auto)) {
+        bytes += (ranks - 1) *
+                 partial_bytes(rounded_partials, static_cast<std::int64_t>(values));
+    }
     if (peer && ranks > 1 &&
         (transport == TensorParallelTransport::Auto ||
          transport == TensorParallelTransport::PeerWrite)) {
@@ -1331,6 +1351,9 @@ std::size_t TensorParallelExchange::device_bytes() const noexcept {
     std::size_t bytes = kSlots * slot_bytes_ + 2 * sizeof(std::uint32_t);
     if (rank.rounded[0] != nullptr) {
         bytes += kSlots * rounded_bytes(slot_bytes_ / sizeof(float));
+    }
+    if (rank.staged != nullptr) {
+        bytes += (ranks_.size() - 1) * staged_bytes();
     }
     if (rank.inbox[0] != nullptr) {
         bytes += kSlots * (ranks_.size() - 1) * inbox_values_ * sizeof(float);
@@ -1399,8 +1422,11 @@ TensorParallelExchange::TensorParallelExchange(const DeviceContext& context,
                 }
             }
             check(cudaStreamCreateWithFlags(&rank.side, cudaStreamNonBlocking), "cudaStreamCreate");
+            check(cudaStreamCreateWithFlags(&rank.send, cudaStreamNonBlocking), "cudaStreamCreate");
             for (std::size_t piece = 0; piece < kPieces; ++piece) {
                 check(cudaEventCreateWithFlags(&rank.piece_ready[piece], cudaEventDisableTiming),
+                      "cudaEventCreate");
+                check(cudaEventCreateWithFlags(&rank.piece_sent[piece], cudaEventDisableTiming),
                       "cudaEventCreate");
                 check(cudaEventCreateWithFlags(&rank.piece_done[piece], cudaEventDisableTiming),
                       "cudaEventCreate");
@@ -1445,6 +1471,22 @@ TensorParallelExchange::TensorParallelExchange(const DeviceContext& context,
             }
             measure(transports);
         }
+        // Only a partial that waits in host memory whole is staged: a peer transport's lies on a
+        // device, and low-latency words and flags take a pass's small exchanges.
+        const auto& prompt = rounded_bands();
+        if (options.stage_pieces &&
+            std::any_of(prompt.begin(), prompt.end(), [](const TensorParallelBand& band) {
+                return band.route.transport == TensorParallelTransport::Host &&
+                       (band.route.form == TensorParallelForm::Whole ||
+                        band.route.form == TensorParallelForm::Scatter);
+            })) {
+            for (Rank& rank : ranks_) {
+                DeviceBinding bind(rank.device);
+                check_allocation(cudaMalloc(reinterpret_cast<void**>(&rank.staged),
+                                            (ranks_.size() - 1) * staged_bytes()),
+                                 "cudaMalloc");
+            }
+        }
     } catch (...) {
         release();
         throw;
@@ -1479,13 +1521,18 @@ void TensorParallelExchange::release() noexcept {
             rank.inbox[slot]       = nullptr;
         }
         for (std::size_t piece = 0; piece < kPieces; ++piece) {
-            for (cudaEvent_t* event : {&rank.piece_ready[piece], &rank.piece_done[piece]}) {
+            for (cudaEvent_t* event :
+                 {&rank.piece_ready[piece], &rank.piece_sent[piece], &rank.piece_done[piece]}) {
                 if (*event != nullptr) { (void)cudaEventDestroy(*event); }
                 *event = nullptr;
             }
         }
+        if (rank.staged != nullptr) { (void)ninfer::free_device_memory(rank.staged); }
+        rank.staged = nullptr;
         if (rank.side != nullptr) { (void)cudaStreamDestroy(rank.side); }
+        if (rank.send != nullptr) { (void)cudaStreamDestroy(rank.send); }
         rank.side = nullptr;
+        rank.send = nullptr;
         if (rank.host_words != nullptr) { (void)ninfer::free_host_memory(rank.host_words); }
         if (rank.peer_words != nullptr) { (void)ninfer::free_device_memory(rank.peer_words); }
         if (rank.epoch != nullptr) { (void)ninfer::free_device_memory(rank.epoch); }
@@ -2117,9 +2164,25 @@ cudaStream_t TensorParallelExchange::side_stream(std::size_t rank) const {
     return ranks_[rank].side;
 }
 
-cudaEvent_t TensorParallelExchange::piece_ready(std::size_t rank, std::size_t piece) const {
-    check_slot(rank, 0, 0);
-    return ranks_[rank].piece_ready.at(piece);
+void TensorParallelExchange::publish_piece(std::size_t rank, std::size_t slot, std::size_t bytes,
+                                           void* out, cudaStream_t stream, TensorParallelSum sum,
+                                           TensorParallelPiece piece,
+                                           TensorParallelPartials partials) {
+    check_piece(rank, slot, bytes, piece);
+    const Rank& self = ranks_[rank];
+    DeviceBinding bind(self.device);
+    const cudaEvent_t ready = self.piece_ready[piece.index];
+    const cudaEvent_t sent  = self.piece_sent[piece.index];
+    check(cudaEventRecord(ready, stream), "piece hand-over");
+    check(cudaStreamWaitEvent(self.send, ready, 0), "piece hand-over");
+    publish(rank, slot, bytes, out, self.send, sum, piece, partials);
+    // The rank's own reduce reads what the publish rounded.
+    check(cudaEventRecord(sent, self.send), "piece hand-over");
+    check(cudaStreamWaitEvent(self.side, sent, 0), "piece hand-over");
+}
+
+std::size_t TensorParallelExchange::staged_bytes() const noexcept {
+    return partial_bytes(rounded_, static_cast<std::int64_t>(slot_bytes_ / sizeof(float)));
 }
 
 cudaEvent_t TensorParallelExchange::piece_done(std::size_t rank, std::size_t piece) const {
@@ -2354,6 +2417,23 @@ void TensorParallelExchange::reduce_on(TensorParallelRoute route, std::size_t ra
     std::array<const unsigned char*, kMaxRanks> rounded_parts{};
     std::array<std::int64_t, kMaxRanks> firsts{};
     const std::size_t start = partial_bytes(partials, piece.offset);
+    // Rank r's partial of the piece as the host holds it, or the copy of the values this rank
+    // reduces that the side stream first brings to its device (`stage_pieces`).
+    const auto from_host = [&](std::size_t r) {
+        const unsigned char* host =
+            reinterpret_cast<const unsigned char*>(ranks_[r].host_slot[slot]) + start;
+        if (self.staged == nullptr || stream != self.side || partials != rounded_ ||
+            r >= contributors) {
+            return host;
+        }
+        unsigned char* staged   = self.staged + (r < rank ? r : r - 1) * staged_bytes() + start;
+        const std::size_t begin = partial_bytes(partials, range.begin);
+        check(cudaMemcpyAsync(staged + begin, host + begin,
+                              partial_bytes(partials, range.end) - begin, cudaMemcpyHostToDevice,
+                              stream),
+              "staging copy");
+        return static_cast<const unsigned char*>(staged);
+    };
     for (std::size_t r = 0; r < ranks_.size(); ++r) {
         if (rounded) {
             // The rank's own rounded partial on its device; the others' where the transport puts
@@ -2375,8 +2455,7 @@ void TensorParallelExchange::reduce_on(TensorParallelRoute route, std::size_t ra
                 firsts[r] = range.begin;
                 break;
             default:
-                rounded_parts[r] =
-                    reinterpret_cast<const unsigned char*>(ranks_[r].host_slot[slot]) + start;
+                rounded_parts[r] = from_host(r);
                 break;
             }
             continue;
@@ -2396,7 +2475,7 @@ void TensorParallelExchange::reduce_on(TensorParallelRoute route, std::size_t ra
             firsts[r] = range.begin;
             break;
         default:
-            parts[r] = ranks_[r].host_slot[slot] + piece.offset;
+            parts[r] = reinterpret_cast<const float*>(from_host(r));
             break;
         }
     }

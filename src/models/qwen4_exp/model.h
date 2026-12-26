@@ -85,11 +85,25 @@ inline constexpr std::string_view kLatentProfileFamily = "edge0";
 struct MoeWeights {
     WeightId router, shared_score;
     std::optional<WeightId> expert_scales;
+    // FP32 +-1 [hidden] and [moe_intermediate_size] (TextConfig::expert_rotation).
+    std::optional<WeightId> input_signs, middle_signs;
     // Edge0's latent experts: then each expert's gate and up are [640, width], its down [width, 640].
     std::optional<LatentWeights> latent;
     // One per expert; empty when the experts stay in the files, which `located` then describes.
     std::vector<WeightId> gate, up, down;
     std::vector<ExpertLocation> located_gate, located_up, located_down;
+
+    // Host or disk experts that live in device memory all the same: TernaryNet's experts whose gate
+    // and up are P5_1, which a T3_2 slot of the device cache cannot hold (753 of 10,240 in
+    // Qwen4-35B-A3B's 8.9 GB file). Each matrix is a piece of its own, apart from the bank that the
+    // moving experts' rows are read from.
+    // The downs of the experts that move mix both formats (P51Experts).
+    struct Fixed {
+        std::size_t expert = 0;
+        WeightId gate, up, down;
+    };
+
+    std::vector<Fixed> fixed;
     // The shared expert, or under tensor parallelism the rank's run of it (TensorShare).
     WeightId shared_gate, shared_up, shared_down;
 };
@@ -192,10 +206,14 @@ struct TensorShare {
 
 // The proposal head (the text component's `proposal`, --lm-head-draft): `rows` rows of the head,
 // those of the public tokens `token_ids` lists (the most frequent), which the MTP block's or the
-// DFlash2 drafter's drafts project through in place of the whole head.
+// DFlash2 drafter's drafts project through in place of the whole head. With `head_rows` the
+// stored proposal is the head's own rows byte for byte (models::proposal_reads_head): `head` is
+// then the text head itself, read through `token_ids` as an output-row gather, and the stored copy
+// is not loaded.
 struct ProposalWeights {
     WeightId head, token_ids;
     std::uint32_t rows = 0;
+    bool head_rows     = false;
 };
 
 // The MTP block (vLLM Qwen4ExpMultiTokenPredictor): the two input norms and projections, one
@@ -264,6 +282,10 @@ struct LoadOptions {
     // (its text component's indexed `proposal`) instead of the whole head; requires `mtp` or
     // `dflash2`.
     bool proposal = false;
+    // The proposal head is the text head's own rows (models::proposal_reads_head): the drafts read
+    // them from the head through an output-row gather, and the stored copy stays in the file.
+    // Requires `proposal`.
+    bool proposal_head_rows = false;
     // Loads the DFlash2 drafter the artifact carries (its `dflash2` component) onto the device of
     // the head, which it reads, as it reads the token embedding.
     bool dflash2 = false;
@@ -441,6 +463,11 @@ private:
 // streamed Vision tower).
 [[nodiscard]] std::uint64_t weight_bytes(const artifact::Reader& reader,
                                          const LoadOptions& options);
+
+// The stored bytes of the routed experts a load of `options` binds: the text layers' and, with the
+// MTP block, its own.
+[[nodiscard]] std::uint64_t routed_expert_bytes(const artifact::Reader& reader,
+                                                const LoadOptions& options);
 
 // A tensor split for ranks with `free_bytes` of device memory and `speed`: in proportion to speed,
 // except that a rank takes no more of the text layers' routed experts than it has room for once

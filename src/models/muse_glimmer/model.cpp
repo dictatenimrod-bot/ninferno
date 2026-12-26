@@ -6,6 +6,7 @@
 #include "core/tensor_split.h"
 #include "core/weight_view.h"
 #include "models/qwen3_5/frontend/tokenizer.h"
+#include "models/qwen3_5/load.h"
 #include "models/qwen3_5/load/bindings.h"
 #include "ops/common/device_tier.h"
 
@@ -250,13 +251,35 @@ Model::Model(TextConfig config, TextWeights weights, std::vector<BoundWeight> bo
 
 Model::~Model() = default;
 
+ScaledHadamard Model::scaled_basis(WeightId id, std::size_t rank) const {
+    if (!config_.scaled_hadamard_block) { return {}; }
+    const auto& scales = rank_weights(rank).scales;
+    const auto it      = scales.find(id.index);
+    if (it == scales.end()) { return {}; } // The drafter and vision matrices use their own basis.
+    const auto& ids    = it->second;
+    const auto& shape  = weight(id).view.shape;
+    const auto factors = [&](WeightId vector, std::uint64_t count) {
+        const Tensor t = weight_tensor(weight(vector).view, {std::int32_t(count)});
+        if (t.dtype != DType::FP32) {
+            throw std::invalid_argument("expected FP32 channel factors");
+        }
+        return static_cast<const float*>(t.data);
+    };
+    return {factors(ids.input, shape.at(1)),
+            ids.output ? factors(*ids.output, shape.at(0)) : nullptr,
+            int(config_.scaled_hadamard_block)};
+}
+
 ops::WeightInput Model::input(WeightId id) const {
     const auto& parameter = weight(id);
     if (parameter.uses.size() != 1) {
         throw std::invalid_argument(parameter.name + ": a weight input needs exactly one use");
     }
     const auto& use = parameter.uses.front();
-    return ops::WeightInput{parameter.view, use.policy, use.activation_input_divisor};
+    ops::WeightInput input{parameter.view, use.policy, use.activation_input_divisor};
+    const auto scaled = scaled_basis(id, parameter.rank);
+    if (scaled.input) { input.basis = scaled; }
+    return input;
 }
 
 bool is_muse_glimmer(const artifact::Reader& reader) {
@@ -273,6 +296,30 @@ bool has_dflash2(const artifact::Reader& reader) {
 
 bool has_ablation(const artifact::Reader& reader) {
     return is_muse_glimmer(reader) && component_is(reader, "ablation", "MuseGlimmerAblation");
+}
+
+bool has_gguf_text(const artifact::Reader& reader) {
+    return is_muse_glimmer(reader) && stored_as_gguf(reader, "text/layers/0/mlp/down");
+}
+
+bool has_packed_int4_text(const artifact::Reader& reader) {
+    const auto& bindings = reader.directory().bindings;
+    const auto down      = bindings.find("text/layers/0/mlp/down");
+    return is_muse_glimmer(reader) && down != bindings.end() && !down->second.parts.empty() &&
+           reader.geometry(down->second.parts.front().object).format ==
+               QType::FRACTIONAL_Q4_G256_MMA;
+}
+
+bool divides_head(std::size_t ranks, bool dflash2) noexcept {
+    return ranks > 1 && ranks <= (dflash2 ? 2 : 8);
+}
+
+bool host_embedding_suits(const artifact::Reader& reader) {
+    const auto& bindings = reader.directory().bindings;
+    const auto table     = bindings.find("text/token_embedding");
+    return is_muse_glimmer(reader) && table != bindings.end() && !table->second.parts.empty() &&
+           reader.geometry(table->second.parts.front().object).format == QType::BF16 &&
+           qwen3_5::host_embedding_suits(reader, models::LoadOptions{});
 }
 
 std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOptions& options,
@@ -300,8 +347,19 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     const std::uint64_t q = config.query_width(), kv = config.key_width();
     const std::uint64_t width = config.intermediate_size, rows = config.padded_vocab_size;
     TextWeights weights;
-    weights.token_embedding = b.parameter("text/token_embedding", {rows, h});
-    weights.output_head     = b.parameter("text/output_head", {rows, h}, {"text/final_hidden"});
+    weights.token_embedding =
+        b.parameter("text/token_embedding", {rows, h}, {}, {},
+                    options.host_embedding ? artifact::Residency::Mapped : artifact::Residency::Device);
+    std::optional<dflash2::Config> dflash2_config;
+    if (options.dflash2) {
+        dflash2_config =
+            parse_dflash2_config(reader.directory().component("dflash2").config, config);
+    }
+    std::optional<HeadPlan> head_plan;
+    if (options.divide_head && divides_head(ranks, options.dflash2)) {
+        head_plan = plan_head(b, config, dflash2_config ? &*dflash2_config : nullptr,
+                              options.tensor_split);
+    }
     weights.final_norm      = b.direct("text/final_norm", {h}, QType::FP32);
     std::vector<TensorShare> shares;
     std::vector<RankTextWeights> rank_text;
@@ -369,6 +427,13 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
         const std::uint64_t merged = vc.out_hidden_size, adapter = vc.projector_hidden_size;
         const std::string v = "vision/";
         VisionWeights& vw  = vision.emplace();
+        // Overlaid, a block's matrices reach the device as the tower comes to them (vision.h).
+        const auto residency = options.vision_overlay ? artifact::Residency::Pinned
+                                                      : artifact::Residency::Device;
+        const auto block = [&](const std::string& name, artifact::Shape shape,
+                               const std::string& input) {
+            return b.parameter(name, std::move(shape), {input}, {}, residency);
+        };
         const auto fp32    = [&](const std::string& name, std::uint64_t n) {
             return b.direct(name, {n}, QType::FP32);
         };
@@ -386,17 +451,17 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
             l.norm1_bias   = fp32(p + "norm1/bias", vh);
             l.norm2_weight = fp32(p + "norm2/weight", vh);
             l.norm2_bias   = fp32(p + "norm2/bias", vh);
-            l.query        = b.parameter(a + "query", {vh, vh}, {p + "attention_input"});
-            l.key          = b.parameter(a + "key", {vh, vh}, {p + "attention_input"});
-            l.value        = b.parameter(a + "value", {vh, vh}, {p + "attention_input"});
-            l.output       = b.parameter(a + "output", {vh, vh}, {a + "output_input"});
+            l.query        = block(a + "query", {vh, vh}, p + "attention_input");
+            l.key          = block(a + "key", {vh, vh}, p + "attention_input");
+            l.value        = block(a + "value", {vh, vh}, p + "attention_input");
+            l.output       = block(a + "output", {vh, vh}, a + "output_input");
             l.query_bias   = fp32(a + "query_bias", vh);
             l.key_bias     = fp32(a + "key_bias", vh);
             l.value_bias   = fp32(a + "value_bias", vh);
             l.output_bias  = fp32(a + "output_bias", vh);
-            l.fc1          = b.parameter(p + "mlp/fc1", {inner, vh}, {p + "mlp_input"});
+            l.fc1          = block(p + "mlp/fc1", {inner, vh}, p + "mlp_input");
             l.fc1_bias     = fp32(p + "mlp/fc1_bias", inner);
-            l.fc2          = b.parameter(p + "mlp/fc2", {vh, inner}, {p + "mlp_product"});
+            l.fc2          = block(p + "mlp/fc2", {vh, inner}, p + "mlp_product");
             l.fc2_bias     = fp32(p + "mlp/fc2_bias", vh);
             vw.layers.push_back(l);
         }
@@ -404,25 +469,20 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
         vw.adapter_fc2 = b.parameter(v + "adapter/fc2", {adapter, adapter}, {v + "adapter/hidden"});
         vw.projection  = b.parameter(v + "projection", {h, adapter}, {v + "adapter/output"});
     }
-    // The DFlash2 drafter: its projections NVFP4 as the release stores them, its norms,
+    // The DFlash2 drafter: its projections in the release format, its norms,
     // convolution bases and the selector's codebooks BF16.
-    std::optional<dflash2::Config> dflash2_config;
     struct DFlash2LayerIds {
         WeightId input_norm, post_attention_norm, query_norm, key_norm, attention_base, mlp_base;
-        WeightId query, key, value, output, gate, up, down, attention_projection, mlp_projection;
     };
     struct DFlash2Ids {
-        WeightId context_norm, final_norm, feature_projection, selector_projection, predecessor,
-            successor;
+        WeightId context_norm, final_norm, predecessor, successor;
         std::vector<DFlash2LayerIds> layers;
+        std::vector<DrafterProjections> projections; // of each rank that runs the drafter
     };
     std::optional<DFlash2Ids> dflash2_ids;
     if (options.dflash2) {
-        const dflash2::Config& fc = dflash2_config.emplace(
-            parse_dflash2_config(reader.directory().component("dflash2").config, config));
-        const std::uint64_t dq = fc.query_width(), dkv = fc.key_width();
-        const std::uint64_t inner = fc.intermediate_size, rank = fc.selector_rank;
-        const std::uint64_t coefficients = 4 * std::uint64_t(fc.conv_groups());
+        const dflash2::Config& fc = *dflash2_config;
+        const std::uint64_t rank  = fc.selector_rank;
         const auto bf16 = [&](const std::string& name, artifact::Shape shape) {
             return b.direct(name, std::move(shape), QType::BF16);
         };
@@ -430,17 +490,15 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
         const std::string n = "dflash2/";
         ids.context_norm = bf16(n + "context_norm", {h});
         ids.final_norm   = bf16(n + "final_norm", {h});
-        ids.feature_projection =
-            b.parameter(n + "feature_projection", {h, std::uint64_t(fc.taps()) * h},
-                        {n + "target_features"});
-        ids.selector_projection = b.parameter(n + "candidate_selector/hidden_projection",
-                                              {rank, h}, {n + "final_hidden"});
-        ids.predecessor =
-            bf16(n + "candidate_selector/predecessor_codebook", {fc.vocab_size, rank});
-        ids.successor = bf16(n + "candidate_selector/successor_codebook", {fc.vocab_size, rank});
+        // The selector reads a few codebook rows a round: they stay in mapped host memory.
+        const auto codebook = [&](const std::string& name) {
+            return b.direct(n + "candidate_selector/" + name, {fc.vocab_size, rank}, QType::BF16,
+                            artifact::Residency::Mapped);
+        };
+        ids.predecessor = codebook("predecessor_codebook");
+        ids.successor   = codebook("successor_codebook");
         for (std::uint32_t i = 0; i < fc.num_hidden_layers; ++i) {
-            const std::string p = n + "layers/" + std::to_string(i) + "/";
-            const std::string a = p + "attention/";
+            const std::string p = drafter_layer(i), a = p + "attention/";
             DFlash2LayerIds layer;
             layer.input_norm          = bf16(p + "input_norm", {h});
             layer.post_attention_norm = bf16(p + "post_attention_norm", {h});
@@ -448,18 +506,11 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
             layer.key_norm            = bf16(a + "key_norm", {fc.head_dim});
             layer.attention_base      = bf16(p + "attention_conv/base_kernel", {2, 2, h});
             layer.mlp_base            = bf16(p + "mlp_conv/base_kernel", {2, 2, h});
-            layer.query  = b.parameter(a + "query", {dq, h}, {p + "attention_input"});
-            layer.key    = b.parameter(a + "key", {dkv, h}, {p + "attention_input"});
-            layer.value  = b.parameter(a + "value", {dkv, h}, {p + "attention_input"});
-            layer.output = b.parameter(a + "output", {h, dq}, {a + "output_input"});
-            layer.gate   = b.parameter(p + "mlp/gate", {inner, h}, {p + "mlp_input"});
-            layer.up     = b.parameter(p + "mlp/up", {inner, h}, {p + "mlp_input"});
-            layer.down   = b.parameter(p + "mlp/down", {h, inner}, {p + "mlp_product"});
-            layer.attention_projection = b.parameter(
-                p + "attention_conv/kernel_projection", {coefficients, h}, {p + "attention_norm"});
-            layer.mlp_projection = b.parameter(p + "mlp_conv/kernel_projection",
-                                               {coefficients, h}, {p + "mlp_norm"});
             ids.layers.push_back(layer);
+        }
+        for (std::size_t r = 0; r < (head_plan ? ranks : 1); ++r) {
+            ids.projections.push_back(
+                bind_drafter_projections(b, fc, head_plan ? &*head_plan : nullptr, r));
         }
     }
     std::optional<AblationConfig> ablation_config;
@@ -492,6 +543,7 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     info.metadata_json   = reader.directory().metadata.dump();
     info.provenance_json = reader.directory().provenance.dump();
     info.artifact_id     = reader.artifact_id();
+    info.base_artifact_id = reader.base_artifact_id();
     // The stored NVFP4 A4 permissions hold only where the device runs the 120a code; elsewhere the
     // projections run their A16 routes, which decode the stored codes before the product. Muse has
     // no --ada-fp8 knob: it stores no A8 permission.
@@ -512,6 +564,7 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
                                                   std::move(info), std::move(backing)));
     model->vision_config_   = std::move(vision_config);
     model->vision_          = std::move(vision);
+    model->vision_overlay_  = model->vision_.has_value() && options.vision_overlay;
     model->ablation_config_ = std::move(ablation_config);
     model->ablation_        = std::move(ablation);
     model->tensor_parallel_ = options.tensor_parallel;
@@ -531,35 +584,65 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
         };
         const dflash2::Config& fc = *dflash2_config;
         const auto hh = std::int32_t(h), dd = std::int32_t(fc.head_dim);
-        const auto rank = std::int32_t(fc.selector_rank), vocab = std::int32_t(fc.vocab_size);
-        dflash2::Operands p;
-        p.context_norm         = tensor(dflash2_ids->context_norm, {hh});
-        p.final_norm           = tensor(dflash2_ids->final_norm, {hh});
-        p.feature_projection   = linear(dflash2_ids->feature_projection);
-        p.selector_projection  = linear(dflash2_ids->selector_projection);
-        p.predecessor_codebook = tensor(dflash2_ids->predecessor, {rank, vocab});
-        p.successor_codebook   = tensor(dflash2_ids->successor, {rank, vocab});
-        for (const auto& lw : dflash2_ids->layers) {
-            dflash2::LayerOperands l;
-            l.input_norm           = tensor(lw.input_norm, {hh});
-            l.post_attention_norm  = tensor(lw.post_attention_norm, {hh});
-            l.query_norm           = tensor(lw.query_norm, {dd});
-            l.key_norm             = tensor(lw.key_norm, {dd});
-            l.attention_base       = tensor(lw.attention_base, {hh, 2, 2});
-            l.mlp_base             = tensor(lw.mlp_base, {hh, 2, 2});
-            l.query                = linear(lw.query);
-            l.key                  = linear(lw.key);
-            l.value                = linear(lw.value);
-            l.output               = linear(lw.output);
-            l.gate                 = linear(lw.gate);
-            l.up                   = linear(lw.up);
-            l.down                 = linear(lw.down);
-            l.attention_projection = linear(lw.attention_projection);
-            l.mlp_projection       = linear(lw.mlp_projection);
-            p.layers.push_back(std::move(l));
+        const auto selector = std::int32_t(fc.selector_rank), vocab = std::int32_t(fc.vocab_size);
+        if (dflash2_ids->projections.size() > 1) { device.synchronize(); } // held() reads rank 0
+        for (std::size_t r = 0; r < dflash2_ids->projections.size(); ++r) {
+            const DrafterProjections& projections = dflash2_ids->projections[r];
+            // A rank past the first reads its own copy of the norms and the convolutions' bases,
+            // some of which are stored with more than two axes, which no device piece takes.
+            const auto held = [&](WeightId id, std::initializer_list<std::int32_t> extents) {
+                Tensor t = tensor(id, extents);
+                if (r == 0) { return t; }
+                std::vector<std::uint8_t> bytes(t.bytes());
+                {
+                    const RankBinding bind(device, 0);
+                    CUDA_CHECK(cudaMemcpy(bytes.data(), t.data, bytes.size(),
+                                          cudaMemcpyDeviceToHost));
+                }
+                const RankBinding bind(device, r);
+                DeviceBuffer& copy = model->drafter_copies_.emplace_back(bytes.size());
+                copy.copy_from_host(bytes.data(), bytes.size());
+                t.data = copy.p;
+                return t;
+            };
+            dflash2::Operands p;
+            p.context_norm         = held(dflash2_ids->context_norm, {hh});
+            p.final_norm           = held(dflash2_ids->final_norm, {hh});
+            p.feature_projection   = linear(projections.feature_projection);
+            p.selector_projection  = linear(projections.selector_projection);
+            p.predecessor_codebook = tensor(dflash2_ids->predecessor, {selector, vocab});
+            p.successor_codebook   = tensor(dflash2_ids->successor, {selector, vocab});
+            for (std::size_t i = 0; i < dflash2_ids->layers.size(); ++i) {
+                const DFlash2LayerIds& lw           = dflash2_ids->layers[i];
+                const DrafterProjections::Layer& pw = projections.layers[i];
+                dflash2::LayerOperands l;
+                l.input_norm           = held(lw.input_norm, {hh});
+                l.post_attention_norm  = held(lw.post_attention_norm, {hh});
+                l.query_norm           = held(lw.query_norm, {dd});
+                l.key_norm             = held(lw.key_norm, {dd});
+                l.attention_base       = held(lw.attention_base, {hh, 2, 2});
+                l.mlp_base             = held(lw.mlp_base, {hh, 2, 2});
+                l.query                = linear(pw.query);
+                l.key                  = linear(pw.key);
+                l.value                = linear(pw.value);
+                l.output               = linear(pw.output);
+                l.gate                 = linear(pw.gate);
+                l.up                   = linear(pw.up);
+                l.down                 = linear(pw.down);
+                l.attention_projection = linear(pw.attention_projection);
+                l.mlp_projection       = linear(pw.mlp_projection);
+                p.layers.push_back(std::move(l));
+            }
+            dflash2::Config own = fc;
+            if (head_plan) {
+                own.num_attention_heads /= 2;
+                own.num_key_value_heads /= 2;
+                own.intermediate_size = std::uint32_t(head_plan->drafter_run[r + 1] -
+                                                      head_plan->drafter_run[r]);
+            }
+            model->drafters_.push_back({std::move(own), std::move(p)});
         }
         model->dflash2_config_ = std::move(dflash2_config);
-        model->dflash2_        = std::move(p);
     }
     return model;
 }

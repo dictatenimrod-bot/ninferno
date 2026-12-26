@@ -71,7 +71,7 @@ wire response contains typed `output` Items.
 | `text.format` | `text`, `json_object`, or flat `json_schema`; see [structured output](https://iamwavecut.github.io/ninfer-all/docs/structured-output.html#structured-output) |
 | `tools` | direct function definitions or namespace groups containing function definitions; see below |
 | `tool_choice` | `auto`, `none`, a named function, `required` over a single callable tool, or function-only `allowed_tools` in either mode; a namespaced selection carries both `namespace` and `name` |
-| `parallel_tool_calls` | `true` by default; `false` is accepted only when no effective tool is callable |
+| `parallel_tool_calls` | `true` by default; `false` keeps the first tool call of the response and drops the rest |
 | `max_tool_calls` | non-negative integer accepted as a hosted-tool no-op; NInfer does not execute hosted tools |
 | `truncation` | omitted or `disabled`; overlong input fails instead of silently dropping Items |
 | `top_logprobs` | integer in `[0,20]`; a nonzero value also asks for [token log probabilities](https://iamwavecut.github.io/ninfer-all/docs/chat-completions.html#token-log-probabilities) |
@@ -99,16 +99,18 @@ String `input` is normalized to one user `message` with an `input_text` part. Ar
 | `refusal` | assistant-message replay part; its text enters assistant history |
 | `input_image` | user- or assistant-message part with a data-URI or ([`--media-urls`](https://iamwavecut.github.io/ninfer-all/docs/media.html#media-urls)) HTTP(S) `image_url`; `detail` `auto`, `high` or `low` (see [image detail](https://iamwavecut.github.io/ninfer-all/docs/server-drafting.html#image-detail)); requires server `--vision` |
 | `input_video` | NInfer extension with a data-URI or ([`--media-urls`](https://iamwavecut.github.io/ninfer-all/docs/media.html#media-urls)) HTTP(S) `video_url`; requires server `--vision` |
-| `reasoning` | raw replay Item with `reasoning_text` content (`content` itself may be omitted); summary/encrypted metadata may accompany raw text but cannot replace it |
+| `reasoning` | its `reasoning_text` enters the prompt, or else the `encrypted_content` this server wrote. An Item with neither, only a summary or another server's `encrypted_content`, fails with `reasoning_content_not_supported` by default. With `--lenient-assistant-history`, the server retains these fields as input metadata |
 | `function_call` | completed assistant call with optional `id` and namespace, plus required `call_id`, `name`, and JSON-object string `arguments`; `async` may only be `false` |
-| `function_call_output` | completed result with required `call_id` and optional matching name/namespace assertion; `output` may be a string or a non-empty array of `input_text`/`input_image` parts |
+| `function_call_output` | completed result with required `call_id` and optional matching name/namespace assertion; `output` may be a string or a non-empty array of `input_text`, `input_image` and `input_video` parts |
 
 Contiguous assistant-owned Items form one assistant history turn: `reasoning` and assistant
 message content, then `function_call`. Multiple message Items append their content parts, multiple
 reasoning Items join in order, before or after content (a response whose model reasoned after its
 content streams its reasoning that way), multiple calls retain declaration order, and a
-reasoning-only turn is retained. A user, system, developer, or `function_call_output` Item ends the
-group; content or reasoning after a call, which the turn would render before it, fails with
+reasoning-only turn is retained when it contains raw text. With `--lenient-assistant-history`,
+metadata alone creates no turn and adds no separators. A user, system, developer, or
+`function_call_output` Item ends the group. Content or reasoning after a call would render
+before the call, so the server rejects that order with
 `invalid_assistant_history` unless `--lenient-assistant-history` joins it. Results are validated by
 `call_id` and reordered to call declaration order before prompt rendering; unknown, duplicate, or
 unrepresentable partial result sets fail with `invalid_tool_history`. Canonical input Items retain
@@ -116,16 +118,17 @@ client order. Input Item IDs are preserved when supplied and generated otherwise
 fail.
 
 System and developer message Items retain their positions in the input array. Top-level
-`instructions` is represented as a leading developer turn for the current request; target-specific
-role lowering occurs only in the Qwen family frontend.
+`instructions` is represented as a leading developer turn for the current request. A template
+without the `developer` role gets developer turns as
+[system turns](https://iamwavecut.github.io/ninfer-all/docs/chat-completions.html#openai-chat-completions).
 
 An `input_text`, `input_image`, or tool-result part may carry
 `prompt_cache_breakpoint:{"mode":"explicit"}`. Up to four such values become shared stable-prefix
 boundaries; they affect reuse opportunities, not prompt identity or output semantics. String
 message status/phase metadata is accepted but has no Qwen prompt representation.
 
-`input_file`, `input_audio`, image `file_id`, reasoning metadata without raw reasoning text,
-partial tool Items, and other Item/content types are not supported. HTTP media URLs
+`input_file`, `input_audio`, image `file_id`, partial tool Items, and other Item/content types
+are unsupported. HTTP media URLs
 stored in a response chain are fetched again when that chain is continued; use data URIs when the
 historical media bytes must be immutable.
 
@@ -169,8 +172,8 @@ NInfer renders a function definition in the Qwen prompt, whichever protocol decl
 and without `strict`, which only selects the server's output contract, and parses model output
 into separate `function_call` output Items. Each output has a protocol Item `id` (`fc_...`) and a distinct
 `call_id` (`call_...`). The client executes the function and sends a `function_call_output` Item in
-a later request. Only functions in the current effective tool set can become structured calls;
-undeclared model output remains ordinary text. `allowed_tools` filters that set without changing
+a later request. A `function_call` Item of the history keeps any non-empty name, since the model may
+have written one that no tool declares; definitions and tool choices require `[A-Za-z0-9_-]`. `allowed_tools` filters that set without changing
 declaration order, while `tool_choice:"none"` disables structured tool output even when the history
 contains earlier calls. A function definition's `async` may be `false`; `async:true` fails with
 `async_tools_not_supported`, because the turn-based tool loop has no non-blocking call protocol.
@@ -195,7 +198,8 @@ call, with `forced_call_closed` set.
 A function's `strict:true` constrains its arguments to its schema on a server started with
 `--structured-output` and is refused without it, unless `--unconstrained-response-format` lets it
 run non-strict (see [Structured output](https://iamwavecut.github.io/ninfer-all/docs/structured-output.html#structured-output)). NInfer does not execute functions,
-so hosted tools, remote MCP tools, and custom free-form tools are rejected. Deferred
+so a hosted or remote MCP tool declaration is dropped (the model is never told of it), and
+custom free-form tools are rejected. Deferred
 loading, output schemas, and caller restrictions that exclude direct invocation are also rejected
 because their semantics cannot be honored.
 
@@ -209,9 +213,10 @@ A terminal wire response has `object: "response"`, one of `completed`, `incomple
 - an assistant `message` containing an `output_text` part;
 - one or more `function_call` Items.
 
-When `include:["reasoning.encrypted_content"]` is requested, reasoning Items also
-carries en `encrypted_content` equal to its raw `reasoning_text`. This field is **not**
-**encrypted** and provides no confidentiality.
+When the client requests `include:["reasoning.encrypted_content"]`, each reasoning Item also
+carries its raw `reasoning_text` in `encrypted_content`, after the mark `ninfer-reasoning-v1:`.
+This field contains **plaintext**. A client that returns an Item with this field alone, as Codex
+does, keeps the reasoning in the prompt, as one that returns `reasoning_text` in `content` does.
 
 Ordinary model/string stops produce `completed`. Output-token or context-capacity exhaustion
 produces `incomplete` with `incomplete_details.reason: "max_output_tokens"`. Errors accepted after
@@ -320,9 +325,10 @@ Resource behavior:
 | `POST /v1/responses/compact` | explicitly fails with `compaction_not_supported` |
 
 `store:false` Responses cannot be retrieved or used as `previous_response_id`. LRU eviction and
-explicit deletion also make an ID unavailable. A single Response larger than the configured store
-capacity fails with `response_store_capacity_exceeded` rather than silently pretending it was
-stored.
+explicit deletion also make an ID unavailable; reading a Response and continuing it keep it recent.
+A Response that is larger than the whole store with its context (`--response-store-max-mib`) is
+answered without being stored: its terminal object says `store: false`, and the server log names
+`response_store_capacity_exceeded`.
 
 ### Responses input token count
 
@@ -344,6 +350,6 @@ curl http://127.0.0.1:8080/v1/responses/input_tokens \
 
 Unsupported Create fields include Conversations, prompt templates, context management,
 `access_programs`, hosted moderation, `include` values other than
-`reasoning.encrypted_content`, background execution, compaction, files/audio, and
-OpenAI-hosted/MCP/custom tools. Except for the two explicitly documented placeholders,
+`reasoning.encrypted_content` and `message.output_text.logprobs`, background execution, compaction,
+files/audio, and custom tools. Except for the two explicitly documented placeholders,
 these are compatibility boundaries rather than silently accepted approximations.

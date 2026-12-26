@@ -44,8 +44,11 @@ struct AttentionWeights {
 struct MoeWeights {
     WeightId router, shared_gate, shared_up, shared_down;
     std::optional<WeightId> gate_up, down; // without expert parallelism
+    // Set where the gate and up rows lie in two banks; gate_up is then the gate rows' bank.
+    std::optional<WeightId> up;
+    std::optional<WeightId> expert_scales; // [E][3] FP32: an expert's gate, up and down factors
     // Expert parallelism: each rank's rows of the two banks (its experts), by rank.
-    std::vector<WeightId> gate_up_shares, down_shares;
+    std::vector<WeightId> gate_up_shares, up_shares, down_shares;
 };
 
 struct LayerWeights {
@@ -171,6 +174,7 @@ private:
 [[nodiscard]] std::vector<double> default_expert_split(const artifact::Reader& reader,
                                                        std::span<const std::uint64_t> free_bytes,
                                                        std::span<const double> speed,
-                                                       const std::filesystem::path& dspine = {});
+                                                       const std::filesystem::path& dspine  = {},
+                                                       std::optional<std::uint64_t> reserve = {});
 
 } // namespace ninfer::models::flint

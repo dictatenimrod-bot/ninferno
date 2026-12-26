@@ -305,16 +305,18 @@ def test_text_scalar_mapping_retains_native_precision(monkeypatch):
 
     class Source:
         tensors = shapes
+        kv = {}
 
         def read_direct(self, name):
             value = -1.123456 if name.endswith("ssm_a") else 1.0009765625 if "ple_conv1d" in name else 1.123456
             return np.full(shapes[name][0], value, dtype=np.float32)
 
-    def matrix(src, name, shape, *args):
+    def matrix(src, name, shape, *args, **_):
         return LogicalSource(shape, name, lambda a, b: torch.zeros(b - a)), False
 
     monkeypatch.setattr(q, "matrix_source", matrix)
-    monkeypatch.setattr(q, "hc_matrix_source", lambda src, name, shape: matrix(src, name, shape)[0])
+    monkeypatch.setattr(q, "hc_matrix_source",
+                        lambda src, name, shape, **_: matrix(src, name, shape)[0])
     fixture = Path(__file__).resolve().parents[1] / "fixtures" / "qwen4_exp" / "config.json"
     config = qwen4_exp.text_config(json.loads(fixture.read_text())) | {
         "num_hidden_layers": 2, "num_experts": 10,
@@ -371,8 +373,9 @@ def test_kind1_dense_reads_effective_high_words():
 
 @pytest.mark.parametrize("type_id,dtype", [(30, torch.bfloat16), (1, torch.float16), (0, torch.float32)])
 def test_direct_matrix_rows_are_lazy_and_preserve_gathers(type_id, dtype):
+    from tools.convert import gguf_blocks
     from tools.convert.sources.gguf import TensorInfo
-    values = (torch.arange(12 * 32).reshape(12, 32).float() / 64).to(dtype)
+    values = (torch.arange(12 * 32).reshape(12, 32).float() / 64).to(torch.bfloat16).to(dtype)
     raw = values.view(torch.uint8).numpy().reshape(-1)
     reads = []
 
@@ -385,7 +388,7 @@ def test_direct_matrix_rows_are_lazy_and_preserve_gathers(type_id, dtype):
                              tensor_bytes=tensor_bytes)
     indices = np.array([7, 2, 2, 8, 1])
     columns = np.roll(np.arange(32), 5)
-    logical = basalt.q._bf16_rows(source, "matrix", (5, 32), lambda a, b: indices[a:b], columns)
+    logical = gguf_blocks.bf16_source(source, "matrix", (5, 32), lambda a, b: indices[a:b], columns)
     assert not reads
     expected = values[indices].to(torch.bfloat16)[:, np.argsort(columns)].reshape(-1)
     assert torch.equal(logical.values(35, 95), expected[35:95])
@@ -457,7 +460,7 @@ def test_full_shape_recipe_prepares_all_components_lazily(tmp_path, monkeypatch,
         expert_rows=lambda expert, role: broadcast(
             (2560, 640 // 64 * 18) if role == "down" else (640, 2560 // 64 * 18), np.uint8))
     monkeypatch.setattr(basalt, "mtp_pack", lambda _: mtp)
-    monkeypatch.setattr(basalt.q, "table_digest", lambda _: "fixture")
+    monkeypatch.setattr(basalt.q, "table_digest", lambda *_: "fixture")
     original_source = Model.source
 
     def vision_source(self, name, store, format=None):

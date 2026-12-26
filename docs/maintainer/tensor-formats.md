@@ -8,7 +8,7 @@ separately.
 
 ## 1. Registered formats
 
-NInfer's closed registry has the following persistent numeric formats in six categories.
+NInfer's closed registry has the following persistent numeric formats in these categories.
 
 Direct scalar formats preserve one logical scalar word per tensor element:
 
@@ -19,6 +19,7 @@ Direct scalar formats preserve one logical scalar word per tensor element:
 | `int32` | direct signed integer | 32 | 32-bit two's-complement integer |
 | `fp16` | direct floating point | 16 | IEEE-754 binary16 |
 | `uint16` | direct unsigned integer | 16 | 16-bit unsigned word |
+| `int8` | direct signed integer | 8 | 8-bit two's-complement integer |
 
 Coded BF16 formats hold the same BF16 words in 12 bits each, in blocks along K ([3.7](#37-coded-bf16)):
 
@@ -26,6 +27,7 @@ Coded BF16 formats hold the same BF16 words in 12 bits each, in blocks along K (
 |---|---:|---:|
 | `bf16_c12_g256` | 256 | 12.5 |
 | `bf16_c12_g320` | 320 | 12.4 |
+| `fractional_q4_g256`, `fractional_q4_g256_mma` | 256 | 4.125 |
 
 Grouped quantized-weight formats preserve signed codes plus one scale per logical group:
 
@@ -57,6 +59,31 @@ The group-scaled floating-point weight format is OCP MXFP8:
 |---|---|---:|---|---:|
 | `mxfp8` | E4M3FN, 8 bits/weight | 32 | one E8M0 exponent byte/group | 8.25 |
 
+The trellis formats hold OrbitQuant's STQ weights ([3.9](#39-stq-trellis-tiles)):
+
+| Canonical name | Code | Row scale | Stored bits/weight |
+|---|---|---|---:|
+| `stq1_5_row_bf16` | 16 × 16 tiles, 1.5 bits/weight | one BF16 norm per row | 1.5 |
+| `stq1_75_row_bf16` | 16 × 16 tiles, 1.75 bits/weight | one BF16 norm per row | 1.75 |
+| `stq2_row_bf16` | 16 × 16 tiles, 2 bits/weight | one BF16 norm per row | 2 |
+| `stq2_5_row_bf16` | 16 × 16 tiles, 2.5 bits/weight | one BF16 norm per row | 2.5 |
+| `stq3_row_bf16` | 16 × 16 tiles, 3 bits/weight | one BF16 norm per row | 3 |
+| `stq4_row_bf16` | 16 × 16 tiles, 4 bits/weight | one BF16 norm per row | 4 |
+
+The code-row formats hold the weights of [Neutrino-2](https://iamwavecut.github.io/ninfer-all/docs/neutrino2.html)
+([3.10](#310-trellis-and-centroid-rows)):
+
+| Canonical name | Code | Scale | Stored bits/weight |
+|---|---|---|---:|
+| `tcq1_row_fp16` | trellis of 576 columns, 4 bits a step of four weights | one binary16 scale per row | 1 |
+| `tcq1_25_row_fp16` | 5 bits a step | one binary16 scale per row | 1.25 |
+| `tcq1_5_row_fp16` | 6 bits a step | one binary16 scale per row | 1.5 |
+| `tcq1_75_row_fp16` | 7 bits a step | one binary16 scale per row | 1.75 |
+| `tcq2_row_fp16` | 8 bits a step | one binary16 scale per row | 2 |
+| `nf3_g128_fp16` | 3-bit normal-distribution centroid | one binary16 scale per 128 columns | 3.125 |
+| `nf4_g128_fp16` | 4-bit normal-distribution centroid | one binary16 scale per 128 columns | 4.125 |
+| `nf5_g64_fp16` | 5-bit normal-distribution centroid | one binary16 scale per 64 columns | 5.25 |
+
 GGUF block formats keep ggml's quantized blocks byte for byte, so a GGUF tensor imports without
 decoding or requantizing (`gguf_ptq1_0` is PrismML's ternary block: five base-3 digits a byte, one
 binary16 scale per 128 values, [ggml-org/llama.cpp#29672](https://github.com/ggml-org/llama.cpp/pull/29672)):
@@ -65,7 +92,10 @@ binary16 scale per 128 values, [ggml-org/llama.cpp#29672](https://github.com/ggm
 |---|---:|---:|---:|---:|
 | `gguf_q8_0` | 8 | 32 | 34 | 8.50 |
 | `gguf_q4_0` | 2 | 32 | 18 | 4.50 |
+| `gguf_q4_1` | 3 | 32 | 20 | 5.00 |
 | `gguf_q5_0` | 6 | 32 | 22 | 5.50 |
+| `gguf_q5_1` | 7 | 32 | 24 | 6.00 |
+| `gguf_q1_0` | 41 | 128 | 18 | 1.125 |
 | `gguf_q2_0` | 42 | 64 | 18 | 2.25 |
 | `gguf_q2_k` | 10 | 256 | 84 | 2.625 |
 | `gguf_q3_k` | 11 | 256 | 110 | 3.4375 |
@@ -84,6 +114,35 @@ binary16 scale per 128 values, [ggml-org/llama.cpp#29672](https://github.com/ggm
 | `gguf_mxfp4` | 39 | 32 | 17 | 4.25 |
 | `gguf_nvfp4` | 40 | 64 | 36 | 4.50 |
 | `gguf_ptq1_0` | 143 | 128 | 28 | 1.75 |
+| `gguf_tq1_g` | 144 (Muse Glimmer) | 256 | 58 | 1.8125 |
+| `gguf_tq2_t` | 144 | 128 | 34 | 2.125 |
+| `gguf_tqk6` | 145 | 128 | 26 | 1.625 |
+| `gguf_tqk7` | 146 | 128 | 30 | 1.875 |
+| `gguf_tqp5` | 147 | 128 | 42 | 2.625 |
+| `gguf_tqp6` | 148 | 128 | 50 | 3.125 |
+| `gguf_tqp7` | 149 | 128 | 58 | 3.625 |
+| `gguf_t3_2` | 67 (TernaryNet) | 512 | 108 | 1.6875 |
+| `gguf_p5_1` | 64 (TernaryNet) | 128 | 40 | 2.5 |
+
+`gguf_q1_0` values are the scale or its negative; `gguf_q4_1` and `gguf_q5_1` values are an unsigned
+code times the first binary16 word plus the second.
+
+`gguf_t3_2` and `gguf_p5_1` are the routed-expert blocks of
+[TernaryNet's llama.cpp](https://github.com/TernaryNet/llama.cpp) (branch `qwen4`). A `gguf_t3_2` block
+holds 512 values of -1, 0 and 1 in four groups of 128: four bytes that pick each group's FP32 scale from a
+fixed grid of 256, 4 x 2 bytes of four base-3 digits and 4 x 24 bytes of five. A `gguf_p5_1` block holds
+128 values from -2 to 2 in 38 bytes, then their binary16 scale. Digit `t` of a byte `q` is
+`((q * 3^t mod 256) * 3) >> 8`; `lane_trits` and `dequantize_p5_1` (`tools/convert`) give the order of the
+digits. The engine marks a `gguf_p5_1` expert in bit 0 of its pointer (`kGgufP51Expert`), and the
+`gguf_t3_2` kernels compute both types.
+
+The six `gguf_tq*` types from 144 to 149 are the trellis blocks of [Agention's llama.cpp](https://gitlab.com/agentionai-group/llama.cpp),
+stored for routed experts only: a binary16 scale `d`, then a circular bit stream of 32 steps of four
+values (`tq2_t`, `tqk6`, `tqk7`) or 64 of two. A step's state is 15 bits of the stream, its own and
+those of the steps before it; the high bits of the state times `0x9e3779b1` pick one of 2,048 points,
+two values each, and the next bits the step's second point. A value is `d` times an int8 coordinate
+times `3.984375 / 127`: Agention's CUDA kernels multiply by the same int8 codebook, which is its
+binary16 codebook rounded to one scale (relative RMS difference 0.0085).
 
 Each name fixes a code and scale contract. The format registry is implemented in
 [`tools/artifact/formats.py`](../../tools/artifact/formats.py) and
@@ -166,10 +225,12 @@ among other things:
 
 One format may have more than one deliberately supported layout, but every layout must decode to
 exactly the same direct words or logical codes and scales. The currently registered layouts are
-`contiguous_le_v1` for direct words, `row_split_k128_v1` for grouped signed-integer formats, and
-`block_scale_k16_m128x4_v1` for `nvfp4`, and `row_scale_v1` for
-`fp8_e4m3fn_row_bf16`. Their byte order, plane packing, padding, swizzle, divisor placement, and
-alignment rules belong to the layout registry, not to these nine numeric formats.
+`contiguous_le_v1` for direct words, `row_split_k128_v1` for grouped integer formats and `mxfp8`,
+`block_scale_k16_m128x4_v1` for `nvfp4`, `row_scale_v1` for `fp8_e4m3fn_row_bf16`,
+`row_interleaved_v1` for `fp8_e4m3fn_row_fp16`, `gguf_blocks_v1` for the `gguf_*` formats,
+`row_blocks_v1` for `bf16_c12_*` and `fractional_q4_*`, and `column_tiles_m64_v1` for `gguf_mxfp4`.
+Their byte order, plane packing, padding, swizzle, divisor placement, and
+alignment rules belong to the layout registry, not to these numeric formats.
 
 ### 2.7 Compute profile and kernel support
 
@@ -262,6 +323,11 @@ exactly. The STQ drafter of DeepSeek-V4.1 stores its sign vectors in it.
 sentinel. It carries words whose meaning belongs to the consuming tensor role: the trellis words of
 an STQ matrix (DeepSeek-V4.1's STQ drafter), which no numeric conversion may produce or change;
 the converter takes them only from unsigned 16-bit source words.
+
+#### `int8`
+
+`int8` is an 8-bit two's-complement integer in `[-128, 127]` with no scale. It carries the signs of an
+RPBH rotation and the codes of its activation levels ([3.9](#39-stq-trellis-tiles)).
 
 #### Common direct-format rules
 
@@ -408,7 +474,15 @@ the grids of the i-quants (`iq2xxs_grid`, `iq3s_grid`, ...), their sign encoding
 `IQ1S_DELTA`/`IQ1M_DELTA` offsets are ggml's, unchanged. A row gather or a consecutive row slice
 copies whole rows; nothing in a block is renormalized.
 
-The format fixes the stored weight, not the arithmetic of a product. NInfer's products quantize the
+For `gguf_tq1_g`, type 144 in a `muse-glimmer` GGUF, the first 52 bytes use the TQ1_0 trit
+order. Bytes 52–55 pack sixteen 2-bit gain indices, low pair first. Bytes 56 and 57 are
+the log scales of the two halves. For trit `t` at index `i`, the value is
+`(t - 1) × gain[i / 16] × 2^((scale[i / 128] - 128) / 24)` with integer array indices.
+The gain table is 0.62, 0.86, 1.12, 1.48. The artifact records the format by name.
+Trellis expert banks use a different block with the same GGUF number.
+
+[Scaled Hadamard projections](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#scaled-hadamard-projections)
+use FP32 for the transformed activation and the product. Ordinary GGUF products quantize the
 activation to ggml's `q8_1` numbers (one binary16 scale and one sum per 32 values) as llama.cpp
 does, and accumulate in FP32 (see `src/ops/linear/gguf/`).
 
@@ -431,6 +505,87 @@ matrices 4% need an exception and none more than six; one matrix of Qwen3.8-Flas
 with ten. [Storage layouts](https://iamwavecut.github.io/ninfer-all/docs/maintainer/storage-layouts.html#7-row_blocks_v1)
 gives the bytes; [`coded_bf16.py`](../../tools/convert/coded_bf16.py) writes and reads them, and the
 consumer is the hyper-connection Op.
+
+### 3.8 Fractional Q4
+
+`fractional_q4_g256` and `fractional_q4_g256_mma` represent 256 BF16 weights per group and differ
+only in the order of a group's code bytes. For each unsigned 4-bit code `q`,
+add the group's FP16 offset in FP32, multiply the sum by the FP16 scale in FP32, then round
+once to BF16, nearest with ties to even. The offset can be fractional. Preserve the two finite
+FP16 words and every code on import. With INT8 activations (`--int4-w4a8`) a group's product is
+`scale * (sum(q a) + offset * sum(a)) * s`, both sums exact in INT32, for a token's activations
+`a = clamp(rtne(x / s), -127, 127)` and scale `s = fp16(max(max|x| / 127, 2^-24))`. The placement is
+[`row_blocks_v1`](https://iamwavecut.github.io/ninfer-all/docs/maintainer/storage-layouts.html#7-row_blocks_v1).
+
+### 3.9 STQ trellis tiles
+
+The `stq*_row_bf16` formats are the weights of an
+[OrbitQuant](https://github.com/iamwavecut/OrbitQuant) package at 1.5, 1.75, 2, 2.5, 3 and 4 bits. Dense
+matrices take 2, 3 and 4 bits; the other three widths have products as routed experts only, where the
+experts of one layer may differ in width. Both dimensions of `[N,K]` are multiples of 16. A tile of 16 rows and 16 columns is one circular bit stream; a window of
+15 or 16 bits hashes to a value `v[n,k]` of unit variance, as `orbitquant/stq_format.h` of the
+`orbitquant_stq` library defines it. Each row has a finite BF16 norm `r[n]`, and
+
+```text
+w_hat[n,k] = r[n] / sqrt(K) * v[n,k]
+```
+
+These are weights in a rotated basis. The product with an input row `x` is `w_hat * R(x)`, where `R`
+is one or two RPBH rounds. A round takes column `i` from input `permutation[i]`, multiplies it by
+`signs[i]` and applies the normalized Sylvester Walsh-Hadamard transform to each block of `block`
+columns. Two rounds have a BF16 row between them where the input is BF16, as in OrbitQuant.
+
+The rotated row is quantized to INT8, and the format fixes that arithmetic, as `gguf_*` does:
+
+- without a codebook, `a[k] = clamp(rtne(x[k] / s), -127, 127)` with `s = max|x| / 127` over the row;
+- with a codebook of 4 to 64 levels, `a[k]` is the code of the level whose cell holds
+  `x[k] / (norm(x) + eps)`, and the row's scale is `norm(x) * code_scale`.
+
+The integer sum over `K` is exact. The rotation and the codebook are
+[auxiliaries of the Use](https://iamwavecut.github.io/ninfer-all/docs/maintainer/artifact-container.html), so matrices
+over one width share them. The rotation mixes all `K` columns: a matrix can be divided by rows, not
+by columns. The only layout is
+[`trellis_tiles_m16_v1`](https://iamwavecut.github.io/ninfer-all/docs/maintainer/storage-layouts.html#52-trellis_tiles_m16_v1).
+The converter copies tiles and norms and does not encode them.
+
+### 3.10 Trellis and centroid rows
+
+These formats hold the matrices of Fermion Research's Neutrino-2 as its release stores them. Every
+row stands alone, so a matrix can be divided by rows; its columns are mixed by the rotation below.
+
+A `tcq*_row_fp16` row is a chain of trellises of 576 columns each: 144 steps of four weights, `R` bits
+a step (4 to 8). The bits are one circular stream, the first in the highest bit of the first byte. The
+window `x` of step `t` is the 16 bits that end with bit `R (t + 1) - 1`; the windows of the first steps
+begin in the trellis's last bits. It selects four codes of an INT8 table `T` `[1024,4]`, which the
+artifact holds as a tensor of its own:
+
+```text
+x ^= x >> 8;  x = 34997 x mod 2^16;  x ^= x >> 7;  x = 56109 x mod 2^16;  x ^= x >> 9
+code[j]  = T[x mod 1024][(j + floor(x / 2^14)) mod 4] * (bit 10 + j of x ? -1 : 1),  j = 0..3
+w_hat[n, 4 t + j] = scale[n] * code[j] / 36
+```
+
+An `nf3`, `nf4` or `nf5` code of `B` bits, the first code of a row in the lowest bits of its first byte,
+names one of `2^B` centroids of a normal distribution, ascending (`nf_decode.cuh` lists them):
+
+```text
+w_hat[n,k] = scale[n, floor(k / G)] * centroid_B[code[n,k]]
+```
+
+All of these are weights in a rotated basis: the product with an input row `x` is `w_hat * R x`, with
+
+```text
+R x = M (H_B / sqrt(B)) (s * x)
+```
+
+where `s` are `K` signs, `H_B` is the Walsh-Hadamard matrix over each block of `B` columns, and `M` is
+an orthogonal matrix that mixes the values at one place of the `K / B` blocks. The artifact stores `s`
+and `M` as FP32 tensors. The kernels take 9 blocks of 128 or 256 columns and 3 blocks of 1,024.
+
+The product over trellis rows is defined on integers: `R x` is scaled by `16256 / max|R x|` and rounded
+to 15 bits, and the sum with the INT8 codes is exact. The product over centroid rows is in FP32. The
+only layout is [`code_rows_v1`](https://iamwavecut.github.io/ninfer-all/docs/maintainer/storage-layouts.html#53-code_rows_v1). The converter copies
+codes and scales and does not encode them.
 
 ## 4. Grouped signed-integer tensor model
 

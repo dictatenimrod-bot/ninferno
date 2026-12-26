@@ -15,12 +15,16 @@ from .codecs.fp8_row import encode_fp8_row_interleaved, encode_fp8_row_scaled
 from .codecs.nvfp4 import encode_nvfp4
 from .codecs.row_split import encode_row_split, split_row_planes
 from .formats import (
-    CodedBf16Format,
+    BF16,
+    FP16,
+    CodeRowFormat,
+    RowBlockFormat,
     DirectFormat,
     Fp8RowFormat,
     GgufFormat,
     Nvfp4Format,
     QuantFormat,
+    TrellisFormat,
     get_format,
 )
 from .layouts import (
@@ -32,6 +36,7 @@ from .layouts import (
     row_scale_geometry,
     row_interleaved_geometry,
     row_split_geometry,
+    trellis_tiles_geometry,
 )
 from .schema import TensorObject
 from .writer import ArtifactWriter
@@ -81,6 +86,12 @@ class TensorOutput:
             )
         elif isinstance(self.format, Fp8RowFormat) and self.format.scale_dtype == "bf16":
             g = row_scale_geometry(self.format, obj.shape)
+            gaps = ((g.code_plane_bytes, g.scale_plane_offset),)
+        elif isinstance(self.format, TrellisFormat):
+            g = trellis_tiles_geometry(self.format, obj.shape)
+            gaps = ((g.code_plane_bytes, g.scale_plane_offset),)
+        elif isinstance(self.format, CodeRowFormat):
+            g = code_rows_geometry(self.format, obj.shape)
             gaps = ((g.code_plane_bytes, g.scale_plane_offset),)
         elif isinstance(self.format, Nvfp4Format):
             g = block_scale_geometry(self.format, obj.shape)
@@ -162,7 +173,7 @@ class TensorOutput:
             self.write_bytes(
                 g.scale_plane_offset + row_begin * 2, block[local.scale_plane_offset :]
             )
-        elif isinstance(self.format, (GgufFormat, CodedBf16Format)):
+        elif isinstance(self.format, (GgufFormat, RowBlockFormat)):
             # The rows are the source's own block bytes; nothing is decoded or re-encoded.
             geometry = (gguf_blocks_geometry if isinstance(self.format, GgufFormat)
                         else row_blocks_geometry)

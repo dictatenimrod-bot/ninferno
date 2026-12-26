@@ -243,6 +243,8 @@ public:
     struct HostTierShape {
         std::size_t page_bytes = 0;
         std::size_t planes     = 0;
+        // What a page takes on the device wherever its planes lie: its --kv-recall records.
+        std::size_t device_page_bytes = 0;
     };
     [[nodiscard]] HostTierShape host_tier_shape() const;
 
@@ -251,7 +253,7 @@ public:
     std::unique_ptr<detail::SequencePlannerImpl> impl_;
 
     friend SequencePlanner make_sequence_planner(const execution::Parameters&, DeviceContext&,
-                                                 const EngineOptions&, std::uint32_t);
+                                                 const EngineOptions&, std::uint32_t, bool);
 };
 
 // Hybrid prefix cache admission quote (docs/maintainer/hybrid-prefix-cache-spec.md §6). The
@@ -298,6 +300,7 @@ struct HybridPrefixCacheStats {
     std::uint64_t endpoints_created          = 0;
     std::uint64_t host_image_writes          = 0;
     std::uint64_t host_block_writes          = 0;
+    std::uint64_t host_copies_refused        = 0;
     std::uint64_t host_image_restores        = 0;
     std::uint64_t host_block_restores        = 0;
     std::uint64_t host_tail_restores         = 0;
@@ -895,6 +898,9 @@ struct PrefillProgress {
     std::optional<CaptureOffer> capture;
     // A completed branched read: one record per branch, in branch order.
     std::vector<runtime::RawTokenLogprob> branches;
+    // A scored prompt's records since its previous step, in prompt order
+    // (ExecutionOptions::prompt_logprobs).
+    std::vector<runtime::RawTokenLogprob> prompt_logprobs;
 };
 
 // One sequence's share of a shared prefill pass (Program::prefill_batch_unit).
@@ -1109,9 +1115,10 @@ public:
     [[nodiscard]] std::uint64_t device_state_backing_bytes() const noexcept;
     // Every rank's persistent state: the largest snapshot a suspend can take.
     [[nodiscard]] std::uint64_t persistent_capacity_bytes() const noexcept;
-    // Whether the orderly stop writes anything out (a hybrid prefix cache file, the disk tier):
-    // only then is a suspended model worth resuming at shutdown.
-    [[nodiscard]] bool shutdown_persists() const noexcept;
+    // Whether the orderly stop reads device memory for what it writes out (the disk tier): only
+    // then is a suspended model worth resuming at shutdown. The hybrid prefix cache file is
+    // written from the Host tier, which a suspend keeps.
+    [[nodiscard]] bool shutdown_reads_device() const noexcept;
     DeviceSnapshot::Stats suspend_device_state(DeviceSnapshot& snapshot);
     DeviceSnapshot::Stats resume_device_state(DeviceSnapshot& snapshot);
     // True while the sequence's next media item is still encoding in a concurrent overlay Vision
@@ -1152,6 +1159,9 @@ public:
     // The most columns and segments one shared pass computes.
     [[nodiscard]] std::uint32_t prefill_batch_capacity() const noexcept;
     [[nodiscard]] std::uint32_t prefill_batch_segments() const noexcept;
+    // Behind the whole pieces of a wide prompt chunk, a tail of fewer columns runs faster in a step
+    // of its own: it routes to a part of a layer's experts only. 0 for a dense model.
+    [[nodiscard]] std::uint32_t prefill_short_tail() const noexcept;
     // Whether a branched read (ResolvedExecutionOptions::branches) can run: its steps need the
     // shared pass, which a staged Program does not have.
     [[nodiscard]] bool runs_branched_reads() const noexcept;
@@ -1272,11 +1282,12 @@ public:
 
     // Hybrid prefix cache mode (ContextCacheMode::Hybrid). Admission runs as the same context
     // transaction the Engine drives for Legacy materialization: quote, reserve, then
-    // progress_context_transaction publishes the started sequence.
+    // progress_context_transaction publishes the started sequence. Without `may_wait` a quote
+    // reports TemporarilyBlocked where it would otherwise wait for copies in flight.
     [[nodiscard]] bool hybrid_prefix_cache() const noexcept;
     [[nodiscard]] HybridAdmissionQuote hybrid_quote(const PreparedPrompt& prompt,
                                                     const RequestBasePlan& base,
-                                                    runtime::LaneId destination);
+                                                    runtime::LaneId destination, bool may_wait);
     [[nodiscard]] runtime::ContextTransactionReserveStatus
     hybrid_reserve_materialization(HybridAdmissionQuote&& quote, PreparedPrompt&& prompt,
                                    runtime::CancellationFlagView cancellation);
@@ -1495,10 +1506,12 @@ struct RuntimeContractAccess {
 
 } // namespace detail
 
+// `without_drafts` plans the same loaded model as if it drafted nothing: what drafts cost its pool.
 [[nodiscard]] SequencePlanner make_sequence_planner(const execution::Parameters& parameters,
                                                     DeviceContext& device,
                                                     const EngineOptions& options,
-                                                    std::uint32_t resident_main_pages = 0);
+                                                    std::uint32_t resident_main_pages = 0,
+                                                    bool without_drafts               = false);
 
 // Overlay Vision residency: sizes one encode window for these options, checks that the evictable
 // weight tail covers it and captures the weight pool's window mirror. Call once after load and

@@ -27,9 +27,9 @@ inline constexpr int cache_width = 256 + 256 + 128;
 // of two as the exponent byte of an FP32 (640-644; 0 when the 128 are zero), padded to 16 bytes.
 // The MTP layer, whose keys and values are not rounded, keeps cache_width BF16 values.
 inline constexpr int fp8_row = row_layout(KvForm::Exact).bytes, bf16_row = cache_width * 2;
-// Calls of this many pairs or more group them by expert, of this many tokens or more run the
-// recurrent mixer in spans.
-inline constexpr int grouped_pairs = 160, span_tokens = 96;
+// Calls of this many pairs or more group them by expert (projection_tokens of ten routes do not),
+// of this many tokens or more run the recurrent mixer in spans.
+inline constexpr int grouped_pairs = 161, span_tokens = 96;
 
 void vision_norm(B* x, const B* update, Weight norm, B* out, int n, cudaStream_t stream);
 void vision_rope(B* q, B* k, int n, int grid_width, cudaStream_t stream);
@@ -41,12 +41,32 @@ template <class G>
 void save_embeddings(const float* streams, B* out, int n, cudaStream_t stream);
 template <class G>
 void embed(const int* tokens, Weight embedding, float* streams, int n, cudaStream_t stream);
+// The most directions a write removes (Directions::count): four for each of eight LoRA adapters.
+inline constexpr int write_directions = 32;
+// The LoRA directions a write removes from its update (lora.h). Row t belongs to sequence
+// rows[t / row_width], whose scale for adapter a is scales[sequence * adapters + a]. Direction e
+// (FP32 unit[e * hidden...], factor[e], adapter owner[e]) removes
+// scale * factor[e] * (unit_e . u) unit_e from the update u, all of them from the same u.
+struct Directions {
+    const float* unit         = nullptr;
+    const float* factor       = nullptr;
+    const std::int32_t* owner = nullptr;
+    int count                 = 0; // 1 to write_directions
+    const float* scales       = nullptr;
+    int adapters              = 0;
+    const std::int32_t* rows  = nullptr;
+    int row_width             = 1;
+    std::uint32_t routed      = 0;
+};
 // A write of the wide residual: each stream kept by its retention gate plus `update` (and `extra`,
-// when given) by its write gate.
+// when given) by its write gate. With `directions`, the update loses its directions in FP32
+// before `extra` joins it; a row whose sequence's scales are all zero writes what the plain write
+// writes, bit for bit.
 struct Write {
     const Connection* connection = nullptr;
     const B* update              = nullptr;
     const B* extra               = nullptr;
+    const Directions* directions = nullptr;
 };
 // A read of the wide residual: the streams mixed by sigmoid(logit), normalized by `norm`, in `out`.
 struct Read {
@@ -92,7 +112,7 @@ void route(const float* logits, Weight bias, int* ids, float* weights, int n, in
 template <class G>
 void moe(const Layer& layer, const void* const* table, const int* ids, const float* weights,
          const B* input, B* intermediate, B* products, B* result, void* workspace, int n,
-         int routes, cudaStream_t stream);
+         int routes, cudaStream_t stream, bool fast = false);
 template <class G>
 std::size_t expert_workspace_bytes(int n, int routes);
 // `table` (null: the layer's own experts on the device) holds `count` experts an alias, which the
@@ -106,7 +126,17 @@ void narrow_experts(const Layer& layer, const void* const* table, int count, con
 template <class G>
 void expert_products(const Layer& layer, const void* const* table, int count, const int* ids,
                      const B* input, B* intermediate, B* products, void* workspace, int n,
-                     int routes, cudaStream_t stream);
+                     int routes, cudaStream_t stream, bool fast = false);
+// The products of a call of a layer whose experts are ggml blocks of other types than MXFP4
+// (Layer::gguf, experts_gguf.cu), over inputs quantized to q8_1. `table` is needed for experts on
+// the device too; `workspace` holds gguf_workspace_bytes. A call of fewer than grouped_pairs pairs
+// leaves the product row of a pair whose ID is -1 alone.
+template <class G>
+void gguf_experts(const Layer& layer, const void* const* table, int count, const int* ids,
+                  const B* input, B* intermediate, B* products, void* workspace, int n, int routes,
+                  cudaStream_t stream);
+template <class G>
+std::size_t gguf_workspace_bytes(int n, int routes);
 // The rows of the pairs whose expert lies in [first, last) from another rank's products.
 template <class G>
 void gather_rows(const B* rows, B* products, const int* ids, int first, int last, int n,
@@ -125,7 +155,21 @@ void combine(const Layer& layer, const B* products, const float* weights, B* res
 template <class G>
 void grouped_experts(const Layer& layer, const void* const* table, int count, const int* ids,
                      const B* input, B* intermediate, B* products, void* workspace, int n,
-                     int routes, cudaStream_t stream);
+                     int routes, cudaStream_t stream, bool fast = false);
+// grouped_experts' route for `fast` on a card with E4M3 tensor cores (experts_e4m3.cu): the pairs
+// grouped by expert as moe_sort_routes leaves them, `slots` blocks of active experts.
+template <class G>
+void e4m3_experts(const Layer& layer, const void* const* table, int count, const int* bounds,
+                  const int* sorted, const int* active, const int* active_count, int slots,
+                  const B* input, B* intermediate, B* products, int n, int routes,
+                  cudaStream_t stream);
+// grouped_experts' route for `fast` on the other cards of the Ampere tier (experts_i8.cu): int8
+// products, the pairs grouped as e4m3_experts takes them.
+template <class G>
+void i8_experts(const Layer& layer, const void* const* table, int count, const int* bounds,
+                const int* sorted, const int* active, const int* active_count, int slots,
+                const B* input, B* intermediate, B* products, int n, int routes,
+                cudaStream_t stream);
 
 struct Delta {
     B *q, *k, *v, *beta, *decay, *gate, *out;
@@ -158,12 +202,35 @@ struct Attention {
     bool round_kv = true; // the layer rounds its keys and values to E4M3 (all but the MTP layer)
 };
 
+// The rows of a call whose fixed weights are read once for several sequences (project()).
+inline constexpr int projection_tokens = 16;
+
+// The sequences of a call's rows, one after another from row `first` on: a layer's cache, the
+// device cell with the position of the first row and, for the MTP block, the target's hidden state
+// before that row.
+struct Sequences {
+    void* cache[projection_tokens]{};
+    const int* position[projection_tokens]{};
+    B* prior[projection_tokens]{};
+    int first[projection_tokens]{};
+    int count = 1;
+
+    __host__ __device__ int of(int row) const {
+        int s = count - 1;
+        while (first[s] > row) { --s; }
+        return s;
+    }
+};
+
 // The MTP cache for token t uses its embedding and the hidden row of t-1.
 template <class G>
-void draft_input(const int* ids, Weight embedding, const B* prior, const B* current, Weight norm_e,
-                 Weight norm_h, B* paired, int n, cudaStream_t stream);
+void draft_input(const int* ids, Weight embedding, const Sequences& rows, const B* current,
+                 Weight norm_e, Weight norm_h, B* paired, int n, cudaStream_t stream);
 template <class G>
-void draft_cache(Attention a, void* cache, const int* position, int n, cudaStream_t stream);
+void draft_cache(Attention a, const Sequences& rows, int n, cudaStream_t stream);
+// Each sequence's last row of the n becomes its `prior`.
+template <class G>
+void draft_prior(const Sequences& rows, const B* current, int n, cudaStream_t stream);
 template <class G>
 void residual_norm(const B* residual, const B* a, const B* b, Weight norm, B* sum, B* out, int n,
                    cudaStream_t stream);
@@ -212,9 +279,11 @@ inline constexpr int attention_parts = attention_pieces * G::query_heads * (256 
 template <class G>
 bool attend_tiles(Attention a, const void* cache, const int* position, float* parts, int n,
                   cudaStream_t stream);
-// The calls attend_tiles leaves divide the positions of calls of up to piece_tokens tokens into
-// attention_pieces; merge_pieces makes the pieces' softmaxes one.
-inline constexpr int piece_tokens = 4;
+// The pieces round their sums apart. Every call of up to piece_tokens tokens, a decode step or the
+// check of a round's drafts (projection_tokens rows at most), takes the same number of them on a
+// card, so that a token's result is the same with any drafts and without. The calls attend_tiles
+// leaves take attention_pieces; merge_pieces makes the pieces' softmaxes one.
+inline constexpr int piece_tokens = 16;
 template <class G>
 void merge_pieces(Attention a, const float* parts, int n, int pieces, cudaStream_t stream);
 
@@ -228,7 +297,8 @@ struct Projection {
     bool fp32 = false;
 };
 
-inline constexpr int projection_parts = 6, projection_tokens = 8;
+inline constexpr int projection_parts = 6;
+static_assert(piece_tokens >= projection_tokens);
 void project(const Projection* list, int count, const B* x, int cols, int n, cudaStream_t stream);
 
 // The bytes of `rows` rows of a matrix (an MXFP8 one's codes), and the BF16 words of rows

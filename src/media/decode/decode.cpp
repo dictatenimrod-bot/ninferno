@@ -266,6 +266,16 @@ std::int64_t seek_packet(void* opaque, std::int64_t offset, int whence) {
     return static_cast<std::int64_t>(cursor.offset);
 }
 
+// The demuxers a request may reach, by libavformat's names: files that hold their own pixels. The
+// Linux build has only those of cmake/NinferFFmpeg.cmake; an FFmpeg with every format also reads
+// texts that name other files or addresses (playlists, stream descriptions), which stay out.
+constexpr const char* kFormats =
+    "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,flv,asf,ogg,mpegts,mpeg,mpegvideo,m4v,h264,hevc,av1,"
+    "obu,ivf,yuv4mpegpipe,gif,apng,jpeg_pipe,jpegls_pipe,jpegxl_pipe,jpegxl_anim,j2k_pipe,png_pipe,"
+    "webp_pipe,webp_anim,bmp_pipe,tiff_pipe,ppm_pipe,pgm_pipe,pbm_pipe,pam_pipe,qoi_pipe,ico,exr_"
+    "pipe,"
+    "hdr_pipe,psd_pipe,sgi_pipe,sunrast_pipe,xbm_pipe,xpm_pipe";
+
 class Decoder {
 public:
     Decoder(std::span<const std::uint8_t> input, std::uint64_t max_decoded_pixels)
@@ -284,6 +294,12 @@ public:
             }
             format_->pb = io_;
             format_->flags |= AVFMT_FLAG_CUSTOM_IO;
+            // No protocol is allowed either: a listed format opens nothing beside these bytes.
+            format_->format_whitelist   = av_strdup(kFormats);
+            format_->protocol_whitelist = av_strdup("");
+            if (format_->format_whitelist == nullptr || format_->protocol_whitelist == nullptr) {
+                throw std::bad_alloc();
+            }
             AVFormatContext* raw = format_;
             int rc               = avformat_open_input(&raw, nullptr, nullptr, nullptr);
             format_              = raw;
@@ -324,6 +340,33 @@ public:
         }
         if (format_->duration > 0) { return static_cast<double>(format_->duration) / AV_TIME_BASE; }
         return 0.0;
+    }
+
+    // Whether the container displays other frames than it stores: a clip cut without encoding it
+    // again keeps the frames from the key frame before the cut and hides them by its edit list.
+    [[nodiscard]] bool edited() const noexcept {
+        const int entries = avformat_index_get_entries_count(stream_);
+        if (entries <= 0) { return false; }
+        if (entries != stream_->nb_frames) { return true; }
+        for (int i = 0; i < entries; ++i) {
+            const AVIndexEntry* entry = avformat_index_get_entry(stream_, i);
+            if (entry != nullptr && (entry->flags & AVINDEX_DISCARD_FRAME) != 0) { return true; }
+        }
+        return false;
+    }
+
+    // Reads the media to its end and calls back for each packet of a displayed frame.
+    template <typename Callback>
+    void displayed_packets(Callback&& callback) {
+        while (true) {
+            const int rc = av_read_frame(format_, packet_);
+            if (rc == AVERROR_EOF) { return; }
+            if (rc < 0) { throw_invalid_media("failed while reading media: " + av_error(rc)); }
+            const bool displayed = packet_->stream_index == stream_index_ &&
+                                   (packet_->flags & AV_PKT_FLAG_DISCARD) == 0;
+            av_packet_unref(packet_);
+            if (displayed) { callback(); }
+        }
     }
 
     template <typename Callback>
@@ -373,7 +416,9 @@ public:
         (void)receive();
     }
 
-    Image rgb(const AVFrame* frame, int orientation, bool composite_alpha = false) {
+    // The frame as upright RGB, a transparent one over white: the color that a file stores under
+    // its clear pixels is none of the picture. png_decode.cpp does the same.
+    Image rgb(const AVFrame* frame, int orientation) {
         const int width  = frame->width;
         const int height = frame->height;
         if (width <= 0 || height <= 0) {
@@ -387,8 +432,8 @@ public:
         out.height = height;
         const AVPixFmtDescriptor* descriptor =
             av_pix_fmt_desc_get(static_cast<AVPixelFormat>(frame->format));
-        const bool alpha = composite_alpha && descriptor != nullptr &&
-                           (descriptor->flags & AV_PIX_FMT_FLAG_ALPHA) != 0;
+        const bool alpha =
+            descriptor != nullptr && (descriptor->flags & AV_PIX_FMT_FLAG_ALPHA) != 0;
         const AVPixelFormat destination_format = alpha ? AV_PIX_FMT_RGBA : AV_PIX_FMT_RGB24;
         AvImageBuffer converted(width, height, destination_format);
         sws_ = sws_getCachedContext(sws_, width, height, static_cast<AVPixelFormat>(frame->format),
@@ -449,32 +494,37 @@ private:
     std::uint64_t max_decoded_pixels_ = 0;
 };
 
-int rotation_of(const AVStream* stream) {
-    int rotation                 = 0;
+// The Exif orientation that a stream's display matrix gives its frames, 1 without one or at an
+// angle other than a quarter turn. A mirrored matrix mirrors the frame as well as turning it.
+int display_orientation(const AVStream* stream) {
+    double clockwise             = 0.0;
+    bool mirrored                = false;
     const AVDictionaryEntry* tag = av_dict_get(stream->metadata, "rotate", nullptr, 0);
-    if (tag != nullptr) {
-        rotation = static_cast<int>(std::nearbyint(std::strtod(tag->value, nullptr)));
-    }
+    if (tag != nullptr) { clockwise = std::strtod(tag->value, nullptr); }
     const AVPacketSideData* side =
         av_packet_side_data_get(stream->codecpar->coded_side_data,
                                 stream->codecpar->nb_coded_side_data, AV_PKT_DATA_DISPLAYMATRIX);
     if (side != nullptr && side->size >= 9 * sizeof(std::int32_t)) {
-        rotation = static_cast<int>(std::nearbyint(
-            -av_display_rotation_get(reinterpret_cast<const std::int32_t*>(side->data))));
+        // A pixel at (x, y) is displayed at (x * m[0] + y * m[3], x * m[1] + y * m[4]).
+        std::array<std::int32_t, 9> m{};
+        std::memcpy(m.data(), side->data, sizeof(m));
+        clockwise = -av_display_rotation_get(m.data());
+        mirrored  = static_cast<double>(m[0]) * m[4] < static_cast<double>(m[1]) * m[3];
     }
-    rotation %= 360;
-    if (rotation < 0) { rotation += 360; }
-    if (rotation == 89 || rotation == 91) { rotation = 90; }
-    if (rotation == 179 || rotation == 181) { rotation = 180; }
-    if (rotation == 269 || rotation == 271) { rotation = 270; }
-    return rotation == 90 || rotation == 180 || rotation == 270 ? rotation : 0;
-}
-
-int orientation_from_rotation(int rotation) {
-    if (rotation == 90) { return 6; }
-    if (rotation == 180) { return 3; }
-    if (rotation == 270) { return 8; }
-    return 1;
+    if (!std::isfinite(clockwise)) { return 1; }
+    const double turned = std::remainder(clockwise, 360.0);
+    const double turns  = std::nearbyint(turned / 90.0);
+    if (std::abs(turned - 90.0 * turns) > 1.5) { return 1; }
+    switch (static_cast<int>(turns)) {
+    case 0:
+        return mirrored ? 4 : 1;
+    case 1:
+        return mirrored ? 5 : 6;
+    case -1:
+        return mirrored ? 7 : 8;
+    default:
+        return mirrored ? 2 : 3;
+    }
 }
 
 ImageInfo frame_info(const AVFrame* frame, int orientation, std::uint64_t max_decoded_pixels) {
@@ -493,6 +543,19 @@ double fps_of(const AVStream* stream) {
     double fps = av_q2d(stream->avg_frame_rate);
     if (!(fps > 0.0) || !std::isfinite(fps)) { fps = av_q2d(stream->r_frame_rate); }
     return fps > 0.0 && std::isfinite(fps) ? fps : 24.0;
+}
+
+// The displayed frames as their packets count them, without decoding.
+int count_packets(Decoder& decoder, const Policy& policy) {
+    int count = 0;
+    decoder.displayed_packets([&] {
+        if (policy.checkpoint) { policy.checkpoint(); }
+        if (++count > policy.max_video_source_frames) {
+            throw Error(ErrorKind::BudgetExceeded,
+                        "video source frame count exceeds processor limit");
+        }
+    });
+    return count;
 }
 
 int count_frames(std::span<const std::uint8_t> input, const Policy& policy) {
@@ -573,17 +636,22 @@ VideoPlan make_video_plan(std::span<const std::uint8_t> bytes, const Policy& pol
                           FrameSpacing spacing) {
     Decoder probe(bytes, policy.max_decoded_pixels);
     VideoPlan plan;
-    plan.fps          = fps_of(probe.stream());
-    plan.total_frames = probe.stream()->nb_frames > 0 &&
-                                probe.stream()->nb_frames <= std::numeric_limits<int>::max()
-                            ? static_cast<int>(probe.stream()->nb_frames)
-                            : 0;
-    plan.duration     = probe.duration_seconds();
-    if (plan.total_frames == 0 && plan.duration > 0.0) {
-        plan.total_frames = static_cast<int>(std::nearbyint(plan.duration * plan.fps));
-    }
+    plan.fps         = fps_of(probe.stream());
+    plan.duration    = probe.duration_seconds();
+    plan.orientation = display_orientation(probe.stream());
     if (plan.duration > policy.max_video_duration_seconds) {
         throw Error(ErrorKind::BudgetExceeded, "video duration exceeds processor limit");
+    }
+    const std::int64_t listed = probe.stream()->nb_frames;
+    if (listed > 0 && listed <= std::numeric_limits<int>::max()) {
+        plan.total_frames =
+            probe.edited() ? count_packets(probe, policy) : static_cast<int>(listed);
+    } else if (plan.duration > 0.0) {
+        // The duration may be another track's and the rate an average, so the packets bound the
+        // estimate; some packets hold no displayed frame of their own, so the estimate bounds
+        // them.
+        plan.total_frames = static_cast<int>(std::min<double>(
+            std::nearbyint(plan.duration * plan.fps), count_packets(probe, policy)));
     }
     if (plan.total_frames == 0) { plan.total_frames = count_frames(bytes, policy); }
     if (plan.total_frames == 0) { throw_invalid_media("video contains no decoded frame"); }
@@ -600,7 +668,6 @@ VideoPlan make_video_plan(std::span<const std::uint8_t> bytes, const Policy& pol
                     "sampled source video pixels exceed processor limit");
     }
     plan.minimum_frames = std::min(min_frames, plan.total_frames);
-    plan.orientation    = orientation_from_rotation(rotation_of(probe.stream()));
     return plan;
 }
 
@@ -743,9 +810,7 @@ ImageInfo inspect_image(std::span<const std::uint8_t> bytes, const Policy& polic
 #endif
     Decoder decoder(bytes, policy.max_decoded_pixels);
     int orientation = exif_orientation(bytes);
-    if (orientation == 1) {
-        orientation = orientation_from_rotation(rotation_of(decoder.stream()));
-    }
+    if (orientation == 1) { orientation = display_orientation(decoder.stream()); }
     ImageInfo result;
     decoder.frames([&](int index, const AVFrame* frame) {
         if (policy.checkpoint) { policy.checkpoint(); }
@@ -800,9 +865,7 @@ Image decode_image(std::span<const std::uint8_t> bytes, const Policy& policy) {
 #endif
     Decoder decoder(bytes, policy.max_decoded_pixels);
     int orientation = exif_orientation(bytes);
-    if (orientation == 1) {
-        orientation = orientation_from_rotation(rotation_of(decoder.stream()));
-    }
+    if (orientation == 1) { orientation = display_orientation(decoder.stream()); }
     Image result;
     decoder.frames([&](int index, const AVFrame* frame) {
         if (policy.checkpoint) { policy.checkpoint(); }
@@ -831,7 +894,7 @@ Video decode_video(std::span<const std::uint8_t> bytes, const Policy& policy, do
     out.frames.reserve(plan.indices.size());
     const VideoScan scan = scan_video(bytes, policy, plan,
                                       [&](Decoder& decoder, const AVFrame* frame, int orientation) {
-                                          Image image = decoder.rgb(frame, orientation, true);
+                                          Image image = decoder.rgb(frame, orientation);
                                           if (transform) { transform(image); }
                                           out.frames.push_back(std::move(image));
                                       });

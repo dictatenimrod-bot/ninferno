@@ -10,7 +10,7 @@
 // vector kernels' slice decoders and rounded once to FP16, as sm_70's dense GGUF route rounds them.
 //
 // A CTA owns 128 rows of one expert and one column tile of its pairs (MoeRouting's tile lists of
-// 16, 32 or 64 pairs). Each lane decodes the 32-value slices of its own row straight into its A
+// 32 or 64 pairs). Each lane decodes the 32-value slices of its own row straight into its A
 // fragments, so no weight passes through shared memory; every quad pair reads the same activation
 // fragment ("mirrored" B), and one instruction then covers a warp's 32 rows times 8 columns. The
 // activation tile is staged in shared memory 128 values of K at a time.
@@ -65,7 +65,6 @@ __launch_bounds__(32 * kWarps) __global__
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
     using D                 = vec::Decoder<type>;
     constexpr int kTable    = D::kTableWords > 0 ? D::kTableWords : 4;
-    constexpr int kPerBlock = D::kBlockElems / 32;
     constexpr int kSlices   = kStep / 32;
     __shared__ __align__(16) __half stage[J * kStride];
     __shared__ __align__(16) std::uint32_t table[kTable];
@@ -89,9 +88,9 @@ __launch_bounds__(32 * kWarps) __global__
     // The quad pair's first row: rows are whole warps, so a warp is wholly in or out.
     const int base    = int(blockIdx.x) * kRows + (tid >> 5) * 32 + ((lane >> 2) & 3) * 8;
     const bool active = base < rows;
+    const auto* weights = static_cast<const std::uint8_t*>(experts[expert]);
     const std::uint8_t* weight =
-        static_cast<const std::uint8_t*>(experts[expert]) +
-        std::int64_t(active ? base + (lane & 3) + 4 * h : 0) * row_bytes;
+        weights + vec::row_offset<D>(weights, active ? base + (lane & 3) + 4 * h : 0, row_bytes, k);
     const int column = (lane & 3) + 4 * h; // the B column of each group of 8
     float acc[J / 8][8];
 #pragma unroll
@@ -116,8 +115,7 @@ __launch_bounds__(32 * kWarps) __global__
         const int end = min(slices, (step + 1) * kSlices);
         for (int s = step * kSlices; s < end; ++s) {
             vec::Slice d;
-            D::decode(weight + std::int64_t(s / kPerBlock) * D::kBlockBytes, s % kPerBlock, table,
-                      d);
+            D::decode(weight + vec::block_offset<D>(s), vec::slice_place<D>(s), table, d);
             unsigned a[8][2];
 #pragma unroll
             for (int e = 0; e < 8; ++e) {
@@ -182,7 +180,7 @@ void moe_matrix_sm70_launch(const void* const* experts, std::int64_t row_bytes, 
     const auto* plane   = static_cast<const __half*>(activation);
     const auto* factors = reinterpret_cast<const float*>(plane + std::size_t(pairs) * k_padded);
     const auto launch   = [&]<int J>() {
-        constexpr int width = J == 16 ? 0 : J == 32 ? 1 : 2;
+        constexpr int width = J == 32 ? 1 : 2;
         static_assert(kMatrixColumnTiles[width] == J, "MoeRouting lists tiles of width 16 << w");
         const int listed = (pairs + J - 1) / J + max_active;
         if (listed > routing.tile_capacity || listed > 65535) {
@@ -195,10 +193,10 @@ void moe_matrix_sm70_launch(const void* const* experts, std::int64_t row_bytes, 
             out);
         check(cudaGetLastError(), "moe matrix product (sm_70) launch");
     };
-    // The narrowest tile that holds an active expert's average pairs, as select_moe_launch picks.
+    // The kernel skips a tile's empty columns, and 16 columns lose to 32 at every average (measured
+    // with six types on a Tesla V100).
     const int average = (pairs + max_active - 1) / max_active;
-    if (average <= 16) { return launch.template operator()<16>(); }
-    if (average <= 32) { return launch.template operator()<32>(); }
+    if (average <= 48) { return launch.template operator()<32>(); }
     launch.template operator()<64>();
 }
 

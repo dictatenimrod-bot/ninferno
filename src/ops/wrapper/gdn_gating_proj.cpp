@@ -46,19 +46,32 @@ Weight bf16_row_view(const Weight& parent, std::int32_t row_begin, std::int32_t 
     return view;
 }
 
-struct GdnControlParentGeometry {
+struct GdnControlGeometry {
     std::int32_t input_rows;
     std::int32_t heads;
 };
 
-GdnControlParentGeometry require_bf16_parent(const Weight& parent) {
-    if (parent.n == 96 && parent.k == 5120) {
-        require_bf16_weight(parent, 96, 5120, "ab_weight");
-        return {.input_rows = 5120, .heads = 48};
+GdnControlGeometry require_control_geometry(std::int32_t heads, std::int32_t input_rows,
+                                            const char* name) {
+    if (!detail::bf16_gdn_gating_admits({heads, input_rows, 1})) {
+        throw std::invalid_argument(std::string("gdn_gating_proj: unsupported ") + name +
+                                    " geometry");
     }
-    if (parent.n == 64 && parent.k == 2048) {
-        require_bf16_weight(parent, 64, 2048, "ab_weight");
-        return {.input_rows = 2048, .heads = 32};
+    return {.input_rows = input_rows, .heads = heads};
+}
+
+// A and B, each [H,D].
+GdnControlGeometry require_bf16_pair(const Weight& a_weight, const Weight& b_weight) {
+    const auto geometry = require_control_geometry(a_weight.n, a_weight.k, "a_weight");
+    require_bf16_weight(a_weight, geometry.heads, geometry.input_rows, "a_weight");
+    require_bf16_weight(b_weight, geometry.heads, geometry.input_rows, "b_weight");
+    return geometry;
+}
+
+// One parent [2H,D]: A in rows [0,H), B in [H,2H).
+GdnControlGeometry require_bf16_parent(const Weight& parent) {
+    if (parent.n % 2 != 0) {
+        throw std::invalid_argument("gdn_gating_proj: unsupported ab_weight geometry");
     }
     // Other dense Qwen3.5 sizes keep the same A/B layout at their own width and head count.
     if (parent.n > 0 && parent.n % 2 == 0 && parent.k > 0) {
@@ -358,26 +371,25 @@ void gdn_norm_gating_proj(const Tensor& x, const Tensor& norm_weight, float eps,
 
 void gdn_norm_gating_proj_rotated(const Tensor& x, const Tensor& norm_weight, float eps,
                                   const Weight& a_weight, const Weight& b_weight,
-                                  const Tensor& A_log, const Tensor& dt_bias, const Tensor& signs,
-                                  WorkspaceArena& ws, Tensor& h, Tensor& g, Tensor& beta,
-                                  DeviceExecutionView execution, void* vector_input,
-                                  bool transposed) {
+                                  const Tensor& A_log, const Tensor& dt_bias,
+                                  const HadamardSigns& signs, WorkspaceArena& ws, Tensor& h,
+                                  Tensor& g, Tensor& beta, DeviceExecutionView execution,
+                                  void* vector_input, bool transposed) {
     constexpr const char* op  = "gdn_norm_gating_proj_rotated";
     const std::int32_t tokens = x.ne[1];
     if (!(eps > 0.0F) || !std::isfinite(eps)) {
         throw std::invalid_argument(
             "gdn_norm_gating_proj_rotated: eps must be positive and finite");
     }
-    require_sequence_tensor(x, DType::BF16, 5120, tokens, op, "x");
-    require_vector_tensor(norm_weight, DType::BF16, 5120, op, "norm_weight");
-    require_vector_tensor(signs, DType::BF16, 5120, op, "signs");
-    require_sequence_tensor(h, DType::BF16, 5120, tokens, op, "h");
-    require_vector_tensor(A_log, DType::FP32, 48, op, "A_log");
-    require_vector_tensor(dt_bias, DType::FP32, 48, op, "dt_bias");
-    require_sequence_tensor(g, DType::FP32, 48, tokens, op, "g");
-    require_sequence_tensor(beta, DType::FP32, 48, tokens, op, "beta");
-    require_bf16_weight(a_weight, 48, 5120, "a_weight");
-    require_bf16_weight(b_weight, 48, 5120, "b_weight");
+    const auto [width, heads] = require_bf16_pair(a_weight, b_weight);
+    require_sequence_tensor(x, DType::BF16, width, tokens, op, "x");
+    require_vector_tensor(norm_weight, DType::BF16, width, op, "norm_weight");
+    require_vector_tensor(signs, DType::BF16, width, op, "signs");
+    require_sequence_tensor(h, DType::BF16, width, tokens, op, "h");
+    require_vector_tensor(A_log, DType::FP32, heads, op, "A_log");
+    require_vector_tensor(dt_bias, DType::FP32, heads, op, "dt_bias");
+    require_sequence_tensor(g, DType::FP32, heads, tokens, op, "g");
+    require_sequence_tensor(beta, DType::FP32, heads, tokens, op, "beta");
     require_execution(execution, op);
     if ((reinterpret_cast<std::uintptr_t>(signs.data) & 15U) != 0 ||
         (reinterpret_cast<std::uintptr_t>(h.data) & 15U) != 0) {

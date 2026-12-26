@@ -50,7 +50,8 @@ Trace the model and its buffers through a forward pass.
   and a prompt chunk of up to 64 tokens runs alone in every placement (without the lossy
   `--expert-tail-skip`), so a call's result does not depend on where its experts reside. The matrix
   kernel runs one CTA per row tile and per column tile that holds pairs (the sort that groups the
-  pairs lists those tiles for each tile width), rather than one per expert and possible column tile
+  pairs lists those tiles for each tile width), and its products stop at a tile's last column,
+  rather than one per expert and possible column tile
   (on an RTX 3090 with IQ3_S host experts, a 31,865-token prompt prefilled at 1.71k instead of 1.61k
   tokens/s). That kernel reads a 640-value down row in 256-value steps, so it decodes the bytes
   after a down matrix as the down's blocks: in a bank they are the next expert's down or zeros after
@@ -93,7 +94,8 @@ Trace the model and its buffers through a forward pass.
   thread while the copy queue is full, so the layers in between keep being launched. An engine of
   one sequence (`--max-concurrency 1`, the CLI) keeps no other prompt waiting behind a step, so its
   spans take sixteen chunks where the further eight chunks' planes (46 KiB a token) fit 1/24 of the
-  memory the device has free at startup: in a prompt past eight chunks each layer's uncached experts
+  memory the device has free at startup, or leave the pool its buffers
+  ([small cards](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html#prompt-spans-on-small-cards)): in a prompt past eight chunks each layer's uncached experts
   then cross the bus half as often ([Expert placements](https://iamwavecut.github.io/ninfer-all/docs/flash-performance.html#expert-placements)). Weighted expert
   outputs are summed in fixed point, so the result does not depend on the order experts finish in.
 - With device experts on one GPU, prompts run in the same spans: each layer runs its attention over
@@ -127,8 +129,10 @@ Trace the model and its buffers through a forward pass.
   MTP every chunk runs whole, since the MTP block reads each position's final stack. The appended
   rows come from the same projections and kernels, so caches, states and logits keep their bits.
 - Decode steps, verifications of up to 64 tokens and prompt chunks of up to 64 tokens (eight with
-  `--expert-tail-skip`; every verification and prompt chunk where half the free memory cannot hold a
-  slot pool) of GGUF host experts run in two stages. A kernel splits the call's routes into the
+  `--expert-tail-skip`) of GGUF host experts run in two stages. Where half the free memory cannot
+  hold a slot pool, so does every verification, and so does every prompt chunk without a pool from
+  [unused context memory](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html#a-prefill-buffer-from-unused-context-memory),
+  which only passes of 256 tokens and more ask for. A kernel splits the call's routes into the
   cached experts, which run at once, and the missing ones. A call of up to eight tokens posts them
   to a host service through mapped memory, without a host synchronization; the service copies each
   missing expert into the slot of the layer's least recently used expert of the lowest frequency
@@ -153,15 +157,15 @@ Trace the model and its buffers through a forward pass.
   W), the UD-IQ2_XS release with device experts and no n-gram table decoded a 300-token greedy
   answer at 131.2 instead of 118.9 tok/s, with MTP and 4 drafts at 171.3 instead of 153.0, and with
   disk experts at 70.6 instead of 67.5, the same bytes (November 10, 2026).
-- The expert cache counts the routes each forward pass took (decayed per token) and, between
+- The expert cache counts the routes each forward pass took (decayed every four passes) and, between
   passes, copies the experts it needed most into its slots and points the tables at them: for
   every layer with mapped misses, and after a prompt chunk with staged ones. With disk experts the
   cache works per layer instead: once a layer has routed its tokens, the experts it lacks are read
   into [slots](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html#slots-of-the-expert-stream) the call does not need, and only then do the layer's
-  experts run. A prompt longer than a chunk runs in the same spans as with host experts,
-  each chunk's experts on their own: the chunks of a span reach a layer one after another, so the
-  experts the first chunks read are still in their slots for the later ones, and an expert is read
-  once per span rather than once per chunk.
+  experts run. A prompt longer than a chunk runs in spans. On one GPU the standard GGUF layers
+  can run several chunks' experts in one call. Wide calls can read the next layer's experts
+  while the current layer runs, keeping its slots until it finishes. Other layouts run each
+  chunk's experts separately and reuse the slots across the span.
   The MTP block's experts
   (stored as Q8_0, wider than the text layers') have slots of their own, for the experts of one
   draft step of eight tokens (80 slots), when the rest of the budget still holds a text layer's
@@ -173,11 +177,13 @@ Trace the model and its buffers through a forward pass.
 - A decode step (one token) replays a CUDA graph per pipeline stage, captured at startup and
   shared by the sequences: a step of another sequence than the last captures it again and updates
   the graph in place; the token's position reaches the sparse-attention kernels in device memory.
-  Disk experts need the host between a layer's routing and its experts, so their steps stay eager.
-  `--no-cuda-graph` decodes eagerly everywhere.
+  Disk experts replay them as well: the staged misses bring each layer's missing experts into the
+  expert stream's slots while the step waits on the device. With `--expert-misses mapped` or
+  row-scaled FP8 experts, whose native kernel reads the operands the stream writes into its tables,
+  their steps stay eager. `--no-cuda-graph` decodes eagerly everywhere.
 - With MTP, a verification of one request (at most eight tokens, so its experts take the vector
   products) replays graphs of its own the same way, and so does the draft chain of one request on
-  one GPU, host experts included; several requests' rounds, the MTP catch-up and disk experts run
+  one GPU, host and disk experts included; several requests' rounds and the MTP catch-up run
   eagerly. With staged host misses the MTP block serves its draft steps' missing experts (at most
   eight tokens a step) as a decode layer does, copied or computed by the CPU, so the drafts follow
   the block's own routing. On an RTX 4090 with the IQ3_S release's host experts (EPYC 7742, 64K

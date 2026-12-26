@@ -14,9 +14,11 @@
 #include "core/qtype.h"
 #include "ops/moe_experts/gguf_cpu_tables.h"
 #include "ops/moe_experts/gguf_expert_cpu.h"
+#include "ops/moe_experts/gguf_trellis.h"
 
 #include <immintrin.h>
 
+#include <array>
 #include <cstring>
 #include <type_traits>
 
@@ -202,6 +204,7 @@ inline __m256i live_ints(const std::int32_t* from, int live) {
     return _mm256_maskload_epi32(reinterpret_cast<const int*>(from), live_mask(live));
 }
 
+// The tokens whose sums one pass over the rows holds.
 constexpr int kMaxTokens = 16;
 
 // A slice's product from its dots (decode_slice's factors f0, f1 and the activation's scale a):
@@ -276,21 +279,29 @@ void rows_in_lane_order(const GgufCpuMatrix& w, const GgufCpuActivation& x, int 
             return;
         }
     }
+    // Wider calls take kMaxTokens tokens at a time, each block over every row.
     __m256 acc[kMaxTokens][4];
-    for (int row = row_begin; row < row_end; ++row) {
-        const std::uint8_t* r = w.data + std::size_t(row) * w.row_bytes;
-        for (int t = 0; t < tokens; ++t) {
-            for (__m256& v : acc[t]) { v = _mm256_setzero_ps(); }
-        }
-        for (int g = 0; g < groups; ++g) {
-            const int live = slices - 8 * g < 8 ? slices - 8 * g : 8;
-            decode(r, g, live, group);
-            for (int t = 0; t < tokens; ++t) {
-                acc[t][g & 3] =
-                    _mm256_add_ps(acc[t][g & 3], slice_products<kForm>(x, t, g, live, group, dot(t, g, live, group)));
+    for (int first = 0; first < tokens; first += kMaxTokens) {
+        const int count = tokens - first < kMaxTokens ? tokens - first : kMaxTokens;
+        for (int row = row_begin; row < row_end; ++row) {
+            const std::uint8_t* r = w.data + std::size_t(row) * w.row_bytes;
+            for (int t = 0; t < count; ++t) {
+                for (__m256& v : acc[t]) { v = _mm256_setzero_ps(); }
+            }
+            for (int g = 0; g < groups; ++g) {
+                const int live = slices - 8 * g < 8 ? slices - 8 * g : 8;
+                decode(r, g, live, group);
+                for (int t = 0; t < count; ++t) {
+                    const int token = first + t;
+                    acc[t][g & 3]   = _mm256_add_ps(
+                        acc[t][g & 3],
+                        slice_products<kForm>(x, token, g, live, group, dot(token, g, live, group)));
+                }
+            }
+            for (int t = 0; t < count; ++t) {
+                y[std::size_t(first + t) * y_stride + row] = butterfly8(acc[t]);
             }
         }
-        for (int t = 0; t < tokens; ++t) { y[std::size_t(t) * y_stride + row] = butterfly8(acc[t]); }
     }
 }
 
@@ -557,8 +568,8 @@ void q2_rows(const GgufCpuMatrix& w, const GgufCpuActivation& x, int row_begin, 
     rows_in_lane_order<Form::Whole>(w, x, row_begin, row_end, y, y_stride, decode, dot);
 }
 
-// The signed codes of a 32-value block: Q8_0's bytes, IQ4_NL's values, Q4_0's nibbles less 8 or
-// Q5_0's five bits less 16 (decode_slice's).
+// The codes of a 32-value block: Q8_0's bytes, IQ4_NL's values, Q4_0's nibbles less 8, Q5_0's five
+// bits less 16, or Q4_1's and Q5_1's unsigned codes (decode_slice's).
 template <QType F>
 inline __m256i block32_codes(const std::uint8_t* block) {
     if constexpr (F == QType::GGUF_IQ4_NL) {
@@ -566,33 +577,43 @@ inline __m256i block32_codes(const std::uint8_t* block) {
     } else if constexpr (F == QType::GGUF_Q8_0) {
         return _mm256_loadu_si256(reinterpret_cast<const __m256i*>(block + 2));
     } else {
-        const std::uint8_t* q = block + (F == QType::GGUF_Q5_0 ? 6 : 2);
+        constexpr bool offset = F == QType::GGUF_Q4_1 || F == QType::GGUF_Q5_1; // d and m
+        constexpr bool five   = F == QType::GGUF_Q5_0 || F == QType::GGUF_Q5_1;
+        const std::uint8_t* q = block + (offset ? 4 : 2) + (five ? 4 : 0);
         const __m128i bytes   = _mm_loadu_si128(reinterpret_cast<const __m128i*>(q));
         const __m128i nib     = _mm_set1_epi8(15);
         __m256i codes = _mm256_set_m128i(_mm_and_si128(_mm_srli_epi16(bytes, 4), nib), _mm_and_si128(bytes, nib));
-        if constexpr (F == QType::GGUF_Q5_0) {
-            codes = _mm256_or_si256(codes, _mm256_and_si256(bit_bytes(load32(block + 2)), _mm256_set1_epi8(16)));
-            return _mm256_sub_epi8(codes, _mm256_set1_epi8(16));
+        if constexpr (five) {
+            codes = _mm256_or_si256(codes, _mm256_and_si256(bit_bytes(load32(q - 4)), _mm256_set1_epi8(16)));
+        }
+        if constexpr (offset) {
+            return codes;
         } else {
-            return _mm256_sub_epi8(codes, _mm256_set1_epi8(8));
+            return _mm256_sub_epi8(codes, _mm256_set1_epi8(five ? 16 : 8));
         }
     }
 }
 
-// Q8_0, IQ4_NL, Q4_0 and Q5_0: a slice is a block.
+// Q8_0, IQ4_NL, Q4_0, Q5_0, Q4_1 and Q5_1: a slice is a block. The last two hold unsigned codes and
+// an offset, taken as the K-quants' minimum with the opposite sign.
 template <QType F>
 void block32_rows(const GgufCpuMatrix& w, const GgufCpuActivation& x, int row_begin, int row_end,
                   float* y, std::size_t y_stride) {
-    constexpr int bytes = gguf_block_shape(F).bytes;
-    const auto decode   = [](const std::uint8_t* row, int g, int live, Group& group) {
+    constexpr int bytes   = gguf_block_shape(F).bytes;
+    constexpr bool offset = F == QType::GGUF_Q4_1 || F == QType::GGUF_Q5_1;
+    const auto decode     = [](const std::uint8_t* row, int g, int live, Group& group) {
         group.factor[0] = halves_at(row + std::size_t(8 * g) * bytes, bytes, 0, live);
+        if constexpr (offset) {
+            group.factor[1] = _mm256_xor_ps(halves_at(row + std::size_t(8 * g) * bytes + 2, bytes, 0, live),
+                                            _mm256_set1_ps(-0.0F));
+        }
         for (int i = 0; i < 8; ++i) {
             if (i >= live) {
                 group.magnitude[i] = group.sign[i] = _mm256_setzero_si256();
                 continue;
             }
             const __m256i codes = block32_codes<F>(row + std::size_t(8 * g + i) * bytes);
-            group.magnitude[i]  = _mm256_sign_epi8(codes, codes);
+            group.magnitude[i]  = offset ? codes : _mm256_sign_epi8(codes, codes);
             group.sign[i]       = codes;
         }
     };
@@ -600,13 +621,280 @@ void block32_rows(const GgufCpuMatrix& w, const GgufCpuActivation& x, int row_be
         const std::int8_t* a = x.codes(t) + g * 256;
         __m256i u[8];
         for (int i = 0; i < 8; ++i) {
-            // A slice past the row's end has no codes: its sign bytes zero the activation.
+            // A slice past the row's end has no codes and reads no activation.
+            const __m256i v = i < live ? _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + 32 * i))
+                                       : _mm256_setzero_si256();
+            u[i] = dot_u8s8(group.magnitude[i], offset ? v : _mm256_sign_epi8(v, group.sign[i]));
+        }
+        const Dots d = halves8(u);
+        return _mm256_add_epi32(d.first, d.second);
+    };
+    rows_in_lane_order<offset ? Form::Minimum : Form::Whole>(w, x, row_begin, row_end, y, y_stride,
+                                                             decode, dot);
+}
+
+// Q1_0: a 128-value block is four slices of 32 bits each, so a group is two blocks and a row may end
+// after the first. A slice's products are its activations, negated where the bit is clear.
+inline void q1_rows(const GgufCpuMatrix& w, const GgufCpuActivation& x, int row_begin, int row_end,
+                    float* y, std::size_t y_stride) {
+    const auto decode = [](const std::uint8_t* row, int g, int live, Group& group) {
+        const std::uint8_t* block = row + std::size_t(2 * g) * 18;
+        const __m128 first        = _mm_set1_ps(half_at(block));
+        const __m128 second       = live > 4 ? _mm_set1_ps(half_at(block + 18)) : _mm_setzero_ps();
+        group.factor[0]           = _mm256_set_m128(second, first);
+        for (int i = 0; i < 8; ++i) {
+            // -1 where the bit is clear, +1 where it is set; nothing past the row's end.
+            group.sign[i] = i < live ? sign_bytes(~load32(block + (i / 4) * 18 + 2 + 4 * (i % 4)))
+                                     : _mm256_setzero_si256();
+        }
+    };
+    const auto dot = [&x](int t, int g, int live, const Group& group) {
+        const std::int8_t* a = x.codes(t) + g * 256;
+        const __m256i one    = _mm256_set1_epi8(1);
+        __m256i u[8];
+        for (int i = 0; i < 8; ++i) {
+            u[i] = i < live ? dot_u8s8(one, _mm256_sign_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(
+                                                                a + 32 * i)),
+                                                            group.sign[i]))
+                            : _mm256_setzero_si256();
+        }
+        const Dots d = halves8(u);
+        return _mm256_add_epi32(d.first, d.second);
+    };
+    rows_in_lane_order<Form::Whole>(w, x, row_begin, row_end, y, y_stride, decode, dot);
+}
+
+// Agention's trellis types: a 128-value block is four slices of 16 value pairs, so a group is two
+// blocks and a row may end after the first. Eight steps' states come out of 16 stream bytes at once:
+// 8 * bits stream bits are whole bytes, so the steps' offsets repeat every eight.
+template <QType F>
+struct TrellisSlices {
+    static constexpr TrellisShape kShape = trellis_shape(F);
+    static constexpr int kStream         = gguf_block_shape(F).bytes - 2;
+    static constexpr bool kBytes         = F == QType::GGUF_TQ2_T;
+
+    // Step j's state in lane j: the bytes that hold it, then the shift to its first bit.
+    static __m256i states(const std::uint8_t* from) {
+        alignas(32) static constexpr auto bytes = [] {
+            std::array<std::uint8_t, 32> out{};
+            for (int j = 0; j < 8; ++j) {
+                const int first = kBytes ? j : (7 - j) * kShape.bits / 8;
+                for (int b = 0; b < 4; ++b) {
+                    out[std::size_t(4 * j + b)] =
+                        kBytes ? std::uint8_t(b == 0 ? j + 1 : b == 1 ? j : 0x80) : std::uint8_t(first + b);
+                }
+            }
+            return out;
+        }();
+        alignas(32) static constexpr auto shifts = [] {
+            std::array<std::int32_t, 8> out{};
+            for (int j = 0; j < 8; ++j) { out[std::size_t(j)] = kBytes ? 0 : (7 - j) * kShape.bits % 8; }
+            return out;
+        }();
+        const __m256i window =
+            _mm256_broadcastsi128_si256(_mm_loadu_si128(reinterpret_cast<const __m128i*>(from)));
+        return _mm256_and_si256(
+            _mm256_srlv_epi32(_mm256_shuffle_epi8(window, _mm256_load_si256(reinterpret_cast<const __m256i*>(bytes.data()))),
+                              _mm256_load_si256(reinterpret_cast<const __m256i*>(shifts.data()))),
+            _mm256_set1_epi32(0x7FFF));
+    }
+
+    // The codebook's point of each lane's index, zero-extended.
+    static __m256i points(__m256i index) {
+        // Two bytes past the last point, which a gather of 32-bit words reads.
+        static const auto lut = [] {
+            std::array<std::uint16_t, TQ_LUT_POINTS + 1> out{};
+            for (std::size_t i = 0; i < TQ_LUT_POINTS; ++i) { out[i] = tq_lut_i8[i]; }
+            return out;
+        }();
+        return _mm256_and_si256(_mm256_i32gather_epi32(reinterpret_cast<const int*>(lut.data()), index, 2),
+                                _mm256_set1_epi32(0xFFFF));
+    }
+
+    // The four slices' codes of a block.
+    static void decode(const std::uint8_t* block, __m256i* codes) {
+        std::uint8_t stream[1 + kStream + 16];
+        stream[0] = block[2 + kStream - 1];
+        std::memcpy(stream + 1, block + 2, kStream);
+        std::memcpy(stream + 1 + kStream, block + 2, 16);
+        const __m256i hash = _mm256_set1_epi32(static_cast<int>(kTrellisHash));
+        constexpr int chunks = 8 / kShape.pairs; // of eight steps
+        const auto hashed    = [&](int chunk) {
+            const std::uint8_t* from =
+                kBytes ? stream + 8 * chunk : stream + 1 + (chunks - 1 - chunk) * kShape.bits;
+            return _mm256_mullo_epi32(states(from), hash);
+        };
+        for (int slice = 0; slice < 4; ++slice) {
+            if constexpr (kShape.pairs == 2) {
+                const __m256i x = hashed(slice);
+                codes[slice]    = _mm256_or_si256(
+                    points(_mm256_srli_epi32(x, 21)),
+                    _mm256_slli_epi32(points(_mm256_and_si256(_mm256_srli_epi32(x, 10), _mm256_set1_epi32(2047))), 16));
+            } else {
+                const __m256i low  = points(_mm256_srli_epi32(hashed(2 * slice), 21));
+                const __m256i high = points(_mm256_srli_epi32(hashed(2 * slice + 1), 21));
+                codes[slice]       = _mm256_permute4x64_epi64(_mm256_packus_epi32(low, high), 0xD8);
+            }
+        }
+    }
+};
+
+template <QType F>
+void trellis_rows(const GgufCpuMatrix& w, const GgufCpuActivation& x, int row_begin, int row_end,
+                  float* y, std::size_t y_stride) {
+    constexpr int bytes = gguf_block_shape(F).bytes;
+    const auto decode   = [](const std::uint8_t* row, int g, int live, Group& group) {
+        const std::uint8_t* block = row + std::size_t(2 * g) * bytes;
+        const __m128 first        = _mm_set1_ps(half_at(block) * TQ_LUT_I8_SCALE);
+        const __m128 second = live > 4 ? _mm_set1_ps(half_at(block + bytes) * TQ_LUT_I8_SCALE) : _mm_setzero_ps();
+        group.factor[0]     = _mm256_set_m128(second, first);
+        TrellisSlices<F>::decode(block, group.sign);
+        if (live > 4) {
+            TrellisSlices<F>::decode(block + bytes, group.sign + 4);
+        } else {
+            for (int i = 4; i < 8; ++i) { group.sign[i] = _mm256_setzero_si256(); }
+        }
+        for (int i = 0; i < 8; ++i) { group.magnitude[i] = _mm256_sign_epi8(group.sign[i], group.sign[i]); }
+    };
+    const auto dot = [&x](int t, int g, int live, const Group& group) {
+        const std::int8_t* a = x.codes(t) + g * 256;
+        __m256i u[8];
+        for (int i = 0; i < 8; ++i) {
+            // A slice past the row's end reads no activation.
             const __m256i v = i < live ? _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + 32 * i))
                                        : _mm256_setzero_si256();
             u[i] = dot_u8s8(group.magnitude[i], _mm256_sign_epi8(v, group.sign[i]));
         }
         const Dots d = halves8(u);
         return _mm256_add_epi32(d.first, d.second);
+    };
+    rows_in_lane_order<Form::Whole>(w, x, row_begin, row_end, y, y_stride, decode, dot);
+}
+
+// TernaryNet's blocks. A group's activation codes stand in dword order (CodeOrder::SliceDwords): vector i
+// holds values 4 i .. 4 i + 3 of the eight slices, so a lane of the eight products' sum is a slice's
+// dot. The codes are the stored digits, 0 .. 2 or 0 .. 4: each slice's sum of activation codes comes
+// off its dot once or twice. A P5_1 row may end after a group's first block.
+
+// T3_2: the two groups of 128 values from `group` on. Digit n of a byte x is the whole part of
+// 3 x_n / 256 with x_n = 3^n x mod 256. x + 128 keeps its 128 under the factor 3, so signed compares
+// with 86 and 171 give every digit.
+inline void ternary_codes_t3_2(const std::uint8_t* block, int group, __m256i* codes) {
+    const auto digit = [](__m256i x) {
+        return _mm256_abs_epi8(_mm256_add_epi8(_mm256_cmpgt_epi8(x, _mm256_set1_epi8(-43)),
+                                               _mm256_cmpgt_epi8(x, _mm256_set1_epi8(42))));
+    };
+    const auto triple  = [](__m256i x) { return _mm256_add_epi8(x, _mm256_add_epi8(x, x)); };
+    const __m256i bias = _mm256_set1_epi8(-128);
+    const std::uint8_t* qs = block + 12 + 24 * group;
+    const auto at = [](const std::uint8_t* p) { return _mm_loadu_si128(reinterpret_cast<const __m128i*>(p)); };
+    // Five digits of 16 bytes a group, four bytes a slice.
+    __m256i x = _mm256_xor_si256(_mm256_set_m128i(at(qs + 24), at(qs)), bias);
+    for (int n = 0; n < 5; ++n) {
+        codes[n] = digit(x);
+        x        = triple(x);
+    }
+    // Eight bytes a group, two a slice, then the two that hold four digits of two slices each.
+    const auto rest = [&](int g) {
+        std::uint16_t last;
+        std::memcpy(&last, block + 4 + 2 * (group + g), 2);
+        return _mm_insert_epi16(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(qs + 24 * g + 16)), last, 4);
+    };
+    __m256i t[5];
+    x = _mm256_xor_si256(_mm256_set_m128i(rest(1), rest(0)), bias);
+    for (__m256i& d : t) {
+        d = digit(x);
+        x = triple(x);
+    }
+    const __m256i t01 = _mm256_unpacklo_epi8(t[0], t[1]), t23 = _mm256_unpacklo_epi8(t[2], t[3]);
+    const __m256 low  = _mm256_castsi256_ps(_mm256_unpacklo_epi16(t01, t23)); // slices 0, 0, 1, 1
+    const __m256 high = _mm256_castsi256_ps(_mm256_unpackhi_epi16(t01, t23)); // slices 2, 2, 3, 3
+    codes[5] = _mm256_castps_si256(_mm256_shuffle_ps(low, high, _MM_SHUFFLE(2, 0, 2, 0)));
+    codes[6] = _mm256_castps_si256(_mm256_shuffle_ps(low, high, _MM_SHUFFLE(3, 1, 3, 1)));
+    codes[7] = _mm256_unpacklo_epi16(
+        t[4], _mm256_unpacklo_epi16(_mm256_unpackhi_epi8(t[0], t[1]), _mm256_unpackhi_epi8(t[2], t[3])));
+}
+
+// P5_1: two blocks of 128 values. Digit n of a fraction f of 256 is the whole part of 5 f_n / 256
+// with f_n = 5^n f mod 256. Every f is even: h = f / 2 < 128 has 5 f / 256 = (h + h / 4) / 32.
+inline void ternary_codes_p5_1(const std::uint8_t* blocks, __m256i* codes) {
+    const auto digits = [](__m256i h, int count, __m256i* out) {
+        for (int n = 0; n < count; ++n) {
+            const __m256i q = _mm256_add_epi8(
+                h, _mm256_and_si256(_mm256_srli_epi16(h, 2), _mm256_set1_epi8(0x1F)));
+            out[n]          = _mm256_and_si256(_mm256_srli_epi16(q, 5), _mm256_set1_epi8(7));
+            const __m256i h2 = _mm256_add_epi8(h, h);
+            h = _mm256_and_si256(_mm256_add_epi8(h, _mm256_add_epi8(h2, h2)), _mm256_set1_epi8(0x7F));
+        }
+    };
+    const auto pair = [&](int offset) {
+        return _mm256_castsi256_ps(_mm256_set_m128i(
+            _mm_loadu_si128(reinterpret_cast<const __m128i*>(blocks + 40 + offset)),
+            _mm_loadu_si128(reinterpret_cast<const __m128i*>(blocks + offset))));
+    };
+    const __m256 a = pair(0), b = pair(16);
+    const __m256i first  = _mm256_castps_si256(_mm256_shuffle_ps(a, b, _MM_SHUFFLE(2, 0, 2, 0)));
+    const __m256i second = _mm256_castps_si256(_mm256_shuffle_ps(a, b, _MM_SHUFFLE(3, 1, 3, 1)));
+    const __m256i half   = _mm256_set1_epi8(0x7F);
+    digits(_mm256_and_si256(_mm256_srli_epi16(first, 1), half), 3, codes);
+    digits(_mm256_and_si256(_mm256_srli_epi16(second, 1), half), 3, codes + 3);
+    // The last eight values of a slice: both bytes' lowest bits and three of the block's 48 high bits
+    // (field m at bit 3 m), here at bits 4 .. 6 of a byte.
+    const auto fields = [&](const std::uint8_t* high) {
+        const __m256i bytes = _mm256_setr_epi8(0, 1, 0, 1, 0, 1, 1, 2, 1, 2, 1, 2, 2, 3, 2, 3, // m = 0 .. 7
+                                               3, 4, 3, 4, 3, 4, 4, 5, 4, 5, 4, 5, 5, 6, 5, 6);
+        const __m256i shift = _mm256_setr_epi16(1 << 12, 1 << 9, 1 << 6, 1 << 11, 1 << 8, 1 << 5, 1 << 10, 1 << 7,
+                                                1 << 12, 1 << 9, 1 << 6, 1 << 11, 1 << 8, 1 << 5, 1 << 10, 1 << 7);
+        const __m256i all = _mm256_broadcastsi128_si256(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(high)));
+        return _mm256_srli_epi16(_mm256_mullo_epi16(_mm256_shuffle_epi8(all, bytes), shift), 8);
+    };
+    const __m256i three = _mm256_permute4x64_epi64(
+        _mm256_packus_epi16(fields(blocks + 32), fields(blocks + 72)), 0xD8);
+    const __m256i one = _mm256_set1_epi8(1);
+    __m256i h = _mm256_and_si256(three, _mm256_set1_epi8(0x70));
+    h = _mm256_or_si256(h, _mm256_slli_epi16(_mm256_and_si256(first, one), 2));
+    h = _mm256_or_si256(h, _mm256_slli_epi16(_mm256_and_si256(second, one), 3));
+    digits(h, 2, codes + 6);
+}
+
+template <QType F>
+void ternary_rows(const GgufCpuMatrix& w, const GgufCpuActivation& x, int row_begin, int row_end,
+                  float* y, std::size_t y_stride) {
+    constexpr bool three = F == QType::GGUF_T3_2;
+    const auto decode    = [](const std::uint8_t* row, int g, int live, Group& group) {
+        float first, second;
+        if constexpr (three) {
+            const std::uint8_t* block = row + std::size_t(g / 2) * 108;
+            first                     = t3_2_grid[block[2 * (g % 2)]];
+            second                    = t3_2_grid[block[2 * (g % 2) + 1]];
+            ternary_codes_t3_2(block, 2 * (g % 2), group.magnitude);
+        } else {
+            const std::uint8_t* blocks = row + std::size_t(g) * 80;
+            std::uint8_t last[80]{};
+            if (live == 4) {
+                std::memcpy(last, blocks, 40);
+                blocks = last;
+            }
+            first                      = half_at(blocks + 38);
+            second                     = half_at(blocks + 78);
+            ternary_codes_p5_1(blocks, group.magnitude);
+        }
+        group.factor[0] = _mm256_set_m128(_mm_set1_ps(second), _mm_set1_ps(first));
+    };
+    const auto dot = [&x](int t, int g, int live, const Group& group) {
+        const std::int8_t* a = x.codes(t) + g * 256;
+        const auto at        = [a](int i) { return _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + 32 * i)); };
+#if defined(NINFER_GGUF_CPU_AVX_VNNI) || defined(NINFER_GGUF_CPU_AVX512_VNNI)
+        __m256i dots = dot_u8s8(group.magnitude[0], at(0));
+        for (int i = 1; i < 8; ++i) { dots = dot_add_u8s8(dots, group.magnitude[i], at(i)); }
+#else
+        // Sixteen products of at most 4 x 127 a lane fit in 16 bits.
+        __m256i words = _mm256_maddubs_epi16(group.magnitude[0], at(0));
+        for (int i = 1; i < 8; ++i) { words = _mm256_add_epi16(words, _mm256_maddubs_epi16(group.magnitude[i], at(i))); }
+        const __m256i dots = _mm256_madd_epi16(words, _mm256_set1_epi16(1));
+#endif
+        const __m256i sums = live_ints(x.sums(t) + 8 * g, live);
+        return _mm256_sub_epi32(dots, three ? sums : _mm256_slli_epi32(sums, 1));
     };
     rows_in_lane_order<Form::Whole>(w, x, row_begin, row_end, y, y_stride, decode, dot);
 }
@@ -811,10 +1099,9 @@ void nvfp4_rows(const GgufCpuMatrix& w, const GgufCpuActivation& x, int row_begi
     rows_in_lane_order<Form::SixK>(w, x, row_begin, row_end, y, y_stride, decode, dot);
 }
 
-// Every format's rows, from rows_scalar past kMaxTokens tokens or for a format without vector rows.
+// Every format's rows, from rows_scalar for a format without vector rows.
 inline void rows_x86(const GgufCpuMatrix& w, const GgufCpuActivation& x, int row_begin, int row_end,
                      float* y, std::size_t y_stride) {
-    if (x.tokens() > kMaxTokens) { return rows_scalar(w, x, row_begin, row_end, y, y_stride); }
     switch (w.format) {
     case QType::GGUF_IQ1_S: return iq_rows<QType::GGUF_IQ1_S>(w, x, row_begin, row_end, y, y_stride);
     case QType::GGUF_IQ1_M: return iq_rows<QType::GGUF_IQ1_M>(w, x, row_begin, row_end, y, y_stride);
@@ -834,12 +1121,23 @@ inline void rows_x86(const GgufCpuMatrix& w, const GgufCpuActivation& x, int row
     case QType::GGUF_Q8_0: return block32_rows<QType::GGUF_Q8_0>(w, x, row_begin, row_end, y, y_stride);
     case QType::GGUF_Q4_0: return block32_rows<QType::GGUF_Q4_0>(w, x, row_begin, row_end, y, y_stride);
     case QType::GGUF_Q5_0: return block32_rows<QType::GGUF_Q5_0>(w, x, row_begin, row_end, y, y_stride);
+    case QType::GGUF_Q4_1: return block32_rows<QType::GGUF_Q4_1>(w, x, row_begin, row_end, y, y_stride);
+    case QType::GGUF_Q5_1: return block32_rows<QType::GGUF_Q5_1>(w, x, row_begin, row_end, y, y_stride);
+    case QType::GGUF_Q1_0: return q1_rows(w, x, row_begin, row_end, y, y_stride);
     case QType::GGUF_Q4_K: return k_rows<QType::GGUF_Q4_K>(w, x, row_begin, row_end, y, y_stride);
     case QType::GGUF_Q5_K: return k_rows<QType::GGUF_Q5_K>(w, x, row_begin, row_end, y, y_stride);
     case QType::GGUF_Q6_K: return k_rows<QType::GGUF_Q6_K>(w, x, row_begin, row_end, y, y_stride);
     case QType::GGUF_Q2_K: return q2k_rows(w, x, row_begin, row_end, y, y_stride);
     case QType::GGUF_Q3_K: return q3k_rows(w, x, row_begin, row_end, y, y_stride);
     case QType::GGUF_NVFP4: return nvfp4_rows(w, x, row_begin, row_end, y, y_stride);
+    case QType::GGUF_TQ2_T: return trellis_rows<QType::GGUF_TQ2_T>(w, x, row_begin, row_end, y, y_stride);
+    case QType::GGUF_TQK6: return trellis_rows<QType::GGUF_TQK6>(w, x, row_begin, row_end, y, y_stride);
+    case QType::GGUF_TQK7: return trellis_rows<QType::GGUF_TQK7>(w, x, row_begin, row_end, y, y_stride);
+    case QType::GGUF_TQP5: return trellis_rows<QType::GGUF_TQP5>(w, x, row_begin, row_end, y, y_stride);
+    case QType::GGUF_TQP6: return trellis_rows<QType::GGUF_TQP6>(w, x, row_begin, row_end, y, y_stride);
+    case QType::GGUF_TQP7: return trellis_rows<QType::GGUF_TQP7>(w, x, row_begin, row_end, y, y_stride);
+    case QType::GGUF_T3_2: return ternary_rows<QType::GGUF_T3_2>(w, x, row_begin, row_end, y, y_stride);
+    case QType::GGUF_P5_1: return ternary_rows<QType::GGUF_P5_1>(w, x, row_begin, row_end, y, y_stride);
     default: return rows_scalar(w, x, row_begin, row_end, y, y_stride);
     }
 }

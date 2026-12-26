@@ -34,6 +34,7 @@ struct DeviceRouteBand {
 struct DeviceRouteProfile {
     std::string hardware_class;
     std::int32_t multiprocessors = 0;
+    std::int32_t memory_bus_bits = 0; // 0: not recorded, any width
     std::string origin;
     std::map<std::string, std::vector<DeviceRouteBand>, std::less<>> routes;
 };
@@ -48,6 +49,11 @@ void install_device_route_profile(std::shared_ptr<const DeviceRouteProfile> prof
 // Whether device_route_schedule() answers for `key` at `width` from a measurement: a band of the
 // current device's profile reaches the width, or a DeviceRouteForce names the key.
 [[nodiscard]] bool device_route_measured(std::string_view key, std::int32_t width);
+
+// Whether device_route_schedule() answers `schedule` for `key` at some width of first..last, which
+// a workspace plan asks of the widths it covers.
+[[nodiscard]] bool device_route_takes(std::string_view key, std::string_view schedule,
+                                      std::int32_t first, std::int32_t last);
 
 // Calibration times candidate schedules with the compiled routes bypassed: while a scope is alive,
 // device_route_schedule() answers `schedule` for `key` whatever the installed profile says.

@@ -24,11 +24,16 @@ and an output head reduction):
 
 `HF_DIR` holds the release's `config.json`, `tokenizer.json`, `tokenizer_config.json`,
 `chat_template.jinja` and `generation_config.json` (no weights are read from it).
+
+`--source experts=FOLDER` takes the routed experts from OrbitQuant's calibration of the same model
+(`sources/orbitquant.py`, `ExpertPack`) in place of the GGUF's: STQ rows of 1.5 to 4 bits, of one
+width or of several in a layer, imported as stored. It needs the `orbitquant` package for the tables
+of the experts' input basis.
 """
 
 from __future__ import annotations
 
-import hashlib
+from functools import cache
 import json
 import re
 import struct
@@ -39,11 +44,15 @@ import torch
 
 from tools.artifact.formats import GGUF_FORMATS_BY_TYPE
 
-from .gguf_blocks import block_source
-from .methods import cast_direct, import_encoded
+from .gguf_blocks import (assign_matrix, expert_gate_up, fp32_source, matrix_source, refuse_rotated,
+                          table_digest, table_source as gguf_table_source,
+                          with_stored_experts)
+from .methods import cast_direct
+from .orbitquant import input_basis
 from .resources import _dump_json, _normalize_added_decoder, token_domain
 from .sources.gguf import GGUFFile
-from .sources.logical import EncodedRows, LogicalSource, array_source, select_rows
+from .sources.logical import LogicalSource
+from .sources.orbitquant import ExpertPack
 from .ternary import rows
 
 ARCHITECTURES = ("HYV4FlashForConditionalGeneration", "HYV4FlashForCausalLM")
@@ -56,11 +65,6 @@ RESOURCES = (
     "generation_config.json",
 )
 TABLE_TENSOR = "per_layer_token_embd.weight"
-SUPPORTED_TABLE_TYPES = {
-    "Q4_0": "gguf_q4_0",
-    "IQ4_NL": "gguf_iq4_nl",
-    "Q8_0": "gguf_q8_0",
-}
 SIGMOID_GATING = 2
 SPLIT_NAME = re.compile(r"(.*)-(\d{5})-of-(\d{5})\.gguf")
 P = "hy_v4_flash."
@@ -90,7 +94,8 @@ class Hy4GGUFShards:
             if path == paths[-1] and not path.exists():
                 continue
             self.files.append(GGUFFile(path))
-        if int(self.kv.get("split.count", 1)) != len(paths):
+        # A merged file may keep the count of the shards it was joined from.
+        if match is not None and int(self.kv.get("split.count", 1)) != len(paths):
             raise ValueError(f"{first}: split.count is {self.kv.get('split.count')}, "
                              f"{len(paths)} files named")
         self.path = first
@@ -271,8 +276,10 @@ def validate(gguf: Hy4GGUFShards, config: dict) -> dict:
     if kv.get("general.architecture") != "hy_v4_flash":
         raise ValueError(f"{gguf.path}: expected general.architecture == 'hy_v4_flash', "
                          f"found {kv.get('general.architecture')!r}")
+    # Some releases store the model's multi-token-prediction block after its layers. It is not read.
+    drafting = int(kv.get("hy_v4_flash.nextn_predict_layers", 0))
     expected = {
-        "block_count": config["num_hidden_layers"],
+        "block_count": config["num_hidden_layers"] + drafting,
         "embedding_length": config["hidden_size"],
         "feed_forward_length": config["intermediate_size"],
         "attention.head_count_kv": 1,
@@ -299,9 +306,11 @@ def validate(gguf: Hy4GGUFShards, config: dict) -> dict:
     for key, value in expected.items():
         if kv.get(P + key) != value:
             raise ValueError(f"{gguf.path}: {P}{key} is {kv.get(P + key)!r}, expected {value!r}")
-    if [bool(x) for x in kv.get(P + "attention.sliding_window_pattern", [])] != config["sliding_window_pattern"]:
+    layers = config["num_hidden_layers"]
+    if [bool(x) for x in kv.get(P + "attention.sliding_window_pattern", [])][:layers] != \
+            config["sliding_window_pattern"]:
         raise ValueError(f"{gguf.path}: sliding_window_pattern differs from config.json")
-    if [int(x) for x in kv.get(P + "attention.head_count", [])] != config["head_counts"]:
+    if [int(x) for x in kv.get(P + "attention.head_count", [])][:layers] != config["head_counts"]:
         raise ValueError(f"{gguf.path}: attention.head_count differs from config.json")
     for key, field in (
         ("rope.freq_base", "rope_theta"),
@@ -335,74 +344,24 @@ def _load_resources(root: Path, vocab: int, overrides: dict):
     return references, payloads, count, special
 
 
-def _direct_f32(gguf: Hy4GGUFShards, tensor: str, shape: tuple[int, ...]) -> LogicalSource:
-    info = gguf.info(tensor)
-    if info.type_name not in ("F32", "BF16", "F16"):
-        raise ValueError(f"{tensor}: expected float vector/matrix, found {info.type_name}")
-    values = gguf.file(tensor).read_direct(tensor).astype(np.float32).reshape(shape)
-    return array_source(torch.from_numpy(np.ascontiguousarray(values)), tensor)
+def _matrix(gguf: Hy4GGUFShards, tensor: str, shape: tuple[int, int]) -> LogicalSource:
+    refuse_rotated(gguf.kv, tensor)
+    return matrix_source(gguf.file(tensor), tensor, shape)
 
 
-def _matrix_or_direct(gguf: Hy4GGUFShards, tensor: str, shape: tuple[int, int]) -> tuple[LogicalSource, str | None]:
-    """Import either GGUF block rows (`None` direct_format) or direct BF16/F16/F32 (`bf16`)."""
-    info = gguf.info(tensor)
-    stored = (int(np.prod(info.shape[:-1])), info.shape[-1])
-    if stored != shape:
-        raise ValueError(f"{tensor}: stored {info.shape}, expected rows x columns {shape}")
-    if info.type_id in GGUF_FORMATS_BY_TYPE:
-        return block_source(gguf.file(tensor), tensor, shape, rows()), None
-    if info.type_name in ("BF16", "F16", "F32"):
-        values = gguf.file(tensor).read_direct(tensor).astype(np.float32).reshape(shape)
-        return array_source(torch.from_numpy(np.ascontiguousarray(values)), tensor), "bf16"
-    raise ValueError(f"{tensor}: unsupported tensor type {info.type_name}")
-
-
-def _stacked(parts: list[LogicalSource], label: str) -> LogicalSource:
-    k = parts[0].shape[1]
-    if any(len(p.shape) != 2 or p.shape[1] != k for p in parts):
-        raise ValueError(f"{label}: stacked parts must be matrices of one width")
-    starts = np.cumsum([0] + [p.shape[0] for p in parts]).tolist()
-
-    def pieces(begin: int, end: int):
-        for part, low, high in zip(parts, starts, starts[1:]):
-            a, b = max(begin, low), min(end, high)
-            if a < b:
-                yield part, a - low, b - low
-
-    def values(begin: int, end: int) -> torch.Tensor:
-        first, last = begin // k, -(-end // k)
-        flat = torch.cat([p.values(a * k, b * k) for p, a, b in pieces(first, last)])
-        return flat[begin - first * k:end - first * k]
-
-    def encoded(begin: int, end: int) -> EncodedRows:
-        blocks = [p.read_encoded(a, b) for p, a, b in pieces(begin, end)]
-        if len({b.format for b in blocks}) != 1:
-            raise ValueError(f"{label}: stacked parts are stored in different formats")
-        if len(blocks) == 1:
-            return blocks[0]
-        return EncodedRows(blocks[0].format, torch.cat([b.codes for b in blocks]),
-                           torch.cat([b.scales for b in blocks]))
-
-    return LogicalSource((starts[-1], k), label, values, encoded)
-
-
-def expert_gate_up(gguf: Hy4GGUFShards, layer: int, experts: int, width: int,
-                   latent: int) -> LogicalSource:
-    """Interleave `ffn_gate_exps` and `ffn_up_exps` per expert: [gate; up] for each expert."""
+def expert_banks(gguf: Hy4GGUFShards, layer: int, experts: int, width: int,
+                 hidden: int) -> list[tuple[str, int, LogicalSource]]:
+    """A block's `ffn_gate_exps` and `ffn_up_exps`: the bank `gate_up` of every expert's gate and up
+    rows (the name, an expert's rows, the source), or `gate` and `up` where the GGUF stores them in
+    different formats."""
 
     g = f"blk.{layer}."
-    gate, df_g = _matrix_or_direct(gguf, g + "ffn_gate_exps.weight", (experts * width, latent))
-    up, df_u = _matrix_or_direct(gguf, g + "ffn_up_exps.weight", (experts * width, latent))
-    if df_g is not None or df_u is not None:
-        raise ValueError(f"{g}: routed experts must be stored in GGUF blocks")
-    if gguf.info(g + "ffn_gate_exps.weight").type_id != gguf.info(g + "ffn_up_exps.weight").type_id:
-        raise ValueError(f"{g}: expert gate and up banks are stored in different formats")
-    both = _stacked([gate, up], f"{g}ffn_gate_exps+ffn_up_exps")
-    up_base = experts * width
-    spans = []
-    for e in range(experts):
-        spans += [(e * width, (e + 1) * width), (up_base + e * width, up_base + (e + 1) * width)]
-    return select_rows(both, tuple(spans))
+    gate = _matrix(gguf, g + "ffn_gate_exps.weight", (experts * width, hidden))
+    up = _matrix(gguf, g + "ffn_up_exps.weight", (experts * width, hidden))
+    both = expert_gate_up(gate, up, f"{g}ffn_gate_exps+ffn_up_exps", experts, width)
+    if both is None:
+        return [("gate", width, gate), ("up", width, up)]
+    return [("gate_up", 2 * width, both)]
 
 
 def _resolve_table_file(gguf: Hy4GGUFShards | None, engram: GGUFFile | None) -> GGUFFile:
@@ -416,26 +375,17 @@ def _resolve_table_file(gguf: Hy4GGUFShards | None, engram: GGUFFile | None) -> 
                      "or pass --source engram=ENGRAM.gguf")
 
 
-def table_info(table: GGUFFile, total_rows: int, head_dim: int) -> tuple[str, int]:
-    info = table.info(TABLE_TENSOR)
-    if info.shape != (total_rows, head_dim) or info.type_name not in SUPPORTED_TABLE_TYPES:
-        raise ValueError(f"{table.path}: {TABLE_TENSOR} is {info.type_name} {info.shape}; "
-                         f"expected one of {sorted(SUPPORTED_TABLE_TYPES)} ({total_rows}, {head_dim})")
-    return SUPPORTED_TABLE_TYPES[info.type_name], info.nbytes
+def table_source(table: GGUFFile, total_rows: int, head_dim: int) -> LogicalSource:
+    """The Engram table's rows as the GGUF stores them: ggml blocks, BF16, or FP8 codes."""
 
-
-def table_digest(table: GGUFFile) -> str:
-    digest = hashlib.sha256()
-    step = 1 << 28
-    size = table.info(TABLE_TENSOR).nbytes
-    for begin in range(0, size, step):
-        digest.update(table.tensor_bytes(TABLE_TENSOR, begin, min(begin + step, size)))
-    return digest.hexdigest()
+    return gguf_table_source(table, TABLE_TENSOR, (total_rows, head_dim))
 
 
 def build_model(base, gguf: Hy4GGUFShards | None, *, components=("text", "engram"),
-                engram: GGUFFile | None = None, resource_overrides=None):
-    """Build Hy4-Flash's logical Model for `text`, `engram`, or `text,engram`."""
+                engram: GGUFFile | None = None, resource_overrides=None,
+                experts: ExpertPack | None = None):
+    """Build Hy4-Flash's logical Model for `text`, `engram`, or `text,engram`. `experts` replaces the
+    GGUF's routed experts with OrbitQuant's STQ rows of the same model's."""
 
     from .model import Model, Parameter
 
@@ -446,6 +396,9 @@ def build_model(base, gguf: Hy4GGUFShards | None, *, components=("text", "engram
         raise ValueError("--components with text requires --source gguf=SHARD1.gguf")
 
     config = text_config(base.config)
+    if gguf is not None:
+        config = with_stored_experts(config, gguf, P + "expert_count", "n_routed_experts",
+                                     "num_experts_per_tok")
     constants = validate(gguf, config) if gguf is not None else {}
     has_engram = bool(config["engram_layer_ids"])
 
@@ -458,7 +411,7 @@ def build_model(base, gguf: Hy4GGUFShards | None, *, components=("text", "engram
         table_file = _resolve_table_file(gguf, engram)
         total_rows = constants["total_rows"] if constants else int(table_file.info(TABLE_TENSOR).shape[0])
         head_dim = config["engram_head_dim"]
-        table_fmt, _ = table_info(table_file, total_rows, head_dim)
+        table = table_source(table_file, total_rows, head_dim)
         engram_cfg = {
             "architectures": [TABLE_ARCHITECTURE],
             "model_type": "hy4_flash_engram",
@@ -466,8 +419,8 @@ def build_model(base, gguf: Hy4GGUFShards | None, *, components=("text", "engram
             "layer_rows": list(constants["layer_rows"]) if constants else [],
             "rows": total_rows,
             "row_width": head_dim,
-            "format": table_fmt,
-            "table_sha256": table_digest(table_file),
+            "format": "bf16" if table.read_encoded is None else table.read_encoded(0, 1).format,
+            "table_sha256": table_digest(table_file, TABLE_TENSOR),
         }
         comp_records["engram"] = {"config": engram_cfg}
         if constants:
@@ -501,8 +454,8 @@ def build_model(base, gguf: Hy4GGUFShards | None, *, components=("text", "engram
         table_file = _resolve_table_file(gguf, engram)
         total_rows = comp_records["engram"]["config"]["rows"]
         head_dim = config["engram_head_dim"]
-        src = block_source(table_file, TABLE_TENSOR, (total_rows, head_dim), rows())
-        model.add(Parameter("engram/table", (total_rows, head_dim), src))
+        model.add(Parameter("engram/table", (total_rows, head_dim),
+                            table_source(table_file, total_rows, head_dim)))
 
     if "text" not in selected:
         return model
@@ -526,11 +479,12 @@ def build_model(base, gguf: Hy4GGUFShards | None, *, components=("text", "engram
         if source is not None:
             model.add(Parameter(name, shape, source, inputs=tuple(inputs)))
         else:
-            src, df = _matrix_or_direct(gguf, tensor, shape)
-            model.add(Parameter(name, shape, src, inputs=tuple(inputs), direct_format=df))
+            src = _matrix(gguf, tensor, shape)
+            model.add(Parameter(name, shape, src, inputs=tuple(inputs)))
 
     def vector(name: str, tensor: str, shape: tuple[int, ...]):
-        model.add(Parameter(name, shape, _direct_f32(gguf, tensor, shape), direct_format="fp32"))
+        model.add(Parameter(name, shape, fp32_source(gguf.file(tensor), tensor, shape),
+                            direct_format="fp32"))
 
     matrix("text/token_embedding", "token_embd.weight", (vocab, h))
     matrix("text/output_head", "output.weight", (vocab, h), ("text/final_hidden",))
@@ -608,9 +562,15 @@ def build_model(base, gguf: Hy4GGUFShards | None, *, components=("text", "engram
                 vector(m + "router_bias", g + "exp_probs_b.bias", (e,))
             matrix(m + "routed_down", g + "ffn_routed_down.weight", (lat, h), (m + "input",))
             matrix(m + "routed_up", g + "ffn_routed_up.weight", (h, lat), (m + "routed_out",))
-            matrix(m + "gate_up", None, (e * 2 * w, lat), (m + "routed_in",),
-                   expert_gate_up(gguf, i, e, w, lat))
-            matrix(m + "down", g + "ffn_down_exps.weight", (e * lat, w), (m + "product",))
+            if experts is not None:
+                matrix(m + "gate_up", None, (e * 2 * w, lat), (m + "routed_in",),
+                       experts.matrix(i, "gate_up", (e * 2 * w, lat)))
+                matrix(m + "down", None, (e * lat, w), (m + "product",),
+                       experts.matrix(i, "down", (e * lat, w)))
+            else:
+                for name, rows, source in expert_banks(gguf, i, e, w, lat):
+                    matrix(m + name, None, (e * rows, lat), (m + "routed_in",), source)
+                matrix(m + "down", g + "ffn_down_exps.weight", (e * lat, w), (m + "product",))
             matrix(m + "shared_gate", g + "ffn_gate_shexp.weight", (s, h), (m + "input",))
             matrix(m + "shared_up", g + "ffn_up_shexp.weight", (s, h), (m + "input",))
             matrix(m + "shared_down", g + "ffn_down_shexp.weight", (h, s), (m + "shared_product",))
@@ -619,23 +579,38 @@ def build_model(base, gguf: Hy4GGUFShards | None, *, components=("text", "engram
 
 
 def hy4_flash_gguf(model, recipe, sources):
-    """Every matrix keeps its GGUF blocks (or BF16 if stored unquantized); vectors are FP32."""
+    """Every matrix keeps its GGUF blocks (or BF16 if stored unquantized); vectors are FP32. With the
+    source `experts` the routed experts are OrbitQuant's STQ rows, as stored, and their Uses carry the
+    tables that take an input into the rows' basis."""
 
     if "text" in model.components:
         if model.components["text"]["config"].get("architectures") != [CANONICAL_ARCHITECTURE]:
             raise ValueError("the hy4_flash_gguf recipe requires a Hy4-Flash model")
+    experts = sources.get("experts") if "text" in model.components else None
+
+    @cache
+    def basis(width):
+        tables = input_basis(experts.basis_config(), width)
+        permutation, signs = tables["rpbh_permutation"], tables["rpbh_signs"]
+        rounds, _, block = signs.shape
+        experts.check_basis(rounds, block, permutation.data, signs.data)
+        return tables
+
     formats = {}
     for name, parameter in model.parameters.items():
         if parameter.direct_format == "fp32" and not parameter.projection:
             recipe.assign(name, format="fp32", method=cast_direct, source=parameter.source)
             continue
-        if parameter.source.read_encoded is None:
-            formats[name] = "bf16"
-            recipe.assign(name, format="bf16", method=cast_direct, source=parameter.source)
+        if experts is not None and name.endswith(("/moe/gate_up", "/moe/down")):
+            _, _, layer, _, bank = name.split("/")
+            recipe.scatter(name, [(rows.format, rows.source, rows.runs())
+                                  for rows in experts.bank(int(layer), bank, parameter.shape)])
+            recipe.assign(name, activation_policy="AllowA8")
+            for input_name in parameter.inputs:
+                recipe.use(name, input_name, auxiliaries=basis(parameter.shape[1]))
             continue
-        fmt = formats[name] = parameter.source.read_encoded(0, 1).format
-        recipe.assign(name, format=fmt, method=import_encoded, source=parameter.source,
-                      **({"activation_policy": "AllowA8"} if parameter.projection else {}))
+        formats[name] = assign_matrix(recipe, name, parameter.source,
+                                      "AllowA8" if parameter.projection else None)
 
     if "text" not in model.components:
         return

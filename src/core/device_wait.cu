@@ -2,6 +2,7 @@
 
 #include "core/device.h"
 #include "core/host_service_watch.h"
+#include "core/mapped_host_copy.h"
 
 #include <cuda_runtime.h>
 
@@ -487,9 +488,24 @@ void stop_probing() noexcept {
 
 } // namespace
 
+bool serialized_copy_queue() noexcept {
+#ifdef _WIN32
+    return true;
+#else
+    // WSL2 reaches the GPU through the dxgkrnl device; a native Linux driver has no such node.
+    static const bool wsl = ::access("/dev/dxg", F_OK) == 0;
+    return wsl;
+#endif
+}
+
 std::chrono::milliseconds device_stall_limit() {
     static const std::chrono::milliseconds limit = stall_limit_from_environment();
     return limit;
+}
+
+std::uint64_t host_answer_limit_ns() {
+    if (!serialized_copy_queue()) { return 0; }
+    return static_cast<std::uint64_t>(to_ns(device_stall_limit())) * 3 / 2;
 }
 
 DeviceWaitScope::DeviceWaitScope(const char* kind) noexcept : state_(watched_state()) {
@@ -522,6 +538,21 @@ cudaError_t wait_for_stream(cudaStream_t stream) noexcept {
 cudaError_t wait_for_event(cudaEvent_t event) noexcept {
     const DeviceWaitScope scope("an event");
     return cudaEventSynchronize(event);
+}
+
+bool cuda_stage_sync_from_environment() noexcept {
+    const char* value = std::getenv("NINFER_CUDA_STAGE_SYNC");
+    return value != nullptr && std::strcmp(value, "1") == 0;
+}
+
+void trace_cuda_stage(const char* stage, const char* file, int line) noexcept {
+    int device = -1;
+    cuda_check(cudaGetDevice(&device), stage, file, line);
+    const auto status = wait_for_device();
+    std::fprintf(stderr, "[cuda-stage] device=%d stage=%s status=%s %s:%d\n", device, stage,
+                 cudaGetErrorName(status), file, line);
+    std::fflush(stderr);
+    cuda_check(status, stage, file, line);
 }
 
 cudaError_t wait_for_device() noexcept {

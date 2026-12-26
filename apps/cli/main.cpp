@@ -435,6 +435,7 @@ int main(int argc, char** argv) {
         engine_options.max_context              = cli.max_context;
         engine_options.kv_capacity              = cli.kv_capacity;
         engine_options.kv_host_tier             = cli.kv_host_tier;
+        engine_options.kv_recall                = cli.kv_recall;
         engine_options.prefill_chunk            = cli.prefill_chunk;
         engine_options.kv_cache                 = cli.kv_cache;
         engine_options.kv_cache_automatic       = cli.kv_cache_automatic;
@@ -445,6 +446,7 @@ int main(int argc, char** argv) {
         engine_options.enable_vision            = cli.enable_vision;
         engine_options.vision_residency         = cli.vision_residency;
         engine_options.vision_max_merged_tokens = cli.vision_max_merged_tokens;
+        engine_options.vision_min_merged_tokens = cli.vision_min_merged_tokens;
         engine_options.vision_adaptive_video           = cli.vision_adaptive_video;
         engine_options.cuda_graph_mode          = cli.cuda_graph_mode;
         engine_options.gpu_clock_floor_mhz      = cli.gpu_clock_floor_mhz;
@@ -476,6 +478,8 @@ int main(int argc, char** argv) {
         engine_options.nvfp4_w4a16              = cli.nvfp4_w4a16;
         engine_options.prefill_cublas           = cli.prefill_cublas;
         engine_options.fast_prefill             = cli.fast_prefill;
+        engine_options.gguf_shared_scales       = cli.gguf_shared_scales;
+        engine_options.int4_w4a8                = cli.int4_w4a8;
         engine_options.prefill_cublas_projections = cli.prefill_cublas_projections;
         // One CLI invocation owns exactly one request, so retained cross-request context has no
         // consumer and must not reserve an extra Device StateImage or run terminal capture.

@@ -80,9 +80,11 @@ these formats ([`cmake/NinferFFmpeg.cmake`](../cmake/NinferFFmpeg.cmake)):
 Decoding ignores audio tracks. A file in another format returns HTTP 400 `invalid_media`.
 `tests/test_media_decode.cpp` decodes a sample of each listed format and refuses AVI, FFV1 video
 in Matroska and TIFF. The Windows archives decode through the FFmpeg DLLs they ship, which come from
-vcpkg and have a different set of formats; PNG images decode without FFmpeg there.
+vcpkg and read more formats; PNG images decode without FFmpeg there. On every build a file must hold
+its own pixels: a playlist or another text that names files or addresses gets the same HTTP 400.
 
 A JPEG, PNG or WebP image with an Exif orientation reaches the model upright, as a viewer shows it.
+A transparent image or animation reaches it over white, on every platform.
 
 Text and media requests use one complete-prompt context contract. After chat-template rendering and
 media-token expansion, the result must fit Engine `--max-context`. The Vision tower encodes a
@@ -91,6 +93,25 @@ prompt's items one at a time, so their merged tokens together are bounded only b
 tower has run, so together they take at most `--media-live-mib` (2 GiB holds about 170,000 merged
 Qwen tokens). There is no fixed image/video item-count limit: item count is admitted through
 aggregate source-byte, decoded-pixel, context and live-memory budgets.
+
+### Small images
+
+An image reaches the Vision tower at its own size unless the model's processor enlarges it, so a
+small screenshot takes few merged tokens and its small text and buttons are hard to read.
+`--vision-min-merged N` enlarges an image of fewer than `N` merged tokens to about `N`, aspect kept,
+within `--vision-max-merged` and the model's own bound. The default 0 keeps the model's size. Images
+at `detail: low` and videos keep their sizes; Gemma 4 takes the next of its budgets 70, 140, 280,
+560, 1120. The added tokens are prompt tokens: they take context and prompt time.
+
+Qwen3.6-35B-A3B on an RTX 5070 with its experts in RAM, pictures of 448 x 320 pixels: 24 with seven
+random codes each in letters of 7 to 9 pixels, 24 with a letter of 10 pixels to point at, no
+thinking, 2026-12-26:
+
+| `--vision-min-merged` | Prompt tokens | First token (median) | Codes read | Letters within 8 pixels | Median error |
+|---:|---:|---:|---:|---:|---:|
+| 0 | 170 | 0.41 s | 49.4% | 4 of 24 | 13.8 px |
+| 512 | 570 | 0.60 s | 81.0% | 19 of 24 | 4.8 px |
+| 1024 | 1,094 | 0.76 s | 85.1% | 23 of 24 | 2.0 px |
 
 ### Adaptive video geometry
 
@@ -140,7 +161,9 @@ DeepSeek-V4.1 (the 1017 Coder, IQ2_XXS) ran with host experts and without its En
 Mistral 5 Nano ran with host experts; its tower encodes the 1,280x960 image to 1,610 tokens. Its
 replies, 24 tokens of reasoning, were the same with the cache off and on; its responses carried
 no log probabilities. Muse Glimmer's tower encodes the 1,280x960 image to 1,530 tokens in 50
-blocks of width 1,536.
+blocks of width 1,536. With `--vision-residency overlay`, its block matrices occupy
+2,206 MiB of pinned memory and an 88 MiB device window. On an RTX 5090, encoding a 486-row
+image took 82.1 ms with the overlay and 82.5 ms with the resident tower.
 
 On CPU threads an image costs seconds, and a repeated one nothing: 4.46 s against 0.00 s for
 Qwen3.6-35B-A3B's 256-token one.

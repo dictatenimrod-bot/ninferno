@@ -8,7 +8,7 @@ roles to tensors.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from math import prod
+from math import gcd, prod
 import operator
 from types import MappingProxyType
 from typing import Sequence
@@ -24,6 +24,7 @@ from .formats import (
     Nvfp4Format,
     NumericFormat,
     QuantFormat,
+    TrellisFormat,
     get_format,
 )
 
@@ -101,7 +102,7 @@ class RowInterleavedGeometry:
 
 
 CONTIGUOUS_LE_V1 = Layout(
-    "contiguous_le_v1", 256, frozenset(("bf16", "fp32", "int32", "fp16", "uint16"))
+    "contiguous_le_v1", 256, frozenset(("bf16", "fp32", "int32", "fp16", "uint16", "int8"))
 )
 ROW_SPLIT_K128_V1 = Layout(
     "row_split_k128_v1",

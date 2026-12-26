@@ -1,7 +1,7 @@
 #pragma once
 
 // Loads a Mistral 5 Nano artifact for the tests on real artifacts: the routed experts where
-// `place` says, no MTP, draft head or vision tower.
+// `place` says, no vision tower, and the MTP block with its draft head only on request.
 #include "artifact/reader.h"
 #include "core/device.h"
 #include "models/mistral5/model.h"

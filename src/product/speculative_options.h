@@ -4,10 +4,14 @@
 #include "ninfer/model_enums.h"
 #include "product/option_layers.h"
 
+#include <charconv>
 #include <cmath>
+#include <cstdint>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <system_error>
+#include <vector>
 
 namespace ninfer::product {
 
@@ -40,6 +44,25 @@ namespace ninfer::product {
         return "dspine";
     }
     return "unknown";
+}
+
+// --batch-draft-tokens A,B,...: the most drafts a request in a round of two requests, of three and
+// so on.
+[[nodiscard]] inline std::vector<std::uint32_t> parse_batch_draft_tokens(std::string_view text) {
+    std::vector<std::uint32_t> drafts;
+    for (std::size_t start = 0;;) {
+        const std::size_t comma      = text.find(',', start);
+        const std::string_view piece = text.substr(start, comma - start);
+        std::uint32_t value          = 0;
+        const auto [end, error] = std::from_chars(piece.data(), piece.data() + piece.size(), value);
+        if (piece.empty() || error != std::errc{} || end != piece.data() + piece.size() ||
+            value > 15) {
+            throw std::invalid_argument("--batch-draft-tokens takes a list of 0..15");
+        }
+        drafts.push_back(value);
+        if (comma == std::string_view::npos) { return drafts; }
+        start = comma + 1;
+    }
 }
 
 // Copy drafting rides along with every drafter but DMTP, DSpark and DSpine unless the command line sets
@@ -124,8 +147,48 @@ inline void validate_speculative_cli_options(const SpeculativeOptions& options) 
         throw OptionConflict({"ngram-draft-tokens", "spec"},
                              "ngram drafting requires --spec mtp|dflash|dflash2|dspine");
     }
-    if (options.lookup_draft_tokens > 63) {
-        throw std::invalid_argument("--lookup-draft-tokens takes 1..63");
+    if (options.draft_gemv_order && (options.backend != SpeculativeBackend::DFlash2 ||
+                                     options.mtp_policy != MtpDraftPolicy::Fixed)) {
+        throw OptionConflict({"draft-gemv-order", "spec", "adaptive-mtp"},
+                             "--draft-gemv-order requires fixed --spec dflash2");
+    }
+    if (!options.batch_draft_tokens.empty() && options.backend != SpeculativeBackend::DFlash2) {
+        throw OptionConflict({"batch-draft-tokens", "spec"},
+                             "--batch-draft-tokens requires --spec dflash2");
+    }
+    if (options.draft_tree > 31) {
+        throw OptionConflict({"draft-tree"}, "--draft-tree needs 1..31 nodes");
+    }
+    if (options.draft_tree && (options.backend != SpeculativeBackend::DFlash2 ||
+                               options.mtp_policy != MtpDraftPolicy::Fixed ||
+                               options.draft_min_p || options.draft_min_joint_p)) {
+        throw OptionConflict({"draft-tree", "spec", "adaptive-mtp", "draft-min-p",
+                              "draft-min-joint-p"},
+                             "--draft-tree requires fixed --spec dflash2 without a probability floor");
+    }
+    if (options.draft_min_joint_p) {
+        if (options.draft_min_p) {
+            throw OptionConflict({"draft-min-joint-p", "draft-min-p"},
+                                 "choose either a cumulative or an individual draft floor");
+        }
+        if (options.backend != SpeculativeBackend::DFlash2) {
+            throw OptionConflict({"draft-min-joint-p", "spec"},
+                                 "--draft-min-joint-p requires --spec dflash2");
+        }
+        if (options.mtp_policy != MtpDraftPolicy::Fixed) {
+            throw OptionConflict({"draft-min-joint-p", "adaptive-mtp"},
+                                 "--draft-min-joint-p conflicts with --adaptive-mtp");
+        }
+    }
+    if (!options.draft_probes && options.backend != SpeculativeBackend::DFlash2) {
+        throw OptionConflict({"draft-probes", "spec"}, "--no-draft-probes requires --spec dflash2");
+    }
+    if (!options.draft_probes && options.mtp_policy != MtpDraftPolicy::Fixed) {
+        throw OptionConflict({"draft-probes", "adaptive-mtp"},
+                             "--no-draft-probes conflicts with --adaptive-mtp");
+    }
+    if (options.lookup_draft_tokens > 127) {
+        throw std::invalid_argument("--lookup-draft-tokens takes 1..127");
     }
     if (options.lookup_draft_tokens != 0 && options.lookup_ngram == 0) {
         throw OptionConflict({"lookup-draft-tokens", "lookup-ngram"},

@@ -20,7 +20,9 @@ namespace ninfer::ops::gguf {
 // (ggml_bridge_args.h): a new type recompiles the bridge's dispatch, not every type's kernels.
 enum class GgmlType : int {
     Q4_0    = 2,
+    Q4_1    = 3,
     Q5_0    = 6,
+    Q5_1    = 7,
     Q8_0    = 8,
     Q2_K    = 10,
     Q3_K    = 11,
@@ -38,8 +40,16 @@ enum class GgmlType : int {
     IQ1_M   = 29,
     MXFP4   = 39,
     NVFP4   = 40,
+    Q1_0    = 41,
     Q2_0    = 42,
+    T3_2    = 67,  // TernaryNet's ternary experts, among them P5_1 ones (moe_experts.h)
     PTQ1_0  = 143, // PrismML's ternary blocks (dense products only)
+    TQ2_T   = 144, // Agention's trellis types (routed experts only)
+    TQK6    = 145,
+    TQK7    = 146,
+    TQP5    = 147,
+    TQP6    = 148,
+    TQP7    = 149,
 };
 
 struct BlockShape {
@@ -52,6 +62,10 @@ struct BlockShape {
 // Streaming multiprocessors of the current device (cached per device).
 [[nodiscard]] int multiprocessor_count();
 
+// Agention's trellis types and T3_2, which have products over routed experts only.
+[[nodiscard]] constexpr bool is_expert_only(GgmlType type) {
+    return (type >= GgmlType::TQ2_T && type <= GgmlType::TQP7) || type == GgmlType::T3_2;
+}
 // Whether the integer tensor-core prefill kernel exists for the type's dense products. IQ1_M's and
 // MXFP4's wide dense products dequantize and take a BF16 GEMM; IQ1_M's routed experts do have one
 // (moe_matrix_supported), off sm_70.
@@ -97,6 +111,9 @@ struct VectorOutput {
     const float* gate          = nullptr; // GateProduct only
     std::int64_t gate_column_stride = 0;
     GateActivation activation       = GateActivation::Silu; // GateProduct only
+    // Multiplies every sum before the epilogue (Weight::multiplier): NVFP4 products, or any plane
+    // of store_plane.
+    float scale = 1.0f;
 };
 
 // out[r, c] <- epilogue(sum_k W[r, k] x[k, c]) for rows [0, rows) and columns [0, columns),
@@ -106,12 +123,15 @@ void vector_product(GgmlType type, const void* weight, std::int64_t row_bytes, i
                     const void* activation, int columns, const VectorOutput& out,
                     cudaStream_t stream);
 
-// One of vector_products' products: `rows` rows of `weight` times `activation` into `out`.
+// One of vector_products' products: `rows` rows of `weight` times `activation` into `out`. With
+// `row_map` (INT32 [rows], Weight::output_rows) output row r reads stored row row_map[r]: such a
+// product takes a call of its own, unfused; PTQ1_0 refuses it.
 struct VectorJob {
     const void* weight     = nullptr;
     int rows               = 0;
     const void* activation = nullptr;
     VectorOutput out;
+    const std::int32_t* row_map = nullptr;
 };
 inline constexpr int kMaxVectorJobs = 4;
 
@@ -121,15 +141,20 @@ void vector_products(GgmlType type, std::int64_t row_bytes, int k,
                      std::span<const VectorJob> products, int columns, cudaStream_t stream);
 
 // out[r, c] = act(gate_r . x_c) * (up_r . x_c) where gate row r and up row r are rows r and
-// rows + r of one parent of this type.
+// rows + r of one parent of this type. `scale` multiplies both sums first (Weight::multiplier, NVFP4
+// only).
 void vector_swiglu(GgmlType type, const void* weight, std::int64_t row_bytes, int rows, int k,
                    const void* activation, int columns, __nv_bfloat16* out,
                    std::int64_t out_column_stride, cudaStream_t stream,
-                   GateActivation gate_activation = GateActivation::Silu);
+                   GateActivation gate_activation = GateActivation::Silu, float scale = 1.0f);
 
 // Activation for the matrix kernel, laid out for the type's scale/sum schedule. Types that share a
 // schedule share an activation, see matrix_activation_layout().
 [[nodiscard]] int matrix_activation_layout(GgmlType type);
+// Lossy, off by default: the activations of wide dense matrix products hold one scale per 128 values
+// where they hold one per 32, and the kernels multiply by it once per 128. Process-wide, set before
+// the first product (EngineOptions::gguf_shared_scales; matrix_shares_scales in ggml_bridge_args.h).
+void set_matrix_shared_scales(bool on);
 // Whether the type's matrix activation keeps each 32 values' sum in F16 (Q4_0, Q4_1, Q5_1, Q4_K,
 // Q5_K, IQ1_S): a sum past 65504 is infinite there, so callers whose rows can reach it scale them.
 [[nodiscard]] bool matrix_activation_f16_sums(GgmlType type);
@@ -150,10 +175,13 @@ void quantize_matrix_activation(GgmlType type, const __nv_bfloat16* x, int k, in
 // kernel's 256-value steps. A matrix whose rows are shorter (row_bytes holds fewer than k values) is
 // read past each row's end into the next row, and past the last row into zeros the caller promises
 // (`tail`); its activation must be zero from the row width up to k (quantize_matrix_activation_padded).
+// `column_scales` (optional, FP32 [columns] on the device, NVFP4 only) multiplies each column's sums.
 void matrix_product(GgmlType type, const void* weight, std::int64_t row_bytes, int rows, int k,
                     const void* activation, int columns, float* out,
                     std::int64_t out_column_stride, void* fixup, cudaStream_t stream,
-                    bool tail = false);
+                    bool tail = false, const float* column_scales = nullptr);
+// `n` device floats of `value`.
+void fill_scales(float value, int n, float* out, cudaStream_t stream);
 // The 256-value step a padded matrix product covers for rows of `k` values.
 [[nodiscard]] int matrix_padded_k(int k);
 // The activation of a padded product: x BF16 [k, columns] quantized with zeros from k up to
@@ -165,9 +193,10 @@ void quantize_matrix_activation_padded(GgmlType type, const __nv_bfloat16* x, in
 void matrix_product_bf16(GgmlType type, const void* weight, std::int64_t row_bytes, int rows,
                          int k, const void* activation, int columns, __nv_bfloat16* out,
                          std::int64_t out_column_stride, float* partial, void* fixup,
-                         cudaStream_t stream, bool accumulate = false, bool tail = false);
+                         cudaStream_t stream, bool accumulate = false, bool tail = false,
+                         const float* column_scales = nullptr);
 
-// out <- epilogue(in) for an FP32 [rows, columns] plane whose columns are `in_column_stride` apart.
+// out <- epilogue(out.scale * in) for an FP32 [rows, columns] plane whose columns are `in_column_stride` apart.
 void store_plane(const float* in, std::int64_t in_column_stride, int rows, int columns,
                  const VectorOutput& out, cudaStream_t stream);
 
@@ -262,12 +291,33 @@ struct MoeOutput {
 void moe_vector_product(GgmlType type, const MoeTable& table, const MoeRouting& routing,
                         int max_active, int column_group, int per_token, const void* activation,
                         int columns, const MoeOutput& out, int chunk, cudaStream_t stream);
+
+// The columns a pass of a call of `tokens` tokens over routed experts: all of them up to eight
+// tokens, two up to 64, eight past that. Few pairs of a call of 9 to 64 tokens share an expert, and a
+// pass of four or eight columns holds registers for all of them. Over eight pairs of formats and
+// shapes with even and with skewed routes on an RTX 3090, 4090 and 5090, a product at two columns
+// took a median of 0 to 2% longer than at its best number (24% at most), at four 1 to 21% (65%) and
+// at eight 10 to 49% (105%).
+[[nodiscard]] constexpr int moe_columns(int tokens) {
+    if (tokens > kMaxVectorColumns && tokens <= 64) { return 2; }
+    return tokens <= 1 ? 1 : tokens <= 2 ? 2 : tokens <= 4 ? 4 : 8;
+}
+
 // silu(gate . x) * (up . x) of each pair into out [pairs][rows] (BF16): gate and up are two tables
-// of one block type.
+// of one block type. With `scales` (FP32 [experts][3] by expert id, NVFP4 only) the gate and up sums
+// are first multiplied by entries 0 and 1, as MoeDecodeUpArgs::scales are.
 void moe_vector_swiglu(GgmlType type, const MoeTable& gate, const MoeTable& up,
-                       const MoeRouting& routing, int max_active, int column_group,
+                       const MoeRouting& routing, int max_active, int column_group, int per_token,
                        const void* activation, int columns, __nv_bfloat16* out, int chunk,
-                       cudaStream_t stream, GateActivation gate_activation = GateActivation::Silu);
+                       cudaStream_t stream, GateActivation gate_activation = GateActivation::Silu,
+                       const float* scales = nullptr);
+// The same from gate and up tables of two block types, as a product each: `gate_rows`
+// ([pairs][rows] FP32) takes the gate products. Every row is the one-type kernel's, bit for bit.
+// Neither type reads a transposed activation (vector_activation_transposed).
+void moe_vector_swiglu_pair(GgmlType gate_type, GgmlType up_type, const MoeTable& gate,
+                            const MoeTable& up, const MoeRouting& routing, int max_active,
+                            int column_group, int per_token, const void* activation, int columns,
+                            float* gate_rows, __nv_bfloat16* out, int chunk, cudaStream_t stream);
 
 // One decode or verification call's experts (up to 8 tokens) in few launches: moe_decode_up writes
 // silu(gate . x) * (up . x) of every listed pair to `middle`, quantizing its tokens' BF16 inputs
@@ -282,9 +332,16 @@ void moe_vector_swiglu(GgmlType type, const MoeTable& gate, const MoeTable& up,
 // the down kernel (and list the second stage's slots, whose ids are final only then). The down
 // kernel of a prepared call runs one block a multiprocessor, whose warps share the experts' rows
 // evenly. Their arguments are in ggml_bridge_args.h.
+//
+// A prepared call of 9 to kMoeDecodeWideTokens tokens is wide: moe_decode_prep groups its pairs by
+// expert (MoeDecodePlace), and one up and one down launch serve them all, the up launch quantizing
+// the middles by place.
 void moe_decode_prep(GgmlType type, const MoeDecodePrepArgs& args, cudaStream_t stream);
 // Whether `type`'s decode kernels read transposed activations (MoeDecodeUpArgs::middle_transposed).
 [[nodiscard]] bool moe_decode_transposed(GgmlType type);
+// Whether a block of this device holds what a wide call's down launches of `down_type` rows over
+// middles of `width` values load.
+[[nodiscard]] bool moe_decode_wide(GgmlType down_type, int width);
 
 void moe_decode_up(GgmlType type, const MoeDecodeUpArgs& args, int chunk, cudaStream_t stream);
 void moe_decode_down(GgmlType type, const MoeDecodeDownArgs& args, int chunk, cudaStream_t stream);
@@ -308,6 +365,7 @@ struct MoeGroupedCall {
     void* state               = nullptr; // moe_grouped_state_bytes, zeroed once before the first call
     const float* weights      = nullptr; // [pairs]
     unsigned long long* fixed = nullptr; // [tokens][k]
+    const float* scales       = nullptr; // moe_vector_swiglu's
 };
 [[nodiscard]] bool moe_grouped_supported(GgmlType gate_up_type, GgmlType down_type, int k, int width,
                                          int tokens, int per_token, GateActivation gate_activation);
@@ -356,12 +414,11 @@ void moe_grouped_down(const MoeGroupedCall& call, cudaStream_t stream);
 // matrix kernel, infinity for one never measured.
 [[nodiscard]] double moe_vector_matrix_ratio(GgmlType type, int k, std::int64_t pairs,
                                              std::int64_t experts);
-// Whether a decode call's routed experts, [gate; up] products of `gate_up` (2 x width rows over
-// hidden) and down products of `down` (hidden rows over width), take no longer with both on the
-// vector kernels than with both on the matrix kernel: the products' ratios weighted by their
-// weights' bytes.
-[[nodiscard]] bool moe_vector_call_pays(GgmlType gate_up, GgmlType down, int hidden, int width,
-                                        std::int64_t pairs, std::int64_t experts);
+// Whether a decode call's routed experts, products of `gate` and `up` (width rows over hidden each)
+// and of `down` (hidden rows over width), take no longer with all on the vector kernels than with
+// all on the matrix kernel: the products' ratios weighted by their weights' bytes.
+[[nodiscard]] bool moe_vector_call_pays(GgmlType gate, GgmlType up, GgmlType down, int hidden,
+                                        int width, std::int64_t pairs, std::int64_t experts);
 // The activation is moe_matrix_activation(type, table.k, table.a4)'s.
 void moe_matrix_product(GgmlType type, const MoeTable& table, const MoeRouting& routing,
                         int max_active, int pairs, bool tail, const void* activation, float* out,
@@ -411,5 +468,10 @@ void dequantize_rows(GgmlType type, const void* weight, std::int64_t row_bytes, 
 void dequantize_rows(GgmlType type, const void* weight, std::int64_t row_bytes, int k,
                      const std::int32_t* row_ids, int rows, __half* out,
                      std::int64_t out_row_stride, cudaStream_t stream);
+// Rows row_ids[0, rows) of a BF16 table of k values a row, `out_row_stride` values apart.
+void bf16_rows(const __nv_bfloat16* table, int k, const std::int32_t* row_ids, int rows, float* out,
+               std::int64_t out_row_stride, cudaStream_t stream);
+void bf16_rows(const __nv_bfloat16* table, int k, const std::int32_t* row_ids, int rows,
+               __nv_bfloat16* out, std::int64_t out_row_stride, cudaStream_t stream);
 
 } // namespace ninfer::ops::gguf

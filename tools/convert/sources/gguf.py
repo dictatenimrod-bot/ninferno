@@ -15,7 +15,7 @@ per byte for the tail, as in ``ggml-quants.c`` ``dequantize_row_ptq1_0``.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from math import prod
 from pathlib import Path
 import re
@@ -25,7 +25,7 @@ from typing import Any, Sequence
 import numpy as np
 
 from tools.artifact.file_io import discard_cached_pages, pread_into
-from tools.artifact.formats import GGUF_FORMATS_BY_TYPE
+from tools.artifact.formats import GGUF_FORMATS_BY_TYPE, GGUF_TQ1_G, GGUF_TQ2_T
 
 
 GGUF_MAGIC = b"GGUF"
@@ -44,11 +44,19 @@ TYPE_I32 = 26
 TYPE_I64 = 27
 TYPE_PQ2_0 = 142
 TYPE_PTQ1_0 = 143
-# ggml block types that no recipe stores, but that a release may use for a tensor its recipe does
-# not take (DealignAI's Qwen4-35B-A3B Q4_K_M embeds its n-gram table as Q5_1). Their geometry
-# lets the reader size the tensor directory and check the file's length.
-TYPE_Q4_1 = 3
-TYPE_Q5_1 = 7
+TYPE_TQ1_G = GGUF_TQ1_G.ggml_type
+# llama.cpp weight types that every recipe reads as another type with the same values
+# (STORED_AS): the ternary types with 256-value blocks and one binary16 scale, and one E4M3 byte a
+# value.
+TYPE_TQ1_0 = 34
+TYPE_TQ2_0 = 35
+TYPE_F8_E4M3 = 43
+TYPE_Q2_0 = 42
+# TernaryNet's types of 27 and 81 levels (its llama.cpp fork): 128 values of one binary16 scale.
+TYPE_U27_1 = 66
+TYPE_U81_1 = 68
+TYPE_Q5_0 = 6
+TYPE_Q8_0 = 8
 
 # ggml block types stored unchanged in a `gguf_blocks_v1` object, keyed by GGUF type id.
 BLOCK_FORMATS = {
@@ -64,8 +72,11 @@ TYPE_NAMES = {
     TYPE_I64: "I64",
     TYPE_PQ2_0: "PQ2_0",
     TYPE_PTQ1_0: "PTQ1_0",
-    TYPE_Q4_1: "Q4_1",
-    TYPE_Q5_1: "Q5_1",
+    TYPE_TQ1_0: "TQ1_0",
+    TYPE_TQ2_0: "TQ2_0",
+    TYPE_F8_E4M3: "F8_E4M3",
+    TYPE_U27_1: "U27_1",
+    TYPE_U81_1: "U81_1",
     **{
         type_id: fmt.name.removeprefix("gguf_").upper()
         for type_id, fmt in BLOCK_FORMATS.items()
@@ -83,13 +94,25 @@ BLOCK_GEOMETRY = {
     TYPE_I64: (1, 8),
     TYPE_PQ2_0: (128, 34),
     TYPE_PTQ1_0: (128, 28),
-    TYPE_Q4_1: (32, 20),
-    TYPE_Q5_1: (32, 24),
+    TYPE_TQ1_0: (256, 54),
+    TYPE_TQ2_0: (256, 66),
+    TYPE_F8_E4M3: (1, 1),
+    TYPE_U27_1: (128, 80),
+    TYPE_U81_1: (128, 108),
     **{
         type_id: (fmt.block_elements, fmt.block_bytes)
         for type_id, fmt in BLOCK_FORMATS.items()
     },
 }
+# Types whose tensors GGUFFile presents as another type, converted as they are read without changing
+# a value: TQ1_0 and TQ2_0 as Q2_0 (each 256-value scale repeated for its four 64-value blocks),
+# F8_E4M3 as BF16, U27_1 (codes -13 .. 13) as Q5_0 and U81_1 (-40 .. 40) as Q8_0, whose four 32-value
+# blocks repeat the scale. PTQ1_0 has dense products of its own; a routed-expert bank
+# (`*_exps.weight`) of it becomes Q2_0.
+STORED_AS = {TYPE_TQ1_0: TYPE_Q2_0, TYPE_TQ2_0: TYPE_Q2_0, TYPE_F8_E4M3: TYPE_BF16,
+             TYPE_U27_1: TYPE_Q5_0, TYPE_U81_1: TYPE_Q8_0}
+# Types of a GGUF that no product of llama.cpp reads as a weight.
+NOT_WEIGHTS = {9: "Q8_1", 15: "Q8_K", 25: "I16", 28: "F64"}
 TERNARY_GROUP = 128
 TERNARY_TYPES = frozenset((TYPE_PQ2_0, TYPE_PTQ1_0))
 
@@ -135,6 +158,12 @@ class TensorInfo:
 
     @property
     def nbytes(self) -> int:
+        if self.type_id not in BLOCK_GEOMETRY:
+            name = NOT_WEIGHTS.get(self.type_id)
+            raise ValueError(
+                f"{self.name}: ggml type {self.type_id} ({name}) holds no weights in llama.cpp"
+                if name else f"{self.name}: unknown ggml type {self.type_id}"
+            )
         block_elements, block_bytes = BLOCK_GEOMETRY[self.type_id]
         if self.elements % block_elements:
             raise ValueError(
@@ -194,11 +223,21 @@ class _Cursor:
         return self.unpack(_SCALAR_FORMATS[type_id])[0]
 
 
+def _block_type(kv: dict[str, Any], wire: int) -> int:
+    # Loyal's Muse Glimmer dialect assigns 144 to TQ1_G. Agention uses that
+    # number for TQ2_T expert banks, with a different block length.
+    if wire == GGUF_TQ2_T.ggml_type and kv.get("general.architecture") == "muse-glimmer":
+        return TYPE_TQ1_G
+    return wire
+
+
 class GGUFFile:
     """Parse the header of a GGUF v3 file and read its tensor bytes on request.
 
     Every read returns a fresh array of exactly the requested bytes and then drops them from the
-    page cache, so a pass over a file larger than RAM holds one request at a time.
+    page cache, so a pass over a file larger than RAM holds one request at a time. A tensor of a
+    type in STORED_AS appears as that type, and its reads return the converted bytes; `stored`
+    keeps the file's own directory entries.
     """
 
     def __init__(self, path: str | Path) -> None:
@@ -238,9 +277,11 @@ class GGUFFile:
             if len(shape) > 2:
                 outer = next((i for i, d in enumerate(shape[:-1]) if d != 1), len(shape) - 1)
                 shape = shape[outer:]
+            type_id = _block_type(kv, type_id)
             tensors[name] = TensorInfo(name, shape, type_id, offset)
         self.kv = kv
-        self.tensors = tensors
+        self.stored = tensors
+        self.tensors = {name: _presented(info) for name, info in tensors.items()}
         self.alignment = int(kv.get("general.alignment", DEFAULT_ALIGNMENT))
         self.header_bytes = cursor.position
         self.data_offset = align_up(self.header_bytes, self.alignment)
@@ -264,7 +305,7 @@ class GGUFFile:
     def truncated(self) -> bool:
         """Whether the file ends before the last byte its tensor directory names."""
 
-        end = max((info.offset + info.nbytes for info in self.tensors.values()), default=0)
+        end = max((info.offset + info.nbytes for info in self.stored.values()), default=0)
         return self.data_bytes_available < end
 
     def info(self, name: str) -> TensorInfo:
@@ -282,6 +323,32 @@ class GGUFFile:
             raise ValueError(
                 f"{name}: byte range [{byte_begin},{end}) is outside {info.nbytes}"
             )
+        stored = self.stored[name]
+        if stored.type_id != info.type_id:
+            # Whole stored blocks around the range, converted, then the range within them.
+            elements, stored_bytes = BLOCK_GEOMETRY[stored.type_id]
+            bytes_out = info.nbytes // (stored.nbytes // stored_bytes)
+            first, last = byte_begin // bytes_out, -(-end // bytes_out)
+            raw = self._file_bytes(stored, first * stored_bytes, last * stored_bytes)
+            converted = _CONVERSIONS[stored.type_id](raw.reshape(-1, stored_bytes), name)
+            return converted.reshape(-1)[byte_begin - first * bytes_out:end - first * bytes_out]
+        return self._file_bytes(info, byte_begin, end)
+
+    def stored_type(self, name: str) -> int:
+        """The type the file itself gives a tensor, a type in STORED_AS included."""
+
+        self.info(name)
+        return self.stored[name].type_id
+
+    def stored_bytes(self, name: str, byte_begin: int, byte_end: int) -> np.ndarray:
+        """The file's own bytes of a tensor, a type in STORED_AS included."""
+
+        return self._file_bytes(self.stored[name], byte_begin, byte_end)
+
+    def _file_bytes(self, info: TensorInfo, byte_begin: int, end: int) -> np.ndarray:
+        """Bytes ``[byte_begin, end)`` of a tensor as the file stores it."""
+
+        name = info.name
         start = self.data_offset + info.offset + byte_begin
         stop = self.data_offset + info.offset + end
         if stop > self.file_bytes:
@@ -414,6 +481,142 @@ class GGUFFile:
         return decode_ptq1_0(blocks)
 
 
+def _presented(info: TensorInfo) -> TensorInfo:
+    """The directory entry readers see: the tensor in the type its bytes are converted to."""
+
+    if info.type_id == TYPE_PTQ1_0 and info.name.endswith("_exps.weight"):
+        return replace(info, type_id=TYPE_Q2_0)
+    return replace(info, type_id=STORED_AS.get(info.type_id, info.type_id))
+
+
+def tq2_0_as_q2_0(blocks: np.ndarray, name: str) -> np.ndarray:
+    """``[blocks, 66]`` TQ2_0 blocks as ``[blocks, 72]``, four Q2_0 blocks each. Value v of a
+    block's 128-value half h is bits 2 (v // 32) of byte 32 h + v % 32; the scale follows the 64
+    code bytes. Both types' codes c stand for (c - 1) d."""
+
+    codes = blocks[:, :64].reshape(-1, 2, 1, 32)
+    values = (codes >> np.array([0, 2, 4, 6], dtype=np.uint8).reshape(1, 1, 4, 1)) & 3
+    return _q2_0_blocks(values.reshape(-1, 256), blocks[:, 64:66])
+
+
+def tq1_0_as_q2_0(blocks: np.ndarray, name: str) -> np.ndarray:
+    """``[blocks, 54]`` TQ1_0 blocks as ``[blocks, 72]``, four Q2_0 blocks each: 48 bytes of five
+    base-3 digits (32 bytes, then 16, a digit's values together), 4 bytes of four digits, then the
+    scale. Digit t of byte q is ((q 3^t mod 256) 3) >> 8."""
+
+    parts = []
+    for begin, width, digits in ((0, 32, 5), (32, 16, 5), (48, 4, 4)):
+        chunk = blocks[:, begin:begin + width].astype(np.uint16)
+        for digit in range(digits):
+            parts.append((((chunk * _POW3[digit]) & 0xFF) * 3) >> 8)
+    return _q2_0_blocks(np.concatenate(parts, axis=1).astype(np.uint8), blocks[:, 52:54])
+
+
+def ptq1_0_as_q2_0(blocks: np.ndarray, name: str) -> np.ndarray:
+    """``[blocks, 28]`` PTQ1_0 blocks as ``[blocks, 36]``, two Q2_0 blocks each."""
+
+    ternary = decode_ptq1_0(blocks.reshape(1, -1, 28))
+    return _q2_0_blocks((ternary.values[0] + 1).astype(np.uint8), blocks[:, 26:28])
+
+
+def lane_trits(qs: np.ndarray, qh: np.ndarray) -> np.ndarray:
+    """The 128 digits 0 .. 2 of each group of TernaryNet's ternary layout: 24 bytes of five base-3
+    digits and two of four, ``[..., 24]`` and ``[..., 2]`` to ``uint8 [..., 128]``.
+
+    Each 32 values read six bytes and two digits of their own: values 4 i + k are digit i of byte
+    4 c + k (i < 5), 20 + k and 24 + k digit k of bytes 16 + 2 c and 17 + 2 c, 28 and 29 those
+    bytes' digit 4, 30 and 31 digits 2 (c % 2) and 2 (c % 2) + 1 of byte c / 2 of `qh`. Digit t of
+    byte q is ((q 3^t mod 256) 3) >> 8."""
+
+    def digits(bytes_: np.ndarray) -> np.ndarray:
+        scaled = (bytes_[..., None].astype(np.uint16) * _POW3[:5]) & 0xFF
+        return ((scaled * 3) >> 8).astype(np.uint8)
+
+    five, four = digits(qs), digits(qh)
+    out = np.empty((*qs.shape[:-1], 128), dtype=np.uint8)
+    for c in range(4):
+        chunk = out[..., 32 * c:32 * c + 32]
+        chunk[..., :20] = np.moveaxis(five[..., 4 * c:4 * c + 4, :], -1, -2).reshape(
+            *qs.shape[:-1], 20)
+        for half in (0, 1):
+            pair = five[..., 16 + 2 * c + half, :]
+            chunk[..., 20 + 4 * half:24 + 4 * half] = pair[..., :4]
+            chunk[..., 28 + half] = pair[..., 4]
+        chunk[..., 30:] = four[..., c // 2, 2 * (c % 2):2 * (c % 2) + 2]
+    return out
+
+
+def _u_codes(blocks: np.ndarray, parts: int) -> np.ndarray:
+    """The codes of U27_1 (three parts) and U81_1 (four) blocks, ``int16 [blocks, 128]``: a binary16
+    scale, then each part's digits, the most significant part first. Part a stores its four-digit
+    bytes before its five-digit ones, b after, c before, e after."""
+
+    code = np.zeros((blocks.shape[0], 128), dtype=np.int16)
+    for begin, four_first in ((2, True), (28, False), (54, True), (80, False))[:parts]:
+        part = blocks[:, begin:begin + 26]
+        trits = lane_trits(part[:, 2:], part[:, :2]) if four_first else lane_trits(
+            part[:, :24], part[:, 24:])
+        code = code * 3 + trits
+    return code - (3**parts - 1) // 2
+
+
+def u27_1_as_q5_0(blocks: np.ndarray, name: str) -> np.ndarray:
+    """``[blocks, 80]`` U27_1 blocks as ``[blocks, 88]``, four Q5_0 blocks each: the binary16 scale,
+    a word whose bit j is value j's fifth bit, and the low nibbles of value + 16, value j < 16 in
+    the low half of byte j and value j + 16 in its high half."""
+
+    codes = (_u_codes(blocks, 3) + 16).astype(np.uint8).reshape(-1, 4, 32)
+    out = np.empty((blocks.shape[0], 4, 22), dtype=np.uint8)
+    out[..., :2] = blocks[:, None, :2]
+    out[..., 2:6] = np.packbits(codes >> 4, axis=-1, bitorder="little")
+    out[..., 6:] = (codes[..., :16] & 15) | (codes[..., 16:] & 15) << 4
+    return out
+
+
+def u81_1_as_q8_0(blocks: np.ndarray, name: str) -> np.ndarray:
+    """``[blocks, 108]`` U81_1 blocks as ``[blocks, 136]``, four Q8_0 blocks each."""
+
+    out = np.empty((blocks.shape[0], 4, 34), dtype=np.uint8)
+    out[..., :2] = blocks[:, None, :2]
+    out[..., 2:] = _u_codes(blocks, 4).astype(np.int8).view(np.uint8).reshape(-1, 4, 32)
+    return out
+
+
+def _q2_0_blocks(codes: np.ndarray, scales: np.ndarray) -> np.ndarray:
+    """Rows of 64 g two-bit codes and a binary16 scale as g Q2_0 blocks of that scale each."""
+
+    groups = codes.reshape(codes.shape[0], -1, 16, 4)
+    out = np.empty((codes.shape[0], groups.shape[1], 18), dtype=np.uint8)
+    out[..., :2] = scales[:, None, :]
+    out[..., 2:] = (groups[..., 0] | groups[..., 1] << 2 | groups[..., 2] << 4
+                    | groups[..., 3] << 6)
+    return out
+
+
+def f8_e4m3_as_bf16(codes: np.ndarray, name: str) -> np.ndarray:
+    """E4M3 bytes (bias 7, no infinities) as BF16 words, which hold every one of their values."""
+
+    codes = np.ascontiguousarray(codes).reshape(-1)
+    if ((codes & 0x7F) == 0x7F).any():
+        raise ValueError(f"{name}: F8_E4M3 values must be finite")
+    return _E4M3_BF16[codes].astype("<u2").view(np.uint8)
+
+
+def _e4m3_bf16_words() -> np.ndarray:
+    word = np.arange(256)
+    exponent, mantissa = (word >> 3) & 15, (word & 7).astype(np.float64)
+    value = np.where(exponent == 0, np.ldexp(mantissa, -9),
+                     np.ldexp(1.0 + mantissa / 8.0, exponent - 7)).astype("<f4")
+    return ((value.view("<u4") >> 16) | ((word & 0x80) << 8)).astype("<u2")
+
+
+_POW3 = np.array([1, 3, 9, 27, 81, 243], dtype=np.uint16)
+_E4M3_BF16 = _e4m3_bf16_words()
+_CONVERSIONS = {TYPE_TQ1_0: tq1_0_as_q2_0, TYPE_TQ2_0: tq2_0_as_q2_0, TYPE_PTQ1_0: ptq1_0_as_q2_0,
+                TYPE_F8_E4M3: f8_e4m3_as_bf16, TYPE_U27_1: u27_1_as_q5_0,
+                TYPE_U81_1: u81_1_as_q8_0}
+
+
 # llama.cpp's name for one shard of a split GGUF (`gguf-split`).
 SPLIT_NAME = re.compile(r"(.*)-(\d{5})-of-(\d{5})\.gguf")
 
@@ -436,6 +639,7 @@ class GGUFSplit(GGUFFile):
         self._parts: list[GGUFFile] = []
         self._owner: dict[str, GGUFFile] = {}
         self.tensors: dict[str, TensorInfo] = {}
+        self.stored: dict[str, TensorInfo] = {}
         try:
             for index in range(1, count + 1):
                 path = first.with_name(f"{match[1]}-{index:05d}-of-{count:05d}.gguf")
@@ -448,6 +652,7 @@ class GGUFSplit(GGUFFile):
                         raise ValueError(f"{path}: tensor {name} repeats another shard's")
                     self._owner[name] = part
                     self.tensors[name] = info
+                    self.stored[name] = part.stored[name]
         except BaseException:
             self.close()
             raise
@@ -473,6 +678,10 @@ class GGUFSplit(GGUFFile):
     ) -> np.ndarray:
         self.info(name)
         return self._owner[name].tensor_bytes(name, byte_begin, byte_end)
+
+    def stored_bytes(self, name: str, byte_begin: int, byte_end: int) -> np.ndarray:
+        self.info(name)
+        return self._owner[name].stored_bytes(name, byte_begin, byte_end)
 
 
 def open_gguf(path: str | Path) -> GGUFFile:
@@ -508,7 +717,6 @@ def decode_pq2_0(blocks: np.ndarray) -> TernaryBlocks:
 _PTQ1_0_STAGES = (32, 16, 8)
 _PTQ1_0_QS_BYTES = 24
 _PTQ1_0_QH_BYTES = 2
-_POW3 = np.array([1, 3, 9, 27, 81, 243], dtype=np.uint16)
 
 
 def _ptq1_0_chunks() -> list[tuple[int, int]]:
@@ -670,7 +878,7 @@ def write_gguf(
     offset = 0
     payloads: list[bytes] = []
     for name, shape, type_id, raw in tensors:
-        info = TensorInfo(name, tuple(shape), type_id, offset)
+        info = TensorInfo(name, tuple(shape), _block_type(kv, type_id), offset)
         if len(raw) != info.nbytes:
             raise ValueError(f"{name}: {len(raw)} bytes, expected {info.nbytes}")
         name_bytes = name.encode("utf-8")
@@ -697,16 +905,24 @@ __all__ = [
     "BLOCK_GEOMETRY",
     "DEFAULT_ALIGNMENT",
     "GGUFFile",
+    "NOT_WEIGHTS",
     "ROW_GAP_BYTES",
+    "STORED_AS",
     "TERNARY_GROUP",
     "TERNARY_TYPES",
     "TYPE_BF16",
     "TYPE_F16",
     "TYPE_F32",
+    "TYPE_F8_E4M3",
     "TYPE_IDS",
     "TYPE_NAMES",
     "TYPE_PQ2_0",
     "TYPE_PTQ1_0",
+    "TYPE_TQ1_G",
+    "TYPE_TQ1_0",
+    "TYPE_TQ2_0",
+    "TYPE_U27_1",
+    "TYPE_U81_1",
     "TensorInfo",
     "TernaryBlocks",
     "align_up",
@@ -714,5 +930,6 @@ __all__ = [
     "decode_ptq1_0",
     "encode_pq2_0",
     "encode_ptq1_0",
+    "lane_trits",
     "write_gguf",
 ]

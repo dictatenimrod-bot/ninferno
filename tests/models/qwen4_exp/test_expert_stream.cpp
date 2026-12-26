@@ -5,16 +5,19 @@
 // expert matrix kernel reads past a down row's end); a call that routes to more experts than the
 // cache holds is refused; experts already resident are not read again; a miss takes an empty slot
 // first and then that of the expert with the smallest share of its layer's routes, the latest
-// counting most, and in a prompt span first one of a layer the span has passed; a layer with
+// counting most, and in a prompt span first one of a layer the span has passed, the evicted
+// experts' entries then naming no slot; a layer with
 // slots of its own (the MTP block's wider experts) evicts only its own, and shares the others'
 // when the budget cannot hold both; a pool that starts at half its budget keeps the budget's
 // layout, and growing it adds empty slots to the shared pool, which misses take before any
 // resident's; lent slots do too, until they are taken back, and nothing writes them then; a read
 // that fails raises FileReadError and leaves no slot taken for an expert it did not finish
 // reading; and with two devices, layers of two ranks that alternate through the one staging ring
-// each read their experts into slots on their own device. All of it holds with direct reads
-// (through the host window), with a drive mirror (the first file's experts lie in its second
-// stripe, which the mirror serves), and with both.
+// each read their experts into slots on their own device; and experts of a layer that live in
+// device memory keep their table entries, take no slot and count as hits, beside downs of two sizes
+// whose entries carry the longer ones' mark. All of it holds with direct reads (through the host
+// window), with a drive mirror (the first file's experts lie in its second stripe, which the mirror
+// serves), and with both.
 #include "core/device.h"
 #include "core/device_buffer.h"
 #include "core/device_wait.h"
@@ -32,12 +35,14 @@
 #include <cstring>
 #include <filesystem>
 #include <memory>
+#include <numeric>
 #include <fstream>
 #include <iostream>
 #include <random>
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include <numeric>
 #include <vector>
 
 using namespace ninfer;
@@ -243,13 +248,19 @@ int run(int devices, bool direct, bool mirror) {
         check(0, {0, 1, 2}, "three experts again");
         check(1, {0, 1, 2, 3, 4}, "five experts again");
         check(0, {5, 6}, "two misses");
+        {
+            std::vector<const void*> entries(kExperts);
+            tables[0].copy_to_host(entries.data(), entries.size() * sizeof(void*));
+            require(entries[3] == nullptr && entries[4] == nullptr,
+                    "the experts that left their slots name none");
+        }
         auto hits = fresh.stats().hits;
         check(0, {0, 1, 2, 5, 6}, "layer 0 after the misses");
         check(1, {0, 1, 2, 3, 4}, "layer 1 after the misses");
-        require(fresh.stats().hits - hits == 10, "a miss takes the least routed expert's slot");
+        require(fresh.stats().hits - hits == 10, "a miss takes the coldest expert's slot");
         // A wide call to one expert of layer 1 halves the shares of its others, and the next misses
         // of layer 0 take two of their slots.
-        check(1, std::vector<std::int32_t>(128, 0), "layer 1 narrows to one expert");
+        check(1, std::vector<std::int32_t>(800, 0), "layer 1 narrows to one expert");
         check(0, {7, 8}, "two more misses");
         hits = fresh.stats().hits;
         check(0, {0, 1, 2, 5, 6, 7, 8}, "layer 0 keeps its experts");
@@ -258,12 +269,37 @@ int run(int devices, bool direct, bool mirror) {
         checked = &stream;
     }
     {
+        // The misses count a call's routes (observe()) before its admissions. Layer 2's four slots
+        // hold 0-3, which one call routes to; 0-2 have a second call's routes. A call to 4 takes
+        // the slot of 3, and the next one, to 5, the slot of 4, which has fewer routes than 0-2.
+        ExpertStream fresh(device, paths, stream_layers(), budget, false, reads);
+        checked = &fresh;
+        check(2, {0, 1, 2, 3}, "layer 2 fills its slots");
+        check(2, {0, 1, 2}, "three of them again");
+        const ExpertStreamStats before = fresh.stats();
+        fresh.observe(2, std::vector<std::int32_t>{4, 0}, 1);
+        require(fresh.stats().routes - before.routes == 2 && fresh.stats().hits - before.hits == 1,
+                "a counted call's distinct experts and its resident ones");
+        std::vector<unsigned char> in_use(kExperts, 0);
+        in_use[0] = in_use[4] = 1;
+        ExpertStream::Admitted admitted;
+        require(fresh.admit(2, 4, in_use, admitted) && admitted.victim == 3 &&
+                    admitted.victim_layer == 2,
+                "a miss takes the coldest expert's slot");
+        fresh.observe(2, std::vector<std::int32_t>{5}, 1);
+        in_use.assign(kExperts, 0);
+        in_use[5] = 1;
+        require(fresh.admit(2, 5, in_use, admitted) && admitted.victim == 4,
+                "an admitted expert holds its call's routes");
+        checked = &stream;
+    }
+    {
         // A wide call takes half of the average: 0-4 have all of one call's routes and 5-9 all of
         // the next one's, and five misses take the slots of 0-4.
         ExpertStream fresh(device, paths, stream_layers(), budget, false, reads);
         checked = &fresh;
         std::vector<std::int32_t> first, second;
-        for (int i = 0; i < 60; ++i) {
+        for (int i = 0; i < 160; ++i) {
             first.insert(first.end(), {0, 1, 2, 3, 4});
             second.insert(second.end(), {5, 6, 7, 8, 9});
         }
@@ -280,7 +316,7 @@ int run(int devices, bool direct, bool mirror) {
         // three. In the first one layer 0 holds seven experts, routed to 3-6 more, and layer 1's
         // three misses past the empty slots take 0, 1 and 2. In the second, misses of layer 0 take
         // slots of layer 1, which the span still comes to, before 3-6, which layer 0's last call
-        // routes to; and of layer 1 the least routed ones.
+        // routes to; and of layer 1 the coldest ones.
         ExpertStream fresh(device, paths, stream_layers(), budget, false, reads);
         checked = &fresh;
         check(0, {0, 1, 2, 3, 4, 5, 6, 3, 4, 5, 6}, "a span's start", SpanCall::Inner);
@@ -293,7 +329,7 @@ int run(int devices, bool direct, bool mirror) {
         require(fresh.stats().hits - hits == 4, "a span's later calls find their experts");
         hits = fresh.stats().hits;
         check(1, {2, 3, 4, 5}, "the next layer", SpanCall::Last);
-        require(fresh.stats().hits - hits == 4, "the least routed experts leave first");
+        require(fresh.stats().hits - hits == 4, "the coldest experts leave first");
         checked = &stream;
     }
     {
@@ -350,6 +386,16 @@ int run(int devices, bool direct, bool mirror) {
                     half.storage(2)[2].first == half.storage(2)[2].second &&
                     half.pool_bytes(0) == 15 * kShared + 4 * kOwn,
                 "whole lent slots join the shared pool only");
+        // A second block, lent while the pool holds the first: its slot follows theirs, empty.
+        DeviceBuffer second(kShared);
+        require(fill_and_wait(second.p, 0x5a, second.bytes) == cudaSuccess,
+                "the second lent block is writable");
+        require(half.lend(0, second.p, second.bytes) == kShared && half.stats().slots == 22 &&
+                    half.storage(0)[3].second - half.storage(0)[3].first == kShared &&
+                    half.storage(0)[3].first == reinterpret_cast<std::uintptr_t>(second.p) &&
+                    half.storage(2)[3].first == half.storage(2)[3].second &&
+                    half.pool_bytes(0) == 15 * kShared + 4 * kOwn,
+                "a second lent block joins the shared pool after the first");
         check(0, {15, 16}, "misses into the lent slots");
         auto mark = half.stats().hits;
         check(1, {0, 1, 2, 3, 4, 5, 6, 7, 8, 9}, "layer 1 beside the lent slots");
@@ -360,6 +406,8 @@ int run(int devices, bool direct, bool mirror) {
         device.synchronize();
         require(fill_and_wait(lent.p, 0x5a, lent.bytes) == cudaSuccess,
                 "the lent block is writable");
+        require(fill_and_wait(second.p, 0x5a, second.bytes) == cudaSuccess,
+                "the second lent block is writable");
         mark = half.stats().hits;
         check(1, {0, 1, 2, 3, 4, 5, 6, 7, 8, 9}, "layer 1 without the lent slots");
         require(half.stats().hits - mark == 10, "the pool's own slots keep their experts");
@@ -370,10 +418,13 @@ int run(int devices, bool direct, bool mirror) {
             for (int i = 0; i < 8; ++i) { ids.push_back(std::int32_t(random() % kExperts)); }
             check(round % 2, ids, "churn without the lent slots " + std::to_string(round));
         }
-        std::vector<std::uint8_t> kept(lent.bytes);
-        lent.copy_to_host(kept.data(), kept.size());
-        require(std::all_of(kept.begin(), kept.end(), [](std::uint8_t b) { return b == 0x5a; }),
-                "nothing writes the slots taken back");
+        check(0, {23, 24, 25}, "misses beside both blocks taken back");
+        for (const DeviceBuffer* block : {&lent, &second}) {
+            std::vector<std::uint8_t> kept(block->bytes);
+            block->copy_to_host(kept.data(), kept.size());
+            require(std::all_of(kept.begin(), kept.end(), [](std::uint8_t b) { return b == 0x5a; }),
+                    "nothing writes the slots taken back");
+        }
         half.give_back(0);
         half.give_back(0);
         for (int round = 0; round < 12; ++round) {
@@ -383,6 +434,197 @@ int run(int devices, bool direct, bool mirror) {
         }
         device.synchronize();
         checked = &stream;
+        device.synchronize();
+    }
+    {
+        // A span's prefetch: every expert of layer 1 that no slot holds, copied on another stream
+        // behind `after`, while layer 0's stay; a layer already resident reads nothing, and a pool
+        // that cannot hold both layers refuses.
+        cudaStream_t copies = nullptr;
+        cudaEvent_t after = nullptr, ready = nullptr;
+        require(cudaStreamCreateWithFlags(&copies, cudaStreamNonBlocking) == cudaSuccess &&
+                    cudaEventCreateWithFlags(&after, cudaEventDisableTiming) == cudaSuccess &&
+                    cudaEventCreateWithFlags(&ready, cudaEventDisableTiming) == cudaSuccess,
+                "the prefetch's stream and events");
+        require(cudaEventRecord(after, nullptr) == cudaSuccess, "the prefetch's start");
+        require(!stream.prefetch(1, 0, copies, after, ready) && stream.stats().slots == 14,
+                "ten shared slots hold no two layers of 32 experts");
+        ExpertStream wide(device, paths, stream_layers(),
+                          std::vector<std::uint64_t>{64 * kShared + 4 * kOwn}, false, reads);
+        checked = &wide;
+        std::vector<std::int32_t> every(kExperts);
+        std::iota(every.begin(), every.end(), 0);
+        check(0, every, "layer 0 fills half the pool", SpanCall::Inner);
+        check(1, {0, 1, 2, 3}, "layer 1 holds four", SpanCall::Inner);
+        const auto before = wide.stats();
+        require(cudaEventRecord(after, nullptr) == cudaSuccess, "the calls before the prefetch");
+        require(!wide.prefetched(1), "calls alone prefetch no layer");
+        require(wide.prefetch(1, 0, copies, after, ready), "64 slots hold two layers");
+        require(wide.prefetched(1) && !wide.prefetched(0), "the prefetched layer is whole");
+        require(cudaEventSynchronize(ready) == cudaSuccess, "the prefetch's copies finish");
+        device.synchronize();
+        verify(tables, 1, every, "the prefetched layer");
+        verify(tables, 0, every, "the kept layer");
+        require(wide.stats().routes - before.routes == kExperts &&
+                    wide.stats().hits - before.hits == 4,
+                "the prefetch counts the layer's experts and the four it held");
+        const auto resident = wide.stats();
+        require(wide.prefetch(0, 1, copies, after, ready) &&
+                    cudaEventSynchronize(ready) == cudaSuccess &&
+                    wide.stats().read_bytes == resident.read_bytes,
+                "a resident layer reads nothing");
+        wide.learn(1, every);
+        require(wide.stats().routes == resident.routes + kExperts &&
+                    wide.stats().hits == resident.hits + kExperts,
+                "learned routes count nowhere");
+        check(1, every, "layer 1 after the prefetches", SpanCall::Last);
+        require(wide.stats().hits == resident.hits + 2 * kExperts &&
+                    wide.stats().read_bytes == resident.read_bytes,
+                "prefetched experts stay resident");
+        // A pool that holds exactly two layers must release the previously protected layer
+        // when the next pair needs its slots. Duplicate layer 0 with independent tables.
+        {
+            auto layers = stream_layers();
+            layers.push_back(layers.front());
+            std::array<DeviceBuffer, 3> other;
+            for (int k = 0; k < 3; ++k) {
+                other[k] = DeviceBuffer(kExperts * sizeof(void*));
+                layers.back().tables[k] = other[k].p;
+            }
+            ExpertStream tight(device, paths, std::move(layers),
+                               std::vector<std::uint64_t>{64 * kShared + 4 * kOwn}, false, reads);
+            std::size_t keep = 0;
+            for (const std::size_t layer : {0, 1, 3, 0, 1}) {
+                require(tight.prefetch(layer, keep, copies, after, ready),
+                        "two complete layers fit");
+                require(cudaEventSynchronize(ready) == cudaSuccess, "prefetch completes");
+                device.synchronize();
+                if (keep < 2) { verify(tables, int(keep), every, "previous layer stays resident"); }
+                if (layer < 2) { verify(tables, int(layer), every, "new layer is resident"); }
+                keep = layer;
+            }
+        }
+#ifndef _WIN32
+        // A failed read of the next layer empties every slot, so the layer prefetched before it is
+        // no longer whole: a call that skipped prepare() would run on empty tables.
+        {
+            ExpertStream failing(device, paths, stream_layers(),
+                                 std::vector<std::uint64_t>{64 * kShared + 4 * kOwn}, false, reads);
+            require(failing.prefetch(0, 0, copies, after, ready) && failing.prefetched(0),
+                    "a layer before the failure");
+            std::filesystem::resize_file(paths[2], 0);
+            bool failed = false;
+            try {
+                (void)failing.prefetch(1, 0, copies, after, ready);
+            } catch (const FileReadError&) { failed = true; }
+            {
+                std::fstream out(paths[2], std::ios::binary | std::ios::in | std::ios::out);
+                out.write(reinterpret_cast<const char*>(file_bytes.data() + cuts[1]),
+                          static_cast<std::streamsize>(cuts[2] - cuts[1]));
+            }
+            require(failed && !failing.prefetched(0) && !failing.prefetched(1),
+                    "a failed prefetch leaves no layer whole");
+            device.synchronize();
+            checked = &failing;
+            check(0, every, "layer 0 after a failed prefetch", SpanCall::Inner);
+            check(1, every, "layer 1 after a failed prefetch", SpanCall::Last);
+        }
+#endif
+        checked = &stream;
+        cudaEventDestroy(ready);
+        cudaEventDestroy(after);
+        cudaStreamDestroy(copies);
+        device.synchronize();
+    }
+    {
+        // Experts of layer 0 that live in device memory (every eighth), and downs of two sizes: the
+        // odd experts' of layer 0 are P5_1. Fourteen slots hold a layer's 28 other experts in turn.
+        auto layers = stream_layers();
+        layers.pop_back();
+        DeviceBuffer home(kExperts * 16);
+        const auto settled                              = [](std::int32_t e) { return e % 8 == 3; };
+        const auto marked                               = [](std::int32_t e) { return e % 2 == 1; };
+        std::array<std::vector<ExpertLocation>, 3> bank = {locations[0], locations[1],
+                                                           locations[2]};
+        for (int e = 0; e < kExperts; ++e) {
+            if (marked(e)) { bank[2][e] = locations[0][e]; } // 3,000 bytes, not 1,500
+            for (int k = 0; k < 3; ++k) {
+                bank[k][e].format = k == 2 && marked(e) ? QType::GGUF_P5_1 : QType::GGUF_T3_2;
+                layers[0].fixed[k].push_back(
+                    settled(e) ? static_cast<const std::byte*>(home.p) + 16 * e + 4 * k : nullptr);
+            }
+        }
+        layers[0].experts             = {bank[0], bank[1], bank[2]};
+        layers[0].widest_call         = 14;
+        constexpr std::uint64_t kLong = 3072 + 3072 + 3328;
+        ExpertStream mixed(device, paths, std::move(layers), std::vector<std::uint64_t>{14 * kLong},
+                           false, reads);
+        require(mixed.stats().slots == 14, "slots hold the longer downs");
+        const auto entries_of = [&](int k) {
+            std::vector<const void*> entries(kExperts);
+            tables[k].copy_to_host(entries.data(), entries.size() * sizeof(void*));
+            return entries;
+        };
+        const auto matches = [&](const std::vector<std::int32_t>& ids, const std::string& label) {
+            device.synchronize();
+            for (int k = 0; k < 3; ++k) {
+                const auto entries = entries_of(k);
+                for (int e = 0; e < kExperts; ++e) {
+                    if (settled(e)) {
+                        require(entries[e] ==
+                                    static_cast<const std::byte*>(home.p) + 16 * e + 4 * k,
+                                label + ": an expert in device memory keeps its entry");
+                    }
+                }
+                for (const std::int32_t e : ids) {
+                    if (settled(e)) { continue; }
+                    const bool longer    = k == 2 && marked(e);
+                    const void* const at = P51Experts::address(entries[e]);
+                    require(at != nullptr && (at != entries[e]) == longer,
+                            label + ": a P5_1 down's entry carries its mark");
+                    const std::uint64_t offset = logical[longer ? 0 : k][e];
+                    const std::size_t size     = std::size_t(longer ? sizes[0][0] : sizes[0][k]);
+                    std::vector<std::uint8_t> got(size);
+                    require(cudaMemcpy(got.data(), at, size, cudaMemcpyDeviceToHost) ==
+                                    cudaSuccess &&
+                                std::memcmp(got.data(), file_bytes.data() + offset, size) == 0,
+                            label + ": a slot differs from the expert's bytes");
+                }
+            }
+        };
+        const std::vector<std::int32_t> first = {0, 1, 2, 3, 4, 5, 11};
+        mixed.prepare(0, first, SpanCall::None);
+        matches(first, "beside experts in device memory");
+        require(mixed.stats().routes == 7 && mixed.stats().hits == 2,
+                "experts in device memory count as hits");
+        const auto ranges = mixed.storage(0);
+        const auto gates  = entries_of(0);
+        for (const std::int32_t e : first) {
+            const auto at = reinterpret_cast<std::uintptr_t>(gates[e]);
+            require(std::any_of(
+                        ranges.begin(), ranges.end(),
+                        [&](const auto& range) { return at >= range.first && at < range.second; }),
+                    "a resident expert's gate entry lies in the layer's ranges");
+        }
+        // Fourteen movable experts and all the fixed ones in one call, which take every slot.
+        std::vector<std::int32_t> wide;
+        for (int e = 0; e < kExperts; ++e) {
+            if (settled(e) ||
+                int(wide.size()) < 14 + int(std::count_if(wide.begin(), wide.end(), settled))) {
+                wide.push_back(e);
+            }
+        }
+        mixed.prepare(0, wide, SpanCall::None);
+        matches(wide, "a call as wide as the slots");
+        for (int round = 0; round < 12; ++round) {
+            std::vector<std::int32_t> ids;
+            for (int i = 0; i < 8; ++i) { ids.push_back(std::int32_t(random() % kExperts)); }
+            mixed.prepare(0, ids, SpanCall::None);
+            matches(ids, "churn of two sizes " + std::to_string(round));
+        }
+        std::vector<unsigned char> in_use(kExperts, 0);
+        ExpertStream::Admitted admitted;
+        require(!mixed.admit(0, 3, in_use, admitted), "an expert in device memory is no miss");
         device.synchronize();
     }
     {

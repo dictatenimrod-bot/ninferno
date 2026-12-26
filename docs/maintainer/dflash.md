@@ -4,8 +4,10 @@ DFlash backends propose several tokens with one masked-block forward, conditione
 target hidden features. The target verifies the proposal causally and remains the output authority.
 NInfer implements DFlash and DFlash2 as optional components of the
 [Qwen3.5 model](https://iamwavecut.github.io/ninfer-all/docs/maintainer/qwen3_5-model.html), and DFlash2 as one of
-[Qwen3.8-Flash-Next](https://iamwavecut.github.io/ninfer-all/docs/maintainer/qwen4-exp-model.html) ([below](#qwen38-flash-next)) and of
-[Inkling 2](https://iamwavecut.github.io/ninfer-all/docs/inkling2.html) ([below](#inkling-2)). Their private config and
+[Qwen3.8-Flash-Next](https://iamwavecut.github.io/ninfer-all/docs/maintainer/qwen4-exp-model.html) ([below](#qwen38-flash-next)), of
+[Inkling 2](https://iamwavecut.github.io/ninfer-all/docs/inkling2.html) ([below](#inkling-2)) and of
+[Muse Glimmer](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html). The Gemma 4 31B takes DFlash and
+DSpark drafters ([below](#gemma-4)). Their private config and
 bindings select the stored weights; startup chooses one backend, draft width and proposal head.
 
 This reference owns model mathematics, proposal distributions and backend state. Scheduling,
@@ -193,7 +195,9 @@ selection does not apply target penalties, temperature or top-k/top-p/min-p.
 
 Let predecessor/successor codebooks have shape `[vocab_size,R]` and the hidden projection have
 shape `[R,H]`. The current selector receives its projected hidden g_i as BF16, candidate scores as
-FP32 and codebooks as BF16. For predecessor candidate p and current candidate c:
+FP32 and codebooks as BF16. The codebooks stay in mapped host memory (`Residency::Mapped`): the
+selector reads only the rows of a round's candidates, over the bus. For predecessor candidate p
+and current candidate c:
 
 ```text
 g_i = W_hidden h_i
@@ -368,7 +372,8 @@ operands and the two calls:
   sequence at once (K at most 7: incoai's drafter predicts blocks of 8 positions, its config's
   `block_size`, and a wider round verifies more than eight columns on a slower route; ten drafts on
   two RTX 3090s decoded at 74 tok/s against 177 with seven), the target's head over the K mask
-  columns, the logits' top 16 (`candidate_topk`) and the selector's greedy walk. The acceptance is
+  columns, the logits' top 16 (`candidate_topk`) and the selector's greedy walk, or, for a sampled
+  request with `--gumbel-sampling`, its draws under the request's noise. The acceptance is
   the coupled one MTP uses, so every committed token is the target's own draw at any temperature,
   and q is not read. `--draft-min-p P` verifies through the first draft whose selector confidence
   (its candidate's weight in the softmax of its 16 edges at temperature 1) is at or below P.

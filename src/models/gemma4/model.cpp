@@ -288,7 +288,8 @@ ops::WeightInput Model::input(WeightId id) const {
 
 std::vector<double> default_expert_split(const artifact::Reader& reader, const LoadOptions& options,
                                          std::span<const std::uint64_t> free_bytes,
-                                         std::span<const double> speed) {
+                                         std::span<const double> speed,
+                                         std::optional<std::uint64_t> reserve) {
     // A DSpine drafter and its head-write table sit on rank 0 too.
     std::vector<std::uint64_t> rank_free(free_bytes.begin(), free_bytes.end());
     if (!options.dspine.empty() && !rank_free.empty()) {
@@ -306,7 +307,7 @@ std::vector<double> default_expert_split(const artifact::Reader& reader, const L
         [](std::string_view name) {
             return name.ends_with("/moe/gate_up") || name.ends_with("/moe/down");
         },
-        rank_free, speed);
+        rank_free, speed, reserve);
 }
 
 bool is_gemma4(const artifact::Reader& reader) {
@@ -648,8 +649,14 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
             b.parameter(n + "feature_projection", {h, std::uint64_t(fc.taps()) * h},
                         {n + "target_features"});
         if (fc.markov_rank != 0) {
-            ids.markov_embedding = bf16(n + "markov/embedding", {fc.vocab_size, fc.markov_rank});
-            ids.markov_output    = bf16(n + "markov/output", {fc.vocab_size, fc.markov_rank});
+            // The selector reads the rows of a round's anchors and of its 16 candidates a column:
+            // both tables stay in mapped host memory.
+            const auto table = [&](const std::string& name) {
+                return b.direct(n + "markov/" + name, {fc.vocab_size, fc.markov_rank},
+                                QType::BF16, artifact::Residency::Mapped);
+            };
+            ids.markov_embedding = table("embedding");
+            ids.markov_output    = table("output");
         }
         for (std::uint32_t i = 0; i < fc.num_hidden_layers; ++i) {
             const std::string p = n + "layers/" + std::to_string(i) + "/";
@@ -674,6 +681,7 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     info.metadata_json   = reader.directory().metadata.dump();
     info.provenance_json = reader.directory().provenance.dump();
     info.artifact_id     = reader.artifact_id();
+    info.base_artifact_id = reader.base_artifact_id();
     info.expert_counts   = reader.directory().expert_counts;
     auto pending         = std::move(b.weights);
     auto materialization = std::move(binder).finish();
@@ -687,6 +695,7 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     auto backing =
         artifact::materialize(reader, std::move(materialization), device, observer, nullptr,
                               {.files_after_bytes    = options.expert_host_bytes,
+                               .later_pins_bytes     = options.expert_pinning.later_pins_bytes,
                                .locked_after_bytes   = options.expert_locked_bytes,
                                .device_shortage_hint = qwen3_5::loading::device_experts_hint(
                                    options.experts, config.moe)});

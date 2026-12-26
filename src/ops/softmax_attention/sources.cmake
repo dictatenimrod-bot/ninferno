@@ -52,6 +52,8 @@ set(_ninfer_small_t_i8_h24_rows3
 set(_ninfer_small_t_i8_h16_rows1 W8C2K32)
 set(_ninfer_small_t_i8_h16_rows2 W8C2K32 W16C1K32)
 set(_ninfer_small_t_i8_h16_rows3 W6C2K32 W12C1K32 W12C1K64D W24C1K32)
+set(_ninfer_small_t_i8_h16kv4_rows1 W8C2K32)
+set(_ninfer_small_t_i8_h16kv4_rows2 W8C2K32 W16C1K32)
 set(_ninfer_small_t_i8_sources "")
 set(_ninfer_small_t_i8_sm60_sources "")
 set(_ninfer_small_t_i8_sm70_sources "")

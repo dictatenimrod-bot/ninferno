@@ -4,11 +4,14 @@
 // The text matrices keep the release's NVFP4 codes, block scales and FP32 divisor (the MLPs with
 // their calibrated activation divisors); the vision tower's attention and fc2 matrices keep their
 // MXFP8 codes and exponents, its fc1 NVFP4, the rest BF16; norms, biases and the ablation vectors
-// are FP32. The frontend resources are the release's tokenizer and chat template, which the shared
+// are FP32. An artifact of a GGUF keeps each text matrix in its own ggml blocks and the token table
+// in BF16 or GGUF blocks. Scaled Hadamard matrices bind their own FP32 channel factors.
+// The frontend resources are the release's tokenizer and chat template, which the shared
 // frontend serves in its Muse Glimmer dialect.
 
 #include "artifact/materializer.h"
 #include "core/device.h"
+#include "core/device_buffer.h"
 #include "core/startup.h"
 #include "models/dflash2/drafter.h"
 #include "models/muse_glimmer/config.h"
@@ -23,6 +26,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -40,8 +44,10 @@ using qwen3_5::WeightId;
 struct LayerWeights {
     // The centered norms' gains 1 + w, FP32: before and after the attention and the MLP.
     WeightId input_norm, post_attention_norm, ffn_norm, post_ffn_norm;
-    WeightId query, key, value, gate, output; // one [Q; K; V; gate] parent, and O
-    WeightId mlp_gate, mlp_up, mlp_down;      // one [gate; up] parent, and down
+    // One [Q; K; V; gate] parent, and O; one [gate; up] parent, and down. A GGUF's are a matrix
+    // each.
+    WeightId query, key, value, gate, output;
+    WeightId mlp_gate, mlp_up, mlp_down;
 };
 
 struct TextWeights {
@@ -89,10 +95,20 @@ struct AblationWeights {
     std::vector<WeightId> attention, mlp;
 };
 
+// What one rank runs of the DFlash2 drafter: the whole of it, or the rank's part of a divided one
+// (dflash2::Share), whose config counts the rank's own heads and middle rows.
+struct RankDrafter {
+    dflash2::Config config;
+    dflash2::Operands operands;
+};
+
 struct LoadOptions {
     std::filesystem::path artifact;
     // Binds the artifact's vision tower (its `vision` component).
     bool vision = false;
+    // Keeps the tower's block matrices (attention, fc1 and fc2) in pinned host memory, which the
+    // tower copies to a device window a block at a time (--vision-residency overlay).
+    bool vision_overlay = false;
     // Binds the artifact's DFlash2 drafter (its `dflash2` component).
     bool dflash2 = false;
     // Applies the artifact's ablation (its `ablation` component) when it has one; false runs the
@@ -124,11 +140,20 @@ public:
         return rank_text_.at(rank);
     }
     [[nodiscard]] ops::WeightInput input(WeightId id) const;
+    [[nodiscard]] ScaledHadamard scaled_basis(WeightId id, std::size_t rank) const;
     [[nodiscard]] const FrontendResources& resources() const noexcept { return resources_; }
     [[nodiscard]] const InstanceInfo& info() const noexcept { return info_; }
     [[nodiscard]] const artifact::MaterializationStats& storage_stats() const noexcept {
         return backing_.stats();
     }
+    // Tensor parallelism: the ranks and each one's share and weights (rank 0's layers are
+    // weights().layers). One rank holds every block whole.
+    [[nodiscard]] std::size_t ranks() const noexcept { return shares_.size(); }
+    [[nodiscard]] const TensorShare& share(std::size_t rank) const { return shares_.at(rank); }
+    [[nodiscard]] const RankWeights& rank_weights(std::size_t rank) const {
+        return rank_weights_.at(rank);
+    }
+
     // A dense model: every weight is resident on the device.
     [[nodiscard]] static constexpr ExpertResidency expert_residency() noexcept {
         return ExpertResidency::Device;
@@ -139,13 +164,20 @@ public:
         return vision_config_;
     }
     [[nodiscard]] const std::optional<VisionWeights>& vision() const noexcept { return vision_; }
+    // The tower's block matrices are in pinned host memory (LoadOptions::vision_overlay).
+    [[nodiscard]] bool vision_overlay() const noexcept { return vision_overlay_; }
 
-    // The DFlash2 drafter's config and device operands (LoadOptions::dflash2).
+    // The DFlash2 drafter's config, whole (LoadOptions::dflash2), and what `rank` runs of it: null
+    // on a rank past the first unless the ranks divide it.
     [[nodiscard]] const std::optional<dflash2::Config>& dflash2_config() const noexcept {
         return dflash2_config_;
     }
-    [[nodiscard]] const std::optional<dflash2::Operands>& dflash2() const noexcept {
-        return dflash2_;
+    [[nodiscard]] const RankDrafter* drafter(std::size_t rank) const noexcept {
+        return rank < drafters_.size() ? &drafters_[rank] : nullptr;
+    }
+    // Whether every rank holds rows of the head, and its part of the drafter when there is one.
+    [[nodiscard]] bool head_divided() const noexcept {
+        return shares_.size() > 1 && shares_[1].head_end > shares_[1].head_begin;
     }
 
     // The ablation the model applies, when the artifact carries one and LoadOptions::ablation.
@@ -170,8 +202,10 @@ private:
     InstanceInfo info_;
     std::optional<VisionConfig> vision_config_;
     std::optional<VisionWeights> vision_;
+    bool vision_overlay_ = false;
     std::optional<dflash2::Config> dflash2_config_;
-    std::optional<dflash2::Operands> dflash2_;
+    std::vector<RankDrafter> drafters_;
+    std::vector<DeviceBuffer> drafter_copies_; // the other ranks' copies of its BF16 tensors
     std::optional<AblationConfig> ablation_config_;
     std::optional<AblationWeights> ablation_;
     bool tensor_parallel_ = false;
@@ -186,6 +220,21 @@ private:
 [[nodiscard]] bool has_vision(const artifact::Reader& reader);
 [[nodiscard]] bool has_dflash2(const artifact::Reader& reader);
 [[nodiscard]] bool has_ablation(const artifact::Reader& reader);
+// Whether the text blocks keep a GGUF's blocks.
+[[nodiscard]] bool has_gguf_text(const artifact::Reader& reader);
+// Whether the text blocks keep packed INT4 in the tensor cores' order, which --int4-w4a8 multiplies.
+[[nodiscard]] bool has_packed_int4_text(const artifact::Reader& reader);
+
+// Whether `ranks` tensor-parallel ranks may divide the head: up to eight of them, whose candidate
+// lists one merge takes. The drafter divides with it, which its attention does over two ranks; a
+// model that loads one over more keeps both on rank 0, as does one whose stored blocks cut nowhere
+// near the shares.
+[[nodiscard]] bool divides_head(std::size_t ranks, bool dflash2) noexcept;
+
+// What `--embedding-residency auto` selects: host memory for a GGUF's BF16 table (2.5 GiB; a step
+// reads one 13 KiB row of it a token) where this host holds it (qwen3_5::host_embedding_suits), the
+// device for the release's packed tables.
+[[nodiscard]] bool host_embedding_suits(const artifact::Reader& reader);
 
 [[nodiscard]] std::unique_ptr<Model> load_model(const artifact::Reader& reader,
                                                 const LoadOptions& options, DeviceContext& device,
