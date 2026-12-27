@@ -151,10 +151,57 @@ struct DecodeAttentionArgs {
     float* partial = nullptr;     // workspace: decode_attention_workspace_floats
     bool pair_rows = false;       // share identical INT8 splits across adjacent verification rows
     __nv_bfloat16* out = nullptr; // [B][Hq * D]
+    // Decode page-screening (NINFER_MUSE_DECODE_SCREEN_PAGES; 0 = dense, the default). When set
+    // and eligible (linear cache, single rows, no verification tree), decode_attention first
+    // ranks the 64-token pages of each row's KV head by an upper bound of its attention score
+    // (q . centroid + ||q||_1 * (max |K| + ||centroid||_inf), the centroid and per-page max |K|
+    // accumulated by update_page_stats_* as rows are written) and attends over the sink page,
+    // the last page and the top-(budget - 2) distant pages only. Null pointers disable it.
+    const float* screen_sum = nullptr;    // [sequences][kv_heads][pages][D]: K sums per page
+    const float* screen_max = nullptr;    // [sequences][kv_heads][pages]: max |K_d| per page
+    int screen_budget       = 0;          // pages kept per (row, kv head); < 2: dense
+    int screen_max_pages    = 0;          // ceil(slots / 64), the scores' row length
+    float* screen_scores    = nullptr;    // workspace: [B][kv_heads][screen_max_pages]
+    std::int32_t* screen_pages = nullptr; // workspace: [B][kv_heads][screen_budget] logical pages
+    std::int32_t* screen_count = nullptr; // workspace: [B][kv_heads], 0 = dense for that row
 };
+// The 64-token pages decode page-screening ranks.
+constexpr int kScreenPageTokens = 64;
 [[nodiscard]] std::size_t decode_attention_workspace_floats(int batch, int query_heads,
                                                             int splits);
 void decode_attention(const DecodeAttentionArgs& args, cudaStream_t stream);
+// The configured decode page-screening budget from NINFER_MUSE_DECODE_SCREEN_PAGES
+// (0, the default, is dense attention).
+[[nodiscard]] int decode_screen_budget();
+
+// Accumulates newly written F16 K rows into a page's sum and max |K|: one call per KV write
+// (prefill pieces and decode appends). `sum` and `max_abs` are laid out [sequences][heads]
+// [pages][D] and [sequences][heads][pages], a page holding kScreenPageTokens slots from
+// `slot`. The slot of row t is slots[t] when given, else positions[t] (the qkv_post rule);
+// `pages` is ceil(slots / kScreenPageTokens) for the cache the rows land in.
+struct PageStatsF16Args {
+    const __half* k_cache = nullptr;
+    std::int64_t seq_stride = 0, head_stride = 0;
+    const std::int32_t* positions = nullptr;
+    const std::int32_t* sequences = nullptr;
+    const std::int32_t* slots     = nullptr;
+    int sequence = 0, tokens = 0, heads = 0, pages = 0;
+    float* sum     = nullptr;
+    float* max_abs = nullptr;
+};
+void update_page_stats_f16(const PageStatsF16Args& args, cudaStream_t stream);
+// The same, reading the rows just encoded into a K plane (decode appends and prefill pieces
+// whose staging went through kv_store): the statistics then live in the plane's stored
+// (possibly Hadamard-rotated) key space, which is the space the decode queries use too.
+struct PageStatsPlaneArgs {
+    KvPlaneView k_plane;
+    const std::int32_t* positions = nullptr;
+    const std::int32_t* sequences = nullptr;
+    int sequence = 0, tokens = 0, heads = 0, pages = 0;
+    float* sum     = nullptr;
+    float* max_abs = nullptr;
+};
+void update_page_stats_plane(const PageStatsPlaneArgs& args, cudaStream_t stream);
 
 // Encodes F16 rows into a quantized plane (models/flint/kernels.h's kv_store).
 struct KvStoreArgs {

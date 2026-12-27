@@ -1307,6 +1307,111 @@ void plane_attention_case(const char* name, KvCoding key, KvCoding value, bool r
 
 } // namespace
 
+// Decode page-screening over the F16 cache: five 64-token pages, budget 3 (sink + last page +
+// the top distant page). Pages 1 and 3 carry zero keys, so their softmax weight is
+// negligible and the screened output must match the dense one; the statistics are built the
+// way the executor builds them, by update_page_stats_f16 over every written row. A budget
+// covering all pages stays dense (count 0, bitwise-identical output).
+void screen_case(std::mt19937& rng) {
+    const int position = 300, slots = position + 1, b = 1;
+    const std::int64_t head_stride = std::int64_t(slots) * kD, seq_stride = head_stride * kKv;
+    const int pages = (slots + k::kScreenPageTokens - 1) / k::kScreenPageTokens;
+    const float scale = 1.0f / std::sqrt(float(kD));
+    std::normal_distribution<float> normal(0.0f, 1.0f);
+    std::vector<__half> kc(std::size_t(seq_stride) * kKv), vc(kc.size());
+    // Large keys on the pages that must survive, exactly zero keys on the droppable ones:
+    // their scores are 0 against scores of order 10, so their softmax mass is negligible
+    // and the screened output must match the dense one.
+    for (auto& v : kc) { v = __float2half(10.0f * normal(rng)); }
+    for (auto& v : vc) { v = __float2half(normal(rng)); }
+    for (int page : {1, 3}) {
+        for (int s = page * k::kScreenPageTokens; s < (page + 1) * k::kScreenPageTokens; ++s) {
+            for (int h = 0; h < kKv; ++h) {
+                for (int d = 0; d < kD; ++d) {
+                    kc[std::size_t(h) * head_stride + std::int64_t(s) * kD + d] = __float2half(0.0f);
+                }
+            }
+        }
+    }
+    auto q     = gaussian(std::size_t(b) * kQuery * kD, 1.0f, rng);
+    auto gates = gaussian(std::size_t(b) * kQuery * kD, 2.0f, rng);
+    std::vector<std::int32_t> seqs{b ? 0 : 0}, pos{position}, write_pos(slots);
+    std::iota(write_pos.begin(), write_pos.end(), 0);
+    DeviceBuffer dk = upload(kc), dv = upload(vc), dq = upload(q), dg = upload(gates),
+                 ds = upload(seqs), dp = upload(pos), dpw = upload(write_pos),
+                 sum(std::size_t(kKv) * pages * kD * 4), smax(std::size_t(kKv) * pages * 4);
+    sum.fill(0);
+    smax.fill(0);
+    k::PageStatsF16Args stats;
+    stats.k_cache     = ptr<__half>(dk);
+    stats.head_stride = head_stride;
+    stats.positions   = ptr<std::int32_t>(dpw);
+    stats.sequence    = 0;
+    stats.tokens      = slots;
+    stats.heads       = kKv;
+    stats.pages       = pages;
+    stats.sum         = ptr<float>(sum);
+    stats.max_abs     = ptr<float>(smax);
+    k::update_page_stats_f16(stats, nullptr);
+    check(cudaDeviceSynchronize(), "update_page_stats_f16");
+
+    const auto run = [&](int budget) {
+        DeviceBuffer partial(k::decode_attention_workspace_floats(b, kQuery, 4) * 4),
+            out(std::size_t(b) * kQuery * kD * 2),
+            scores(std::size_t(b) * kKv * pages * 4),
+            sel(std::size_t(b) * kKv * std::max(budget, 1) * 4), count(std::size_t(b) * kKv * 4);
+        k::DecodeAttentionArgs a;
+        a.q           = ptr<float>(dq);
+        a.k_cache     = ptr<__half>(dk);
+        a.v_cache     = ptr<__half>(dv);
+        a.seq_stride  = seq_stride;
+        a.head_stride = head_stride;
+        a.sequences   = ptr<std::int32_t>(ds);
+        a.positions   = ptr<std::int32_t>(dp);
+        a.batch       = b;
+        a.query_heads = kQuery;
+        a.kv_heads    = kKv;
+        a.splits      = 4;
+        a.scale       = scale;
+        a.gate        = ptr<float>(dg);
+        a.gate_stride = kQuery * kD;
+        a.partial     = ptr<float>(partial);
+        a.out         = ptr<__nv_bfloat16>(out);
+        if (budget > 0) {
+            a.screen_sum        = ptr<float>(sum);
+            a.screen_max        = ptr<float>(smax);
+            a.screen_budget     = budget;
+            a.screen_max_pages  = pages;
+            a.screen_scores     = ptr<float>(scores);
+            a.screen_pages      = ptr<std::int32_t>(sel);
+            a.screen_count      = ptr<std::int32_t>(count);
+        }
+        k::decode_attention(a, nullptr);
+        check(cudaDeviceSynchronize(), "decode_attention screened");
+        return std::pair{download<__nv_bfloat16>(out, std::size_t(b) * kQuery * kD),
+                         budget > 0 ? download<std::int32_t>(count, std::size_t(b) * kKv)
+                                    : std::vector<std::int32_t>{}};
+    };
+    const auto dense = run(0);
+    const auto kept  = run(3);
+    double num_ = 0, den = 0;
+    for (std::size_t i = 0; i < dense.first.size(); ++i) {
+        const double e = bf(kept.first[i]) - bf(dense.first[i]), o = bf(dense.first[i]);
+        num_ += e * e;
+        den += o * o;
+    }
+    const double rms = std::sqrt(num_ / den);
+    report(rms < 6e-3 && kept.second.size() == std::size_t(kKv) &&
+               kept.second[0] == 3 && kept.second[1] == 3,
+           "decode_attention page-screening budget 3 of 5 pages rms " + num(rms) + " counts " +
+               std::to_string(kept.second.empty() ? -1 : kept.second[0]) + "," +
+               std::to_string(kept.second.size() > 1 ? kept.second[1] : -1));
+    const auto wide = run(8);
+    report(wide.second.size() == std::size_t(kKv) && wide.second[0] == 0 && wide.second[1] == 0 &&
+               wide.first == dense.first,
+           "decode_attention page-screening budget 8 >= 5 pages stays dense");
+}
+
 int main() {
     int devices = 0;
     if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) {
@@ -1360,6 +1465,7 @@ int main() {
         attention_case({0, 0, 1, {0}}, rng);
         attention_case({0, 0, 64, {40, 4999}}, rng);
         attention_case({0, 0, 128, {6000}}, rng);
+        screen_case(rng);
         attention_case({0, 0, 60, {999}}, rng);
         attention_case({0, 0, 12, {199, 200, 201, 202}, 4}, rng);
 

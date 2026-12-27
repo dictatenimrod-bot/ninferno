@@ -10,6 +10,7 @@
 
 #include <cfloat>
 #include <cmath>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 
@@ -576,11 +577,28 @@ __launch_bounds__(32 * Group) __global__ void decode_attention_kernel(DecodeAtte
     const int sequence = a.sequences[b];
     const int lo_all   = a.ring != 0 ? max(0, position - a.window + 1) : 0;
     const int n_all    = position + 1 - lo_all;
-    const int active   = decode_active_splits(n_all, a.splits);
-    if (split >= active) { return; }
-    const int chunk = ((n_all + active - 1) / active + kTile - 1) / kTile * kTile;
-    const int lo    = lo_all + split * chunk;
-    const int hi    = min(position + 1, lo + chunk);
+    // Page-screened (Single, linear only, host-gated): this split's tiles walk the selected
+    // pages of this row's KV head instead of a contiguous range of keys; dense otherwise.
+    const std::int64_t screen_idx = std::int64_t(b) * a.kv_heads + kv_head;
+    const bool screened = Mode == SplitRows::Single && a.screen_pages != nullptr &&
+                          a.screen_count != nullptr && a.ring == 0 &&
+                          a.screen_count[screen_idx] > 0;
+    int active = 0, chunk = 0, lo = 0, hi = 0;
+    int screen_begin = 0, screen_end = 0;
+    if (screened) {
+        const int kept = a.screen_count[screen_idx];
+        active         = min(a.splits, kept);
+        if (split >= active) { return; }
+        const int per = (kept + active - 1) / active;
+        screen_begin  = split * per;
+        screen_end    = min(kept, screen_begin + per);
+    } else {
+        active = decode_active_splits(n_all, a.splits);
+        if (split >= active) { return; }
+        chunk = ((n_all + active - 1) / active + kTile - 1) / kTile * kTile;
+        lo    = lo_all + split * chunk;
+        hi    = min(position + 1, lo + chunk);
+    }
 
     if constexpr (Mode != SplitRows::Single) {
         const int peer = b ^ 1;
@@ -669,9 +687,24 @@ __launch_bounds__(32 * Group) __global__ void decode_attention_kernel(DecodeAtte
     };
     const int lane_key = ((lane & 16) ? 8 : 0) + ((lane & 8) ? 4 : 0) + ((lane & 4) ? 2 : 0) +
                          ((lane & 2) ? 1 : 0);
-    if (lo < hi) { fetch(lo, min(kTile, hi - lo)); }
-    for (int tile = lo; tile < hi; tile += kTile) {
-        const int count = min(kTile, hi - tile);
+    constexpr int kTilesPerPage = kScreenPageTokens / kTile;
+    const auto tile_pos = [&](int ti) {
+        if (!screened) { return lo + ti * kTile; }
+        const int page = a.screen_pages[screen_idx * a.screen_budget + screen_begin +
+                                        ti / kTilesPerPage];
+        return page * kScreenPageTokens + (ti % kTilesPerPage) * kTile;
+    };
+    const auto tile_count = [&](int ti) {
+        const int p = tile_pos(ti);
+        return screened ? min(kTile, position + 1 - p) : min(kTile, hi - p);
+    };
+    const int n_tiles = screened ? (screen_end - screen_begin) * kTilesPerPage
+                                 : (hi - lo + kTile - 1) / kTile;
+    if (n_tiles > 0 && tile_count(0) > 0) { fetch(tile_pos(0), tile_count(0)); }
+    for (int ti = 0; ti < n_tiles; ++ti) {
+        const int tile  = tile_pos(ti);
+        const int count = tile_count(ti);
+        if (count <= 0) { continue; } // a screened page's tiles past the last key
 #pragma unroll
         for (int ld = 0; ld < kLoads; ++ld) {
             const int idx = threadIdx.x + ld * kThreads;
@@ -694,7 +727,7 @@ __launch_bounds__(32 * Group) __global__ void decode_attention_kernel(DecodeAtte
             }
         }
         __syncthreads();
-        if (tile + kTile < hi) { fetch(tile + kTile, min(kTile, hi - tile - kTile)); }
+        if (ti + 1 < n_tiles && tile_count(ti + 1) > 0) { fetch(tile_pos(ti + 1), tile_count(ti + 1)); }
         float part[kTile], other[kTile];
 #pragma unroll
         for (int kk = 0; kk < kTile; ++kk) {
@@ -775,7 +808,13 @@ __global__ void decode_combine_kernel(DecodeAttentionArgs a) {
     const std::int64_t first = (std::int64_t(b) * a.query_heads + head) * a.splits;
     const int position = a.positions[b];
     const int lo_all   = a.ring != 0 ? max(0, position - a.window + 1) : 0;
-    const int active   = decode_active_splits(position + 1 - lo_all, a.splits);
+    // A screened split grid partitions the selected pages, not the keys.
+    const int group   = a.query_heads / a.kv_heads;
+    const int kept    = a.screen_count != nullptr
+                            ? a.screen_count[std::int64_t(b) * a.kv_heads + head / group]
+                            : 0;
+    const int active  = kept > 0 && a.ring == 0 ? min(a.splits, kept)
+                                               : decode_active_splits(position + 1 - lo_all, a.splits);
     __shared__ float weight[kCombineThreads];
     __shared__ float max_s, inv_l;
     const int s0   = threadIdx.x;
@@ -805,6 +844,172 @@ __global__ void decode_combine_kernel(DecodeAttentionArgs a) {
     const int j   = head * kD + d;
     const float g = a.gate[std::int64_t(b) * a.gate_stride + j];
     a.out[std::int64_t(b) * a.query_heads * kD + j] = __float2bfloat16(o * inv_l * sigmoid(g));
+}
+
+// ---- Decode page-screening ------------------------------------------------------------------------
+// Page statistics: per 64-token page of a KV head, the accumulated K sum and the largest |K_d|
+// over the page's rows (built by update_page_stats_* on every KV write). A page's centroid is
+// sum / (rows in the page); for a query q (already scaled) the page's scores obey
+//   q . k <= q . centroid + ||q||_1 * (max|K| + ||centroid||_inf)   for every row k of the page,
+// so the right-hand side ranks pages by an upper bound of their attention score.
+
+__global__ void update_page_stats_f16_kernel(PageStatsF16Args a) {
+    ninfer::pdl::arch_enter_glue();
+    const int t = blockIdx.x, head = blockIdx.y, d = threadIdx.x;
+    const int slot = a.slots != nullptr ? a.slots[t] : a.positions[t];
+    const int seq  = a.sequences != nullptr ? a.sequences[t] : a.sequence;
+    const float v  = __half2float(a.k_cache[std::int64_t(seq) * a.seq_stride +
+                                           std::int64_t(head) * a.head_stride +
+                                           std::int64_t(slot) * kD + d]);
+    const std::int64_t at = (std::int64_t(seq) * a.heads + head) * a.pages + (slot >> 6);
+    atomicAdd(&a.sum[at * kD + d], v);
+    // max_abs holds non-negative values, whose float bits order as unsigned integers.
+    atomicMax(reinterpret_cast<unsigned int*>(&a.max_abs[at]), __float_as_uint(fabsf(v)));
+}
+
+template <KvCoding C>
+__global__ void update_page_stats_plane_kernel(PageStatsPlaneArgs a) {
+    ninfer::pdl::arch_enter_glue();
+    const int t = blockIdx.x, head = blockIdx.y, chunk = threadIdx.x; // 16 chunks of 8 dims
+    const int slot = a.positions[t];
+    const int seq  = a.sequences != nullptr ? a.sequences[t] : a.sequence;
+    const uint4 word = ops::kv128::chunk_word<C>(row_codes(a.k_plane, seq, head, slot),
+                                                 row_scales(a.k_plane, seq, head, slot), chunk);
+    const __half* vals = reinterpret_cast<const __half*>(&word);
+    const std::int64_t at = (std::int64_t(seq) * a.heads + head) * a.pages + (slot >> 6);
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const float v = __half2float(vals[j]);
+        atomicAdd(&a.sum[at * kD + 8 * chunk + j], v);
+        atomicMax(reinterpret_cast<unsigned int*>(&a.max_abs[at]), __float_as_uint(fabsf(v)));
+    }
+}
+
+__device__ float block_max(float v) {
+    __shared__ float partial[32];
+    __shared__ float total;
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    for (int o = 16; o > 0; o >>= 1) { v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, o)); }
+    __syncthreads();
+    if (lane == 0) { partial[warp] = v; }
+    __syncthreads();
+    if (warp == 0) {
+        float s = lane < int(blockDim.x >> 5) ? partial[lane] : -INFINITY;
+        for (int o = 16; o > 0; o >>= 1) { s = fmaxf(s, __shfl_xor_sync(0xFFFFFFFFu, s, o)); }
+        if (lane == 0) { total = s; }
+    }
+    __syncthreads();
+    return total;
+}
+
+// One block (128 threads, one dimension each) per (row, kv head): scores every page by the
+// bound above, worst over the KV head's query heads. Rows with no more pages than the budget
+// keep count 0 and stay dense.
+__global__ void decode_screen_score_kernel(DecodeAttentionArgs a) {
+    ninfer::pdl::arch_enter_glue();
+    const int idx = blockIdx.x;
+    const int b   = idx / a.kv_heads, h = idx % a.kv_heads;
+    const int position = a.positions[b];
+    const int seq      = a.sequences[b];
+    const int num_pages = (position + 1 + kScreenPageTokens - 1) / kScreenPageTokens;
+    a.screen_count[idx] = 0;
+    if (num_pages <= a.screen_budget || a.screen_max_pages <= 0) { return; }
+    const int group = a.query_heads / a.kv_heads;
+    const std::int64_t stats_head = (std::int64_t(seq) * a.kv_heads + h) * a.screen_max_pages;
+    float* score_row = a.screen_scores + std::int64_t(idx) * a.screen_max_pages;
+    __shared__ float q1[16];
+    if (threadIdx.x == 0) {
+#pragma unroll
+        for (int g = 0; g < 16; ++g) { q1[g] = 0.0f; }
+    }
+    __syncthreads();
+    // q1[g] for every query head of the group (one block reduction per head).
+    for (int g = 0; g < group; ++g) {
+        const float v = fabsf(a.q[(std::int64_t(b) * a.query_heads + h * group + g) * kD +
+                                  threadIdx.x] *
+                              a.scale);
+        const float total = block_sum(v);
+        if (threadIdx.x == 0) { q1[g] = total; }
+    }
+    __syncthreads();
+    for (int page = 0; page < num_pages; ++page) {
+        const int count = page + 1 < num_pages ? kScreenPageTokens : position + 1 - page * kScreenPageTokens;
+        const float* sum_row = a.screen_sum + (stats_head + page) * kD + threadIdx.x;
+        const float centroid = sum_row[0] / float(count);
+        const float centroid_inf = block_max(fabsf(centroid));
+        const float radius = a.screen_max[stats_head + page] + centroid_inf;
+        float bound = -INFINITY;
+        for (int g = 0; g < group; ++g) {
+            const float dot = block_sum(a.q[(std::int64_t(b) * a.query_heads + h * group + g) * kD +
+                                            threadIdx.x] *
+                                        a.scale *
+                                        centroid);
+            bound = fmaxf(bound, dot + q1[g] * radius);
+        }
+        if (threadIdx.x == 0) { score_row[page] = bound; }
+    }
+}
+
+// One block per (row, kv head): the sink (page 0) and the last page always, then the
+// top-(budget - 2) distant pages by score, in descending score order.
+__global__ void decode_screen_select_kernel(DecodeAttentionArgs a) {
+    ninfer::pdl::arch_enter_glue();
+    const int idx = blockIdx.x;
+    const int b   = idx / a.kv_heads;
+    const int position = a.positions[b];
+    const int num_pages = (position + 1 + kScreenPageTokens - 1) / kScreenPageTokens;
+    if (num_pages <= a.screen_budget || num_pages <= 2 || a.screen_max_pages > 16384) { return; }
+    __shared__ unsigned char selected[16384];
+    if (threadIdx.x < num_pages) { selected[threadIdx.x] = 0; }
+    __syncthreads();
+    std::int32_t* out = a.screen_pages + std::int64_t(idx) * a.screen_budget;
+    out[0] = 0;
+    out[1] = num_pages - 1;
+    if (threadIdx.x == 0) { selected[0] = 1; selected[num_pages - 1] = 1; }
+    __syncthreads();
+    const float* scores = a.screen_scores + std::int64_t(idx) * a.screen_max_pages;
+    int n = 2;
+    for (int pick = 0; pick < a.screen_budget - 2; ++pick) {
+        // Argmax over the unselected distant pages, by block reduction.
+        float best_v = -INFINITY;
+        int best_p   = -1;
+        for (int p = threadIdx.x + 1; p < num_pages - 1; p += blockDim.x) {
+            if (!selected[p] && scores[p] > best_v) { best_v = scores[p]; best_p = p; }
+        }
+        __shared__ float warp_v[4];
+        __shared__ int warp_p[4];
+        const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            const float ov = __shfl_xor_sync(0xFFFFFFFFu, best_v, o);
+            const int op   = __shfl_xor_sync(0xFFFFFFFFu, best_p, o);
+            if (ov > best_v || (ov == best_v && op != -1 && (best_p == -1 || op < best_p))) {
+                best_v = ov;
+                best_p = op;
+            }
+        }
+        if (lane == 0) { warp_v[warp] = best_v; warp_p[warp] = best_p; }
+        __syncthreads();
+        __shared__ bool done;
+        if (threadIdx.x == 0) {
+            int p = -1;
+            float v = -INFINITY;
+            for (int w = 0; w < int(blockDim.x >> 5); ++w) {
+                if (warp_v[w] > v || (warp_v[w] == v && warp_p[w] != -1 && (p == -1 || warp_p[w] < p))) {
+                    v = warp_v[w];
+                    p = warp_p[w];
+                }
+            }
+            done = p < 0;
+            if (p >= 0) {
+                out[n++] = p;
+                selected[p] = 1;
+            }
+        }
+        __syncthreads();
+        if (done) { break; }
+    }
+    if (threadIdx.x == 0) { a.screen_count[idx] = n; }
 }
 
 // ---- Quantized KV planes ------------------------------------------------------------------------
@@ -1062,6 +1267,38 @@ void launch_decode(const DecodeAttentionArgs& args, dim3 grid, cudaStream_t stre
     }
 }
 
+
+// The Single-row, non-tree decode launch for one group, by runtime coding (the screening
+// pass's shape): every coding launch_decode handles without pairing or a tree.
+template <int Group>
+void launch_single_decode(const DecodeAttentionArgs& args, dim3 grid, cudaStream_t stream) {
+    const KvCoding kc = args.k_plane.coding, vc = args.v_plane.coding;
+    if (kc == KvCoding::F16 && vc == KvCoding::F16) {
+        launch_decode_attention<KvCoding::F16, KvCoding::F16, SplitRows::Single, false, Group>(args, grid, stream);
+    } else if (kc == KvCoding::Int8G64 && vc == KvCoding::Int8G64) {
+        launch_decode_attention<KvCoding::Int8G64, KvCoding::Int8G64, SplitRows::Single, false, Group>(args, grid, stream);
+    } else if (kc == KvCoding::Int8G64 && vc == KvCoding::Int4G32) {
+        launch_decode_attention<KvCoding::Int8G64, KvCoding::Int4G32, SplitRows::Single, false, Group>(args, grid, stream);
+    } else if (kc == KvCoding::Lloyd4 && vc == KvCoding::Int4G32) {
+        launch_decode_attention<KvCoding::Lloyd4, KvCoding::Int4G32, SplitRows::Single, false, Group>(args, grid, stream);
+    } else if (kc == KvCoding::Fp8Row && vc == KvCoding::Fp8Row) {
+        launch_decode_attention<KvCoding::Fp8Row, KvCoding::Fp8Row, SplitRows::Single, false, Group>(args, grid, stream);
+    } else if (kc == KvCoding::Nvfp4G16 && vc == KvCoding::Nvfp4G16) {
+        launch_decode_attention<KvCoding::Nvfp4G16, KvCoding::Nvfp4G16, SplitRows::Single, false, Group>(args, grid, stream);
+    } else if (kc == KvCoding::Fp8Row && vc == KvCoding::Nvfp4G16) {
+        launch_decode_attention<KvCoding::Fp8Row, KvCoding::Nvfp4G16, SplitRows::Single, false, Group>(args, grid, stream);
+    } else if (kc == KvCoding::Mxfp8 && vc == KvCoding::Mxfp8) {
+        launch_decode_attention<KvCoding::Mxfp8, KvCoding::Mxfp8, SplitRows::Single, false, Group>(args, grid, stream);
+    } else if (kc == KvCoding::Int4E8 && vc == KvCoding::Int4G32) {
+        launch_decode_attention<KvCoding::Int4E8, KvCoding::Int4G32, SplitRows::Single, false, Group>(args, grid, stream);
+    } else if (kc == KvCoding::RootE8 && vc == KvCoding::Int4G32) {
+        launch_decode_attention<KvCoding::RootE8, KvCoding::Int4G32, SplitRows::Single, false, Group>(args, grid, stream);
+    } else {
+        throw std::invalid_argument("muse_glimmer decode attention: no kernel for these KV "
+                                    "codings");
+    }
+}
+
 void decode_attention(const DecodeAttentionArgs& args, cudaStream_t stream) {
     if (args.kv_heads <= 0 || args.query_heads % args.kv_heads != 0 || args.gate == nullptr ||
         args.splits < 1 || args.splits > kCombineThreads) {
@@ -1075,8 +1312,29 @@ void decode_attention(const DecodeAttentionArgs& args, cudaStream_t stream) {
     }
     if (args.batch <= 0) { return; }
     const dim3 grid(args.batch, args.kv_heads, args.splits);
-    const KvCoding kc = args.k_plane.coding, vc = args.v_plane.coding;
-    if (group == 16) {
+    // Page-screening: score and select the pages first, then a Single-row pass over the
+    // selected pages only. Anything without the statistics, a ring, a tree or paired rows
+    // stays on the dense launch below, bit for bit.
+    const bool screening = args.screen_sum != nullptr && args.screen_max != nullptr &&
+                           args.screen_scores != nullptr && args.screen_pages != nullptr &&
+                           args.screen_count != nullptr && args.screen_budget >= 2 &&
+                           args.screen_max_pages > 0 && args.ring == 0 && args.paths == nullptr &&
+                           !args.pair_rows;
+    if (screening) {
+        ninfer::pdl::launch_arch(dim3(std::int64_t(args.batch) * args.kv_heads), kD, 0, stream,
+                                 decode_screen_score_kernel, args);
+        check_launch("decode_screen_score");
+        ninfer::pdl::launch_arch(dim3(std::int64_t(args.batch) * args.kv_heads), kD, 0, stream,
+                                 decode_screen_select_kernel, args);
+        check_launch("decode_screen_select");
+        if (group == 16) {
+            launch_single_decode<16>(args, grid, stream);
+        } else if (group == 8) {
+            launch_single_decode<8>(args, grid, stream);
+        } else {
+            launch_single_decode<4>(args, grid, stream);
+        }
+    } else if (group == 16) {
         launch_decode<16>(args, grid, stream);
     } else if (group == 8) {
         launch_decode<8>(args, grid, stream);
@@ -1087,6 +1345,48 @@ void decode_attention(const DecodeAttentionArgs& args, cudaStream_t stream) {
     ninfer::pdl::launch_arch(dim3(args.query_heads, args.batch, 1), kCombineThreads, 0, stream,
                              decode_combine_kernel, args);
     check_launch("decode_combine");
+}
+
+int decode_screen_budget() {
+    if (const char* text = std::getenv("NINFER_MUSE_DECODE_SCREEN_PAGES")) {
+        char* end = nullptr;
+        const long v = std::strtol(text, &end, 10);
+        if (end != text && v > 0) { return int(v); }
+    }
+    return 0;
+}
+
+void update_page_stats_f16(const PageStatsF16Args& args, cudaStream_t stream) {
+    if (args.tokens <= 0 || args.heads <= 0 || args.pages <= 0 || args.k_cache == nullptr ||
+        args.sum == nullptr || args.max_abs == nullptr || args.positions == nullptr) {
+        return;
+    }
+    ninfer::pdl::launch_arch(dim3(args.tokens, args.heads), kD, 0, stream,
+                             update_page_stats_f16_kernel, args);
+    check_launch("update_page_stats_f16");
+}
+
+void update_page_stats_plane(const PageStatsPlaneArgs& args, cudaStream_t stream) {
+    if (args.tokens <= 0 || args.heads <= 0 || args.pages <= 0 || args.positions == nullptr ||
+        args.sum == nullptr || args.max_abs == nullptr) {
+        return;
+    }
+    const dim3 grid(args.tokens, args.heads);
+    const auto launch = [&](auto kernel) {
+        ninfer::pdl::launch_arch(grid, kD / 8, 0, stream, kernel, args);
+    };
+    switch (args.k_plane.coding) {
+    case KvCoding::Int8G64: launch(update_page_stats_plane_kernel<KvCoding::Int8G64>); break;
+    case KvCoding::Int4G32: launch(update_page_stats_plane_kernel<KvCoding::Int4G32>); break;
+    case KvCoding::Lloyd4: launch(update_page_stats_plane_kernel<KvCoding::Lloyd4>); break;
+    case KvCoding::Mxfp8: launch(update_page_stats_plane_kernel<KvCoding::Mxfp8>); break;
+    case KvCoding::Fp8Row: launch(update_page_stats_plane_kernel<KvCoding::Fp8Row>); break;
+    case KvCoding::Nvfp4G16: launch(update_page_stats_plane_kernel<KvCoding::Nvfp4G16>); break;
+    case KvCoding::Int4E8: launch(update_page_stats_plane_kernel<KvCoding::Int4E8>); break;
+    case KvCoding::RootE8: launch(update_page_stats_plane_kernel<KvCoding::RootE8>); break;
+    default: return; // F16 planes keep their statistics from update_page_stats_f16
+    }
+    check_launch("update_page_stats_plane");
 }
 
 void kv_store(const KvStoreArgs& args, cudaStream_t stream) {
