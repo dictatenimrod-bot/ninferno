@@ -8,6 +8,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -2696,13 +2697,16 @@ void nope_fmm2_prefill_attention(const half* q, const half* qkvg, const std::int
                                  int near_token_budget, int max_near_clusters, half* attn_out,
                                  float* inv_sx, void* workspace, std::size_t workspace_bytes,
                                  cudaStream_t stream, int top_pages, int kv_head_base, int head_count) {
-    static bool s_fmm_carveout = false;
-    if (!s_fmm_carveout) {
+    // Per device: a tensor-parallel process runs this on several devices, and the
+    // attribute is a property of the device context, not of the process.
+    static std::array<bool, 16> s_fmm_carveout{};
+    int s_dev = 0;
+    if (cudaGetDevice(&s_dev) == cudaSuccess && s_dev >= 0 && s_dev < 16 && !s_fmm_carveout[s_dev]) {
         cudaFuncSetAttribute(gqa16_prefill_fmm2_hmma_kernel,
                              cudaFuncAttributePreferredSharedMemoryCarveout, 100);
         cudaFuncSetAttribute(gqa16_prefill_fmm2_hmma_kernel,
                              cudaFuncAttributeMaxDynamicSharedMemorySize, kFmmSmemBytes);
-        s_fmm_carveout = true;
+        s_fmm_carveout[s_dev] = true;
     }
     const int kv_mode     = static_cast<int>(full_kv.dtype);
     const int local_len   = std::max(0, chunk_end_pos - fmm_layer.indexed_end);
@@ -2722,12 +2726,15 @@ void nope_fmm2_prefill_attention(const half* q, const half* qkvg, const std::int
 
     dim3 grid(static_cast<unsigned>((num_tokens + 15) / 16), static_cast<unsigned>(head_count), 1u);
     if (top_pages > 0) {
-        static const bool attr = [] {
-            cudaFuncSetAttribute(gqa16_prefill_pages_kernel, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-            cudaFuncSetAttribute(gqa16_prefill_pages_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kPagesSmemBytes);
-            return true;
-        }();
-        static_cast<void>(attr);
+        static std::array<bool, 16> s_pages_attr{};
+        int s_dev = 0;
+        if (cudaGetDevice(&s_dev) == cudaSuccess && s_dev >= 0 && s_dev < 16 && !s_pages_attr[s_dev]) {
+            cudaFuncSetAttribute(gqa16_prefill_pages_kernel,
+                                 cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            cudaFuncSetAttribute(gqa16_prefill_pages_kernel,
+                                 cudaFuncAttributeMaxDynamicSharedMemorySize, kPagesSmemBytes);
+            s_pages_attr[s_dev] = true;
+        }
         const int stride       = (std::min(fmm_layer.max_pages, fmm_layer.indexed_end / kPageSz + kM + 1) + 63) & ~63;
         const std::size_t need = static_cast<std::size_t>(grid.x) * static_cast<unsigned>(head_count) * static_cast<std::size_t>(stride) * sizeof(float);
         if (one_plane * 2 + need > workspace_bytes) {

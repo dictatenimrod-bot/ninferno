@@ -11,13 +11,13 @@ __global__ void shadow_write_kernel(const __half* src_k, const __half* src_v,
                                     __half* shadow_k, __half* shadow_v) {
     const int pos  = first + int(blockIdx.x);
     const int head = int(blockIdx.y);
-    const int d    = int(threadIdx.x) * 4; // 128 dims, 4 per thread
+    const int d    = int(threadIdx.x) * 2; // 128 dims, 2 per thread (half2: 4-byte aligned)
     const __half* sk = src_k + std::int64_t(head) * head_stride + std::int64_t(pos) * kHeadDim + d;
     const __half* sv = src_v + std::int64_t(head) * head_stride + std::int64_t(pos) * kHeadDim + d;
     __half* dk      = shadow_k + (std::int64_t(pos) * kv_heads + head) * kHeadDim + d;
     __half* dv      = shadow_v + (std::int64_t(pos) * kv_heads + head) * kHeadDim + d;
-    *reinterpret_cast<uint4*>(dk) = *reinterpret_cast<const uint4*>(sk);
-    *reinterpret_cast<uint4*>(dv) = *reinterpret_cast<const uint4*>(sv);
+    *reinterpret_cast<half2*>(dk) = *reinterpret_cast<const half2*>(sk);
+    *reinterpret_cast<half2*>(dv) = *reinterpret_cast<const half2*>(sv);
 }
 
 __global__ void build_full_q_kernel(const float* q, int tokens, int query_heads,
@@ -59,7 +59,7 @@ void shadow_write(const __half* src_k, const __half* src_v, std::int64_t head_st
                   int tokens, int kv_heads, __half* shadow_k, __half* shadow_v,
                   cudaStream_t stream) {
     if (tokens <= 0 || kv_heads <= 0) { return; }
-    shadow_write_kernel<<<dim3(std::uint32_t(tokens), std::uint32_t(kv_heads)), 32, 0, stream>>>(
+    shadow_write_kernel<<<dim3(std::uint32_t(tokens), std::uint32_t(kv_heads)), 64, 0, stream>>>(
         src_k, src_v, head_stride, first, tokens, kv_heads, shadow_k, shadow_v);
 }
 
