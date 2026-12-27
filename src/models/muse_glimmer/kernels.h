@@ -244,36 +244,6 @@ struct PageStatsVPlaneArgs {
 };
 void update_page_vmean_plane(const PageStatsVPlaneArgs& args, cudaStream_t stream);
 
-// FMM-2 prefill (fmm_prefill.cu, NINFER_MUSE_FMM_PREFILL, default off): a prefill piece's
-// queries attend over the pages below `indexed_end` (a multiple of 64) by their second-order
-// cumulant (page mean and diagonal variance from fmm_sum/fmm_sum2, mean V from fmm_vmean) and
-// over the local tail [indexed_end, first + tokens) exactly, dequantized into the planar
-// F16 workspace `local_k`/`local_v` ([local_len][kv_heads][D]). Writes the normalized
-// pre-gate attention to `out` [tokens][query_heads][D], like gguf::flash_attention.
-struct FmmPrefillArgs {
-    const float* q = nullptr;                 // [tokens][query_heads][D]
-    const std::int32_t* positions = nullptr;  // [tokens]
-    int tokens = 0, query_heads = 0, kv_heads = 0, sequence = 0;
-    int first = 0;                            // piece start position
-    int indexed_end = 0;                      // indexed pages are [0, indexed_end)
-    float scale = 1.0f, var_gain = 1.0f;
-    const __half* k_cache = nullptr, *v_cache = nullptr; // F16 source (quantized = false)
-    std::int64_t seq_stride = 0, head_stride = 0;
-    KvPlaneView k_plane, v_plane;             // plane source (quantized = true)
-    bool quantized = false;
-    const float* page_sum = nullptr;          // [sequence][kv_heads][pages][D]
-    const float* page_sum2 = nullptr;
-    const float* page_vmean = nullptr;
-    int pages = 0;
-    float* out = nullptr;
-    __half* local_k = nullptr, *local_v = nullptr; // workspace, local_len rows each
-};
-void fmm_prefill(const FmmPrefillArgs& args, cudaStream_t stream);
-[[nodiscard]] bool fmm_prefill_enabled();
-[[nodiscard]] int fmm_prefill_local_tail();
-[[nodiscard]] int fmm_prefill_min_pos();
-[[nodiscard]] float fmm_prefill_var_gain();
-
 // Encodes F16 rows into a quantized plane (models/flint/kernels.h's kv_store).
 struct KvStoreArgs {
     const __half* src             = nullptr;

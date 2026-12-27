@@ -326,9 +326,6 @@ struct Executor::Impl {
     // k_box min/max alongside the screen statistics for every full block.
     bool fmm_stats_ = false;
     DeviceBuffer staging_k, staging_v;
-    // FMM-2 prefill's planar local-tail workspace (NINFER_MUSE_FMM_PREFILL, default off):
-    // [prefill_chunk + local_tail + 64][kv_heads][D] F16 for K and V.
-    DeviceBuffer fmm_local_k, fmm_local_v;
     KvArea mask_full; // a prompt chunk's full-attention mask, [rows][full_slots]
     // The full blocks' KV storage. A quantized one's prompt chunk attends over F16 rows: one
     // sequence's full-attention keys and values, [kv heads][global_slots][D], decoded from a
@@ -800,13 +797,6 @@ struct Executor::Impl {
             staging_k.fill(0);
             staging_v.fill(0);
             kv_bytes += 2 * staging;
-            if (kernels::fmm_prefill_enabled() && !kv.sealed()) {
-                const std::size_t rows = std::size_t(options.prefill_chunk) +
-                                         std::size_t(kernels::fmm_prefill_local_tail()) + 64;
-                fmm_local_k = DeviceBuffer(rows * kv_heads * row_f16);
-                fmm_local_v = DeviceBuffer(rows * kv_heads * row_f16);
-                kv_bytes += 2 * fmm_local_k.bytes;
-            }
             if (!kv.sealed()) {
                 mask_full = KvArea(1, 1, std::size_t(options.prefill_chunk) * global_slots * 2,
                                    std::size_t(options.prefill_chunk) * 2);
@@ -2417,47 +2407,6 @@ struct Executor::Impl {
                     cross_attention(p, gated, i, output);
                 }
                 piped.block = -1;
-            } else if (p.full && attends && !seals && kernels::fmm_prefill_enabled() &&
-                       fmm_stats(p) && fmm_local_k.p != nullptr &&
-                       first >= kernels::fmm_prefill_min_pos()) {
-                // FMM-2 prefill: pages below indexed_end by cumulant far-field, the local
-                // tail exact. Falls back to dense flash_attention when the piece starts
-                // too close to the beginning to index a page.
-                const int local_tail  = kernels::fmm_prefill_local_tail();
-                const int indexed_end = ((first - local_tail) / kernels::kScreenPageTokens) *
-                                        kernels::kScreenPageTokens;
-                if (indexed_end >= kernels::kScreenPageTokens) {
-                    kernels::FmmPrefillArgs fmm;
-                    fmm.q           = piece_q;
-                    fmm.positions   = d_pos + pc.row;
-                    fmm.tokens      = pc.t;
-                    fmm.query_heads = query_heads;
-                    fmm.kv_heads    = kv_heads;
-                    fmm.sequence    = int(pc.sequence);
-                    fmm.first       = first;
-                    fmm.indexed_end = indexed_end;
-                    fmm.scale       = 1.0f / std::sqrt(float(head_dim));
-                    fmm.var_gain    = kernels::fmm_prefill_var_gain();
-                    if (quantized) {
-                        fmm.quantized = true;
-                        fmm.k_plane   = p.k_plane;
-                        fmm.v_plane   = p.v_plane;
-                    } else {
-                        fmm.k_cache     = full_k;
-                        fmm.v_cache     = full_v;
-                        fmm.head_stride = p.head_stride;
-                    }
-                    fmm.page_sum   = static_cast<float*>(p.fmm_sum.p);
-                    fmm.page_sum2  = static_cast<float*>(p.fmm_sum2.p);
-                    fmm.page_vmean = static_cast<float*>(p.fmm_vmean.p);
-                    fmm.pages      = screen_pages(p);
-                    fmm.out        = attn + std::int64_t(pc.row) * q_floats;
-                    fmm.local_k    = static_cast<__half*>(fmm_local_k.p);
-                    fmm.local_v    = static_cast<__half*>(fmm_local_v.p);
-                    kernels::fmm_prefill(fmm, stream);
-                } else {
-                    gguf::flash_attention(fa, fa_space, fa_bytes, stream);
-                }
             } else {
                 gguf::flash_attention(fa, fa_space, fa_bytes, stream);
             }
