@@ -35,24 +35,6 @@ __device__ __forceinline__ float warp_sum(float v) {
     return v;
 }
 
-// Sum over the block (blockDim.x a multiple of 32, at most 1024); every thread gets the total.
-__device__ float block_sum(float v) {
-    __shared__ float partial[32];
-    __shared__ float total;
-    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
-    v = warp_sum(v);
-    __syncthreads();
-    if (lane == 0) { partial[warp] = v; }
-    __syncthreads();
-    if (warp == 0) {
-        float s = lane < int(blockDim.x >> 5) ? partial[lane] : 0.0f;
-        s       = warp_sum(s);
-        if (lane == 0) { total = s; }
-    }
-    __syncthreads();
-    return total;
-}
-
 __device__ __forceinline__ const std::uint8_t* row_codes(const KvPlaneView& p, int sequence,
                                                          int head, int slot) {
     return p.codes + sequence * p.code_seq + head * p.code_head + std::int64_t(slot) * p.code_row;
@@ -87,54 +69,106 @@ __global__ void fmm_dequant_local_plane_kernel(const KvPlaneView plane, int sequ
         reinterpret_cast<const __half*>(&word)[j];
 }
 
-// One (token, query head) block of 128 threads: exact causal softmax over the local tail
-// plus the cumulant far-field over the indexed pages. `local` rows start at `indexed_end`.
+// One (token, kv head) block of 128 threads = 4 warps, each warp owning 4 query heads
+// (the group per KV head must be a multiple of 4). A warp reads each local key, value and
+// page statistic once for its 4 heads and reduces with shuffles; the local tail [indexed_end,
+// first + tokens) is exact causal softmax, the pages below indexed_end are the cumulant
+// far-field. `local` rows start at `indexed_end`.
 __global__ void fmm_prefill_kernel(const float* q, const std::int32_t* positions, int tokens,
                                    int query_heads, int kv_heads, int first, int indexed_end,
                                    float scale, float var_gain, int sequence, const float* page_sum,
                                    const float* page_sum2, const float* page_vmean, int pages,
                                    const __half* local_k, const __half* local_v, float* out) {
     ninfer::pdl::arch_enter_glue();
-    const int token = blockIdx.x, qh = blockIdx.y, d = threadIdx.x;
-    const int kv_head = qh * kv_heads / query_heads;
-    const float qv = q[(std::int64_t(token) * query_heads + qh) * kD + d];
-    const int max_slot = positions[token];
-    float acc = 0.0f, l = 0.0f, m = -1.0e30f;
-    const auto feed = [&](float score, float v) {
-        if (score > m) {
-            const float r = expf(m - score);
-            acc *= r;
-            l *= r;
-            m = score;
-            acc += v;
-            l += 1.0f;
+    const int token   = blockIdx.x, kv_head = blockIdx.y;
+    const int warp    = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int group   = query_heads / kv_heads;
+    const int per_warp = group >> 2; // query heads per warp
+    const int qh0     = kv_head * group + warp * per_warp;
+    const int d0      = lane * 4;
+    float qv[4][4];
+    #pragma unroll
+    for (int h = 0; h < 4; ++h) {
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            qv[h][j] = (h < per_warp) ? q[(std::int64_t(token) * query_heads + qh0 + h) * kD + d0 + j]
+                                      : 0.0f;
+        }
+    }
+    float acc[4][4] = {};
+    float m[4], l[4];
+    #pragma unroll
+    for (int h = 0; h < 4; ++h) { m[h] = -1.0e30f; l[h] = 0.0f; }
+    const auto feed = [&](int h, float score, const float* v) {
+        if (score > m[h]) {
+            const float r = expf(m[h] - score);
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) { acc[h][j] *= r; }
+            l[h] *= r;
+            m[h] = score;
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) { acc[h][j] += v[j]; }
+            l[h] += 1.0f;
         } else {
-            const float w = expf(score - m);
-            acc += w * v;
-            l += w;
+            const float w = expf(score - m[h]);
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) { acc[h][j] += w * v[j]; }
+            l[h] += w;
         }
     };
     // Exact local tail [indexed_end, first + tokens), causal.
-    const int end = first + tokens;
+    const int max_slot = positions[token];
+    const int end      = first + tokens;
     for (int slot = indexed_end; slot < end && slot <= max_slot; ++slot) {
-        const __half* k = local_k + (std::int64_t(slot - indexed_end) * kv_heads + kv_head) * kD;
-        const __half* v = local_v + (std::int64_t(slot - indexed_end) * kv_heads + kv_head) * kD;
-        const float score = block_sum(qv * __half2float(k[d])) * scale;
-        feed(score, __half2float(v[d]));
+        const __half* k = local_k + (std::int64_t(slot - indexed_end) * kv_heads + kv_head) * kD + d0;
+        const __half* v = local_v + (std::int64_t(slot - indexed_end) * kv_heads + kv_head) * kD + d0;
+        float kf[4], vf[4];
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) { kf[j] = __half2float(k[j]); vf[j] = __half2float(v[j]); }
+        #pragma unroll
+        for (int h = 0; h < 4; ++h) {
+            if (h >= per_warp) { break; }
+            float dot = 0.0f;
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) { dot += qv[h][j] * kf[j]; }
+            feed(h, warp_sum(dot) * scale, vf);
+        }
     }
     // Far-field: one cumulant term per indexed 64-token page.
     const int n_pages = indexed_end / 64;
     const std::int64_t stats_head = (std::int64_t(sequence) * kv_heads + kv_head) * pages;
     for (int page = 0; page < n_pages; ++page) {
-        const std::int64_t at = (stats_head + page) * kD + d;
-        const float mu  = page_sum[at] / 64.0f;
-        const float var = fmaxf(0.0f, page_sum2[at] / 64.0f - mu * mu);
-        const float qmu = block_sum(qv * mu);
-        const float q2v = block_sum(qv * qv * var);
-        const float score = logf(64.0f) + scale * qmu + 0.5f * scale * scale * var_gain * q2v;
-        feed(score, page_vmean[at] / 64.0f);
+        const std::int64_t at = (stats_head + page) * kD + d0;
+        float mu[4], var[4], vm[4];
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            mu[j]  = page_sum[at + j] / 64.0f;
+            var[j] = fmaxf(0.0f, page_sum2[at + j] / 64.0f - mu[j] * mu[j]);
+            vm[j]  = page_vmean[at + j] / 64.0f;
+        }
+        #pragma unroll
+        for (int h = 0; h < 4; ++h) {
+            if (h >= per_warp) { break; }
+            float qmu = 0.0f, q2v = 0.0f;
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                qmu += qv[h][j] * mu[j];
+                q2v += qv[h][j] * qv[h][j] * var[j];
+            }
+            const float score = logf(64.0f) + scale * warp_sum(qmu) +
+                                0.5f * scale * scale * var_gain * warp_sum(q2v);
+            feed(h, score, vm);
+        }
     }
-    out[(std::int64_t(token) * query_heads + qh) * kD + d] = l > 0.0f ? acc / l : 0.0f;
+    #pragma unroll
+    for (int h = 0; h < 4; ++h) {
+        if (h >= per_warp) { break; }
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            out[(std::int64_t(token) * query_heads + qh0 + h) * kD + d0 + j] =
+                l[h] > 0.0f ? acc[h][j] / l[h] : 0.0f;
+        }
+    }
 }
 
 void check_fmm(cudaError_t status, const char* what) {
@@ -223,7 +257,11 @@ void fmm_prefill(const FmmPrefillArgs& args, cudaStream_t stream) {
         }
     }
     check_fmm(cudaGetLastError(), "dequant local");
-    fmm_prefill_kernel<<<dim3(args.tokens, args.query_heads), kD, 0, stream>>>(
+    if (args.query_heads % (args.kv_heads * 4) != 0) {
+        throw std::invalid_argument("muse_glimmer fmm_prefill: query heads per KV head must be "
+                                    "a multiple of 4");
+    }
+    fmm_prefill_kernel<<<dim3(args.tokens, args.kv_heads), 128, 0, stream>>>(
         args.q, args.positions, args.tokens, args.query_heads, args.kv_heads, args.first,
         args.indexed_end, args.scale, args.var_gain, args.sequence, args.page_sum, args.page_sum2,
         args.page_vmean, args.pages, args.local_k, args.local_v, args.out);
