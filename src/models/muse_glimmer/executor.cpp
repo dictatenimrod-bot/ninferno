@@ -15,6 +15,8 @@
 #include "core/weight_view.h"
 #include "models/dspine/runtime.h"
 #include "models/kv_page_pool.h"
+#include "models/muse_glimmer/fmm/adapter.h"
+#include "models/muse_glimmer/fmm/nope_fmm.h"
 #include "models/muse_glimmer/kernels.h"
 #include "models/muse_glimmer/rank_team.h"
 #include "models/muse_glimmer/vision.h"
@@ -35,6 +37,7 @@
 #include "ops/linear_swiglu/q4cublas/w4_cublas_prefill.h"
 #include "runtime/contract/mtp_adaptive.h"
 
+#include <cublas_v2.h>
 #include <cuda_fp16.h>
 
 #include <algorithm>
@@ -196,6 +199,10 @@ struct LayerPlan {
     // built by the same update_page_stats_* calls as the screen statistics; plus `fmm_vmean`,
     // the per-page V sums in the same layout, built by update_page_vmean_*.
     DeviceBuffer fmm_sum, fmm_sum2, fmm_box_min, fmm_box_max, fmm_vmean;
+    // FMM-2 prefill's dense F16 shadow of this rank's full KV (NINFER_MUSE_FMM_PREFILL,
+    // default off): [pos][kv_heads][D], written from qkv_post's F16 staging rows and read
+    // by the volta-revival NopeFmmLayer kernels through the adapter.
+    DeviceBuffer fmm_shadow_k, fmm_shadow_v;
 };
 
 // Graph keys: a decode step's rows, kVerifyKey + a verification's rows, kSealedVerifyKey + the
@@ -325,6 +332,17 @@ struct Executor::Impl {
     // FMM-2 page-statistics foundation (NINFER_MUSE_FMM_STATS, default off): builds sum2 and
     // k_box min/max alongside the screen statistics for every full block.
     bool fmm_stats_ = false;
+    // FMM-2 prefill (NINFER_MUSE_FMM_PREFILL, default off): full-attention prefill pieces past
+    // the activation position go through the volta-revival NopeFmmLayer HMMA kernels via the
+    // fmm/adapter. Single-sequence, quantized, non-sealed runs only; anything else keeps
+    // gguf::flash_attention. One NopeFmmLayer and a dense F16 shadow KV per full block.
+    bool fmm_prefill_ = false;
+    int fmm_kv_base_ = 0, fmm_q_base_ = 0;
+    cublasHandle_t fmm_blas_ = nullptr;
+    DeviceBuffer fmm_workspace;
+    std::vector<ops::muse_glimmer::NopeFmmLayer> fmm_layers_;
+    std::vector<DeviceBuffer> fmm_arenas_;
+    std::vector<int> full_index_; // li -> full-layer index, or -1
     DeviceBuffer staging_k, staging_v;
     KvArea mask_full; // a prompt chunk's full-attention mask, [rows][full_slots]
     // The full blocks' KV storage. A quantized one's prompt chunk attends over F16 rows: one
@@ -427,6 +445,12 @@ struct Executor::Impl {
         }
         screen_budget_ = kernels::decode_screen_budget();
         fmm_stats_     = kernels::fmm_stats_enabled();
+        fmm_prefill_   = fmm_adapter::fmm_prefill_enabled();
+        {
+            const TensorShare& share = model.share(rank);
+            fmm_kv_base_ = int(share.kv_head_begin);
+            fmm_q_base_  = int(share.query_head_begin);
+        }
         if (team == nullptr ? device.size() != 1 || model.ranks() != 1
                             : model.ranks() != device.size() || rank >= device.size()) {
             throw std::invalid_argument("Muse Glimmer runs on one device, or with "
@@ -822,6 +846,53 @@ struct Executor::Impl {
                 d_row_slots.copy_from_host(slots.data(), slots.size() * 4);
             }
         }
+        // FMM-2 prefill state: one NopeFmmLayer + dense F16 shadow per full block. The shadow
+        // costs 2 * max_context * kv_heads * D halves per block; cap the total at 2 GiB/rank,
+        // past which the flag stays off and dense flash_attention serves.
+        full_index_.assign(layers.size(), -1);
+        {
+            int fi = 0;
+            for (std::size_t li = 0; li < layers.size(); ++li) {
+                if (layers[li].full) { full_index_[li] = fi++; }
+            }
+        }
+        if (fmm_prefill_ && (!kv.quantized() || kv.sealed() || options.sequences != 1 ||
+                             kv_heads <= 0 || query_heads <= 0)) {
+            fmm_prefill_ = false;
+        }
+        if (fmm_prefill_) {
+            const std::size_t shadow = std::size_t(options.max_context) * std::size_t(kv_heads) *
+                                       std::size_t(head_dim) * sizeof(__half);
+            std::size_t full_count = 0;
+            for (const auto& l : layers) {
+                if (l.full) { ++full_count; }
+            }
+            if (2 * shadow * full_count > (2ULL << 30)) { fmm_prefill_ = false; }
+        }
+        if (fmm_prefill_) {
+            const std::size_t shadow = std::size_t(options.max_context) * std::size_t(kv_heads) *
+                                       std::size_t(head_dim) * sizeof(__half);
+            for (LayerPlan& p : layers) {
+                if (!p.full) { continue; }
+                p.fmm_shadow_k = DeviceBuffer(shadow);
+                p.fmm_shadow_v = DeviceBuffer(shadow);
+                kv_bytes += 2 * shadow;
+            }
+            const std::size_t one_fmm = ops::muse_glimmer::nope_fmm_layer_bytes(int(options.max_context));
+            for (const auto& p : layers) {
+                if (!p.full) { continue; }
+                DeviceBuffer arena(one_fmm);
+                ops::muse_glimmer::nope_fmm_bind_layer(fmm_layers_.emplace_back(),
+                                                       arena.p, int(options.max_context));
+                ops::muse_glimmer::nope_fmm_reset_layer(fmm_layers_.back(), stream);
+                fmm_arenas_.push_back(std::move(arena));
+            }
+            kv_bytes += fmm_arenas_.size() * one_fmm;
+            fmm_workspace = DeviceBuffer(fmm_adapter::fmm_workspace_bytes(int(options.prefill_chunk)));
+            kv_bytes += fmm_workspace.bytes;
+            if (cublasCreate(&fmm_blas_) != CUBLAS_STATUS_SUCCESS) { throw std::runtime_error("muse_glimmer: cublasCreate for FMM-2 prefill failed"); }
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+        }
         const int sms =
             team != nullptr ? device.rank(rank).multiprocessor_count() : device.multiprocessor_count();
         // Upper bounds: a step uses as many as its keys fill (a tile of 16 each), so the sliding
@@ -885,7 +956,10 @@ struct Executor::Impl {
         }
     }
 
-    ~Impl() { ninfer::wait_for_stream(stream); }
+    ~Impl() {
+        if (fmm_blas_ != nullptr) { cublasDestroy(fmm_blas_); }
+        ninfer::wait_for_stream(stream);
+    }
 
     // Decode page-screening is on for a full block when its statistics are allocated.
     [[nodiscard]] static bool screen_stats(const LayerPlan& p) noexcept {
@@ -2177,6 +2251,7 @@ struct Executor::Impl {
             g.out         = gated + std::int64_t(row) * q_floats;
             kernels::gate(g, stream);
         };
+        bool fmm_gated = false; // the piece's rows already gated by the FMM-2 kernel
         for (const PassPiece& pc : pieces) {
             const int first = int(pc.first);
             kernels::QkvArgs qa;
@@ -2246,6 +2321,15 @@ struct Executor::Impl {
                 qa.head_stride = p.head_stride;
             }
             if (!runs_attend) { kernels::qkv_post(qa, stream); }
+            if (fmm_prefill_ && p.full) {
+                // The F16 rows qkv_post just wrote, into the dense shadow the FMM-2
+                // kernels read. qa.k_cache/v_cache address slots by position.
+                fmm_adapter::shadow_write(static_cast<const __half*>(qa.k_cache),
+                                          static_cast<const __half*>(qa.v_cache), qa.head_stride,
+                                          first, pc.t, kv_heads,
+                                          static_cast<__half*>(p.fmm_shadow_k.p),
+                                          static_cast<__half*>(p.fmm_shadow_v.p), stream);
+            }
             if (!runs_attend && p.full && !quantized && (screen_stats(p) || fmm_stats(p))) {
                 kernels::PageStatsF16Args stats;
                 stats.k_cache     = qa.k_cache;
@@ -2407,6 +2491,13 @@ struct Executor::Impl {
                     cross_attention(p, gated, i, output);
                 }
                 piped.block = -1;
+            } else if (fmm_prefill_ && p.full && pieces.size() == 1 && !branching &&
+                       pc.sequence == 0 && first >= fmm_adapter::kMinActivatePos) {
+                fmm_gated = fmm_attend_piece(li, p, pc, first, piece_q,
+                                             qkvg + std::int64_t(pc.row) * qkvg_rows,
+                                             gated + std::int64_t(pc.row) * q_floats,
+                                             d_pos + pc.row);
+                if (!fmm_gated) { gguf::flash_attention(fa, fa_space, fa_bytes, stream); }
             } else {
                 gguf::flash_attention(fa, fa_space, fa_bytes, stream);
             }
@@ -2427,7 +2518,7 @@ struct Executor::Impl {
             }
         }
         if (!attends) { return false; }
-        if (!runs_attend) { gate_rows(0, t); }
+        if (!runs_attend && !fmm_gated) { gate_rows(0, t); }
         const int tap = spine ? spine_tap_after[li] : -1;
         if (piped.runs.empty()) {
             block_rest(li, h, gated, t, x, mlp_x, final_f32);
@@ -2450,6 +2541,78 @@ struct Executor::Impl {
     // A prompt pass over the rows of `pieces` (one sequence each, consecutive rows in `tokens`):
     // the products, norms and MLPs run over all its rows at once, the keys, values and attention
     // of each piece over its own sequence. Branches come with one piece.
+    // One full-attention prefill piece through the volta-revival FMM-2 kernels: ingest the
+    // past up to local_tail behind the piece into the block's NopeFmmLayer, then attend the
+    // piece in 1280-token sub-chunks (the kernels' wave shape). The kernels write the gated
+    // output themselves, so on success the caller skips gate_rows. Any unseeded index falls
+    // back to dense flash_attention.
+    bool fmm_attend_piece(int li, const LayerPlan& p, const PassPiece& pc, int first,
+                          float* piece_q, float* piece_qkvg, __nv_bfloat16* gated_out,
+                          const std::int32_t* piece_positions) {
+        const int fi = full_index_[li];
+        if (fi < 0 || fi >= int(fmm_layers_.size())) { return false; }
+        auto& layer   = fmm_layers_[fi];
+        auto& tuning  = ops::muse_glimmer::nope_fmm_tuning();
+        const int min_pos = (fi < 6 && tuning.top_pages > 0) ? tuning.early_exact
+                                                             : fmm_adapter::kMinActivatePos;
+        if (first < min_pos) { return false; }
+        if (first == 0 || first < layer.indexed_end) {
+            ops::muse_glimmer::nope_fmm_reset_layer(layer, stream);
+        }
+        ops::muse_glimmer::FullKvLayer shadow;
+        shadow.dtype       = ops::muse_glimmer::KvCacheDType::FP16;
+        shadow.k_f16       = static_cast<__half*>(p.fmm_shadow_k.p);
+        shadow.v_f16       = static_cast<__half*>(p.fmm_shadow_v.p);
+        shadow.max_context = int(options.max_context);
+        const auto ingest_to = [&](int want_end) {
+            if (want_end <= layer.indexed_end) { return; }
+            int cur = layer.indexed_end;
+            while (cur < want_end) {
+                const int nxt = std::min(want_end, cur + fmm_adapter::kIngestStep);
+                ops::muse_glimmer::nope_fmm_ingest_range(
+                    fmm_blas_, layer, shadow, cur, nxt, fmm_workspace.p, fmm_workspace.bytes,
+                    stream, fmm_kv_base_, kv_heads);
+                cur = nxt;
+            }
+        };
+        ingest_to(first - tuning.local_tail);
+        if (!layer.seeded || layer.indexed_end <= ops::muse_glimmer::NopeFmmConfig::kSinkTokens) {
+            return false;
+        }
+        const int gate_offset = (query_heads + 2 * kv_heads) * head_dim;
+        const int top_pages   = fi < 6 ? tuning.top_pages : tuning.top_pages_late;
+        for (int sub_off = 0; sub_off < pc.t; sub_off += 1280) {
+            const int sub_len   = std::min(1280, pc.t - sub_off);
+            const int sub_pos0  = first + sub_off;
+            const int sub_pos1  = sub_pos0 + sub_len;
+            ingest_to(sub_pos0 - tuning.local_tail);
+            auto q_full    = workspace->alloc_bytes(std::size_t(sub_len) * fmm_adapter::kQHeads *
+                                                    fmm_adapter::kHeadDim * sizeof(__half));
+            auto qkvg_full = workspace->alloc_bytes(std::size_t(sub_len) * fmm_adapter::kQkvgRows *
+                                                    sizeof(__half));
+            auto attn_out  = workspace->alloc_bytes(std::size_t(sub_len) * fmm_adapter::kQHeads *
+                                                    fmm_adapter::kHeadDim * sizeof(__half));
+            auto inv_sx    = workspace->alloc_bytes(std::size_t(sub_len) * sizeof(float));
+            fmm_adapter::build_full_q(piece_q + std::int64_t(sub_off) * query_heads * head_dim,
+                                      sub_len, query_heads, fmm_q_base_,
+                                      static_cast<__half*>(q_full.data), stream);
+            fmm_adapter::build_full_gate(piece_qkvg + std::int64_t(sub_off) * qkvg_rows, sub_len,
+                                         qkvg_rows, gate_offset, query_heads, fmm_q_base_,
+                                         static_cast<__half*>(qkvg_full.data), stream);
+            ops::muse_glimmer::nope_fmm2_prefill_attention(
+                static_cast<const __half*>(q_full.data),
+                static_cast<const __half*>(qkvg_full.data), piece_positions + sub_off, sub_len,
+                sub_pos1, 1.0f / std::sqrt(float(head_dim)), shadow, layer, 8192, 32,
+                static_cast<__half*>(attn_out.data), static_cast<float*>(inv_sx.data),
+                fmm_workspace.p, fmm_workspace.bytes, stream, top_pages, fmm_kv_base_, kv_heads);
+            fmm_adapter::copy_gated(static_cast<const __half*>(attn_out.data), sub_len,
+                                    query_heads, fmm_q_base_,
+                                    gated_out + std::int64_t(sub_off) * query_heads * head_dim,
+                                    stream);
+        }
+        return true;
+    }
+
     void pass(std::vector<PassPiece>& pieces, std::span<const std::int32_t> tokens,
               std::span<const std::uint32_t> branches, std::uint32_t shared,
               const ScoreRows* score = nullptr) {

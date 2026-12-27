@@ -25,13 +25,16 @@
 #include "../../ops/kv_row128_hadamard_oracle.h"
 #include "core/arena.h"
 #include "core/device_buffer.h"
+#include "core/device_launch.h"
 #include "core/qtype.h"
 #include "core/weight.h"
+#include "models/muse_glimmer/fmm/nope_fmm.h"
 #include "models/muse_glimmer/kernels.h"
 #include "models/muse_glimmer/kv_format.h"
 #include "ninfer/ops/linear.h"
 #include "ops/common/device_route.h"
 
+#include <cublas_v2.h>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -1609,6 +1612,144 @@ void fmm_vmean_case(std::mt19937& rng) {
     report(std::sqrt(perr / pscale) < 2e-3, "fmm vmean plane: rel err " + num(std::sqrt(perr / pscale)));
 }
 
+// The volta-revival FMM-2 port (fmm/nope_fmm_volta.cu) against a dense host oracle:
+// a synthetic F16 KV, ingest of [64, 9000), 32 prefill tokens at 9000..9031, both the
+// cluster far-field (top_pages = 0) and the top_pages exact-page path, and a rank-local
+// head_count = 1, kv_head_base = 1 run. The kernels write the sigmoid-gated output.
+void fmm_port_case(std::mt19937& rng) {
+    namespace fmm = ninfer::ops::muse_glimmer;
+    std::normal_distribution<float> normal(0.0f, 1.0f);
+    constexpr int mc = 16384, heads = 2, d = 128, qheads = 32, ntok = 32, first = 9000;
+    std::vector<__half> kh(std::size_t(mc) * heads * d), vh(std::size_t(mc) * heads * d);
+    std::vector<float> kf(std::size_t(mc) * heads * d), vf(std::size_t(mc) * heads * d);
+    for (std::size_t i = 0; i < kf.size(); ++i) {
+        kf[i] = 0.6f * normal(rng);
+        vf[i] = 0.6f * normal(rng);
+        kh[i] = __float2half(kf[i]);
+        vh[i] = __float2half(vf[i]);
+    }
+    std::vector<__half> qh(std::size_t(ntok) * qheads * d);
+    std::vector<float> qf(qh.size());
+    for (std::size_t i = 0; i < qf.size(); ++i) {
+        qf[i] = 0.35f * normal(rng);
+        qh[i] = __float2half(qf[i]);
+    }
+    std::vector<__half> gk(std::size_t(ntok) * 8704);
+    std::vector<float> gate(std::size_t(ntok) * qheads * d);
+    for (int t = 0; t < ntok; ++t) {
+        for (int h = 0; h < qheads; ++h) {
+            for (int j = 0; j < d; ++j) {
+                const float g = 0.4f * normal(rng);
+                gate[(std::size_t(t) * qheads + h) * d + j] = g;
+                gk[std::size_t(t) * 8704 + 4608 + (std::size_t(h) * d + j)] = __float2half(g);
+            }
+        }
+    }
+    std::vector<std::int32_t> positions(ntok);
+    std::iota(positions.begin(), positions.end(), first);
+    const auto oracle = [&](int head_count, int base) {
+        std::vector<float> ref(std::size_t(ntok) * head_count * 16 * d, 0.0f);
+        const float scale = 1.0f / std::sqrt(float(d));
+        for (int t = 0; t < ntok; ++t) {
+            for (int lh = 0; lh < head_count; ++lh) {
+                for (int g = 0; g < 16; ++g) {
+                    const int h = (base + lh) * 16 + g;
+                    std::vector<float> scores(first + t + 1);
+                    float m = -1e30f;
+                    for (int s = 0; s <= first + t; ++s) {
+                        float dot = 0.0f;
+                        for (int j = 0; j < d; ++j) {
+                            dot += __half2float(qh[(std::size_t(t) * qheads + h) * d + j]) *
+                                   __half2float(kh[(std::size_t(s) * heads + base + lh) * d + j]);
+                        }
+                        scores[s] = dot * scale;
+                        m         = std::max(m, scores[s]);
+                    }
+                    double l = 0.0;
+                    for (auto& v : scores) {
+                        v = std::exp(v - m);
+                        l += v;
+                    }
+                    for (int j = 0; j < d; ++j) {
+                        double acc = 0.0;
+                        for (int s = 0; s <= first + t; ++s) {
+                            acc += scores[s] / l * __half2float(vh[(std::size_t(s) * heads + base + lh) * d + j]);
+                        }
+                        const float gg = __half2float(gk[std::size_t(t) * 8704 + 4608 +
+                                                       std::size_t(h) * d + j]);
+                        ref[(std::size_t(t) * head_count + lh) * 16 * d + std::size_t(g) * d + j] =
+                            float(acc) / (1.0f + std::exp(-gg));
+                    }
+                }
+            }
+        }
+        return ref;
+    };
+    const auto run = [&](int top_pages, int head_count, int base, double tol, const char* label) {
+        // A rank-local shadow: [pos][head_count][d] starting at the rank's first head.
+        std::vector<__half> khl, vhl;
+        if (head_count == heads) {
+            khl = kh;
+            vhl = vh;
+        } else {
+            khl.resize(std::size_t(mc) * d);
+            vhl.resize(std::size_t(mc) * d);
+            for (int s = 0; s < mc; ++s) {
+                std::copy(kh.begin() + (std::size_t(s) * heads + base) * d,
+                          kh.begin() + (std::size_t(s) * heads + base) * d + d, khl.begin() + std::size_t(s) * d);
+                std::copy(vh.begin() + (std::size_t(s) * heads + base) * d,
+                          vh.begin() + (std::size_t(s) * heads + base) * d + d, vhl.begin() + std::size_t(s) * d);
+            }
+        }
+        DeviceBuffer dk = upload(khl), dv = upload(vhl), dq = upload(qh), dg = upload(gk),
+                      dpos = upload(positions), out(std::size_t(ntok) * qheads * d * 2),
+                      isx(std::size_t(ntok) * 4), ws(32ULL << 20);
+        fmm::FullKvLayer kv;
+        kv.dtype       = fmm::KvCacheDType::FP16;
+        kv.k_f16       = ptr<__half>(dk);
+        kv.v_f16       = ptr<__half>(dv);
+        kv.max_context = mc;
+        DeviceBuffer arena(fmm::nope_fmm_layer_bytes(mc));
+        fmm::NopeFmmLayer layer;
+        fmm::nope_fmm_bind_layer(layer, arena.p, mc);
+        fmm::nope_fmm_reset_layer(layer, nullptr);
+        cudaStream_t stream = nullptr;
+        cublasHandle_t blas = nullptr;
+        cublasCreate(&blas);
+        fmm::nope_fmm_ingest_range(blas, layer, kv, fmm::NopeFmmConfig::kSinkTokens, first, ws.p,
+                                   ws.bytes, stream, base, head_count);
+        fmm::nope_fmm2_prefill_attention(ptr<__half>(dq), ptr<__half>(dg), ptr<std::int32_t>(dpos),
+                                         ntok, first + ntok, 1.0f / std::sqrt(float(d)), kv, layer,
+                                         8192, 32, ptr<__half>(out), ptr<float>(isx), ws.p,
+                                         ws.bytes, stream, top_pages, base, head_count);
+        CUDA_CHECK(cudaGetLastError());
+        cudaStreamSynchronize(stream);
+        const auto got = download<__half>(out, std::size_t(ntok) * qheads * d);
+        const auto ref = oracle(head_count, base);
+        double err = 0.0, scale = 0.0;
+        for (int t = 0; t < ntok; ++t) {
+            for (int lh = 0; lh < head_count; ++lh) {
+                for (int g = 0; g < 16; ++g) {
+                    const int h = (base + lh) * 16 + g;
+                    for (int j = 0; j < d; ++j) {
+                        const double gv = __half2float(got[(std::size_t(t) * qheads + h) * d + j]);
+                        const double rv =
+                            ref[(std::size_t(t) * head_count + lh) * 16 * d + std::size_t(g) * d + j];
+                        err += (gv - rv) * (gv - rv);
+                        scale += rv * rv;
+                    }
+                }
+            }
+        }
+        cublasDestroy(blas);
+        const double rel = std::sqrt(err / std::max(scale, 1e-30));
+        report(rel < tol, std::string(label) + ": rel RMS vs dense " + num(rel));
+    };
+    run(0, heads, 0, 0.25, "fmm port clusters"); // cumulant far-field: approximate by design
+    run(1024, heads, 0, 0.02, "fmm port top_pages");
+    run(1024, 1, 1, 0.02, "fmm port head_count=1 base=1");
+}
+
 int main() {
     int devices = 0;
     if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) {
@@ -1665,6 +1806,7 @@ int main() {
         screen_case(rng);
         fmm_stats_case(rng);
         fmm_vmean_case(rng);
+        fmm_port_case(rng);
         attention_case({0, 0, 60, {999}}, rng);
         attention_case({0, 0, 12, {199, 200, 201, 202}, 4}, rng);
 
