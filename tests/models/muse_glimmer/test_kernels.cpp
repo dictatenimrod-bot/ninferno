@@ -1412,6 +1412,331 @@ void screen_case(std::mt19937& rng) {
            "decode_attention page-screening budget 8 >= 5 pages stays dense");
 }
 
+// FMM-2 page-statistics foundation (NINFER_MUSE_FMM_STATS): sum2 and the per-dimension key
+// interval built by update_page_stats_* alongside the screen statistics. The F16 path must be
+// exact (min/max of the stored halves, sum of squares within float rounding); the plane path
+// must track the rows as the plane's readers decode them.
+void fmm_stats_case(std::mt19937& rng) {
+    std::normal_distribution<float> normal(0.0f, 2.0f);
+    // F16 cache: 130 slots, 3 pages.
+    const int slots = 130;
+    const std::int64_t head_stride = std::int64_t(slots) * kD, seq_stride = head_stride * kKv;
+    const int pages = (slots + k::kScreenPageTokens - 1) / k::kScreenPageTokens;
+    std::vector<__half> kc(std::size_t(seq_stride), __float2half(0.0f));
+    for (auto& v : kc) { v = __float2half(normal(rng)); }
+    std::vector<std::int32_t> write_pos(slots);
+    std::iota(write_pos.begin(), write_pos.end(), 0);
+    DeviceBuffer dk = upload(kc), dpw = upload(write_pos),
+                  sum2(std::size_t(kKv) * pages * kD * 4),
+                  bmin(std::size_t(kKv) * pages * kD * 4),
+                  bmax(std::size_t(kKv) * pages * kD * 4);
+    sum2.fill(0);
+    bmin.fill(0x7F); // +inf
+    bmax.fill(0xFF); // -inf
+    k::PageStatsF16Args stats;
+    stats.k_cache     = ptr<__half>(dk);
+    stats.head_stride = head_stride;
+    stats.positions   = ptr<std::int32_t>(dpw);
+    stats.tokens      = slots;
+    stats.heads       = kKv;
+    stats.pages       = pages;
+    stats.sum2        = ptr<float>(sum2);
+    stats.box_min     = ptr<float>(bmin);
+    stats.box_max     = ptr<float>(bmax);
+    k::update_page_stats_f16(stats, nullptr);
+    check(cudaDeviceSynchronize(), "update_page_stats_f16 (fmm)");
+    const auto got2  = download<float>(sum2, std::size_t(kKv) * pages * kD);
+    const auto gotmn = download<float>(bmin, std::size_t(kKv) * pages * kD);
+    const auto gotmx = download<float>(bmax, std::size_t(kKv) * pages * kD);
+    double err2 = 0, scale2 = 0;
+    bool box_ok = true;
+    for (int h = 0; h < kKv; ++h) {
+        for (int p = 0; p < pages; ++p) {
+            const int begin = p * k::kScreenPageTokens, end = std::min(slots, begin + k::kScreenPageTokens);
+            for (int d = 0; d < kD; ++d) {
+                double s2 = 0, lo = 1e30, hi = -1e30;
+                for (int s = begin; s < end; ++s) {
+                    const double v = __half2float(kc[(std::size_t(h) * head_stride + s * kD + d)]);
+                    s2 += v * v;
+                    lo = std::min(lo, v);
+                    hi = std::max(hi, v);
+                }
+                const std::size_t at = (std::size_t(h) * pages + p) * kD + d;
+                err2 += (got2[at] - s2) * (got2[at] - s2);
+                scale2 += s2 * s2;
+                box_ok &= gotmn[at] == float(lo) && gotmx[at] == float(hi);
+            }
+        }
+    }
+    report(std::sqrt(err2 / scale2) < 1e-4 && box_ok,
+           "fmm page stats F16: rel sum2 err " + num(std::sqrt(err2 / scale2)) + ", box exact");
+
+    // Plane path: sequence 0, slots [40, 300) of an Int8G64 plane.
+    Plane plane(KvCoding::Int8G64, 2, 300);
+    std::vector<bool> written;
+    (void)fill_plane(plane, 1.0f, 40, rng, written);
+    const HostPlane host(plane);
+    const int first = 40, n = 300 - first;
+    const int ppages = (300 + k::kScreenPageTokens - 1) / k::kScreenPageTokens;
+    std::vector<std::int32_t> ppos(n);
+    std::iota(ppos.begin(), ppos.end(), first);
+    DeviceBuffer dpp = upload(ppos), psum2(std::size_t(kKv) * ppages * kD * 4),
+                 pbmin(std::size_t(kKv) * ppages * kD * 4), pbmax(std::size_t(kKv) * ppages * kD * 4);
+    psum2.fill(0);
+    pbmin.fill(0x7F);
+    pbmax.fill(0xFF);
+    k::PageStatsPlaneArgs pstats;
+    pstats.k_plane  = plane.view();
+    pstats.positions = ptr<std::int32_t>(dpp);
+    pstats.sequence = 0;
+    pstats.tokens   = n;
+    pstats.heads    = kKv;
+    pstats.pages    = ppages;
+    pstats.sum2     = ptr<float>(psum2);
+    pstats.box_min  = ptr<float>(pbmin);
+    pstats.box_max  = ptr<float>(pbmax);
+    k::update_page_stats_plane(pstats, nullptr);
+    check(cudaDeviceSynchronize(), "update_page_stats_plane (fmm)");
+    const auto pgot2  = download<float>(psum2, std::size_t(kKv) * ppages * kD);
+    const auto pgotmn = download<float>(pbmin, std::size_t(kKv) * ppages * kD);
+    const auto pgotmx = download<float>(pbmax, std::size_t(kKv) * ppages * kD);
+    double perr2 = 0, pscale2 = 0;
+    bool pbox_ok = true;
+    for (int h = 0; h < kKv; ++h) {
+        for (int p = 0; p < ppages; ++p) {
+            const int begin = std::max(first, p * k::kScreenPageTokens),
+                      end   = std::min(300, (p + 1) * k::kScreenPageTokens);
+            if (begin >= end) { continue; }
+            for (int d = 0; d < kD; ++d) {
+                double s2 = 0, lo = 1e30, hi = -1e30;
+                for (int s = begin; s < end; ++s) {
+                    const double v = host.half(plane.row(0, h, s), d);
+                    s2 += v * v;
+                    lo = std::min(lo, v);
+                    hi = std::max(hi, v);
+                }
+                const std::size_t at = (std::size_t(h) * ppages + p) * kD + d;
+                perr2 += (pgot2[at] - s2) * (pgot2[at] - s2);
+                pscale2 += s2 * s2;
+                pbox_ok &= std::fabs(pgotmn[at] - lo) < 1e-3 && std::fabs(pgotmx[at] - hi) < 1e-3;
+            }
+        }
+    }
+    report(std::sqrt(perr2 / pscale2) < 2e-3 && pbox_ok,
+           "fmm page stats plane: rel sum2 err " + num(std::sqrt(perr2 / pscale2)) + ", box within 1e-3");
+}
+
+// The V half of the FMM-2 page statistics: per-page sums of V rows, the mean V the far-field
+// cumulant term weighs by the page's approximate softmax mass.
+void fmm_vmean_case(std::mt19937& rng) {
+    std::normal_distribution<float> normal(0.0f, 1.5f);
+    // F16 cache: 130 slots, 3 pages.
+    const int slots = 130;
+    const std::int64_t head_stride = std::int64_t(slots) * kD, seq_stride = head_stride * kKv;
+    const int pages = (slots + k::kScreenPageTokens - 1) / k::kScreenPageTokens;
+    std::vector<__half> vc(std::size_t(seq_stride), __float2half(0.0f));
+    for (auto& v : vc) { v = __float2half(normal(rng)); }
+    std::vector<std::int32_t> write_pos(slots);
+    std::iota(write_pos.begin(), write_pos.end(), 0);
+    DeviceBuffer dv = upload(vc), dpw = upload(write_pos),
+                  vm(std::size_t(kKv) * pages * kD * 4);
+    vm.fill(0);
+    k::PageStatsV16Args stats;
+    stats.v_cache     = ptr<__half>(dv);
+    stats.head_stride = head_stride;
+    stats.positions   = ptr<std::int32_t>(dpw);
+    stats.tokens      = slots;
+    stats.heads       = kKv;
+    stats.pages       = pages;
+    stats.vmean       = ptr<float>(vm);
+    k::update_page_vmean_f16(stats, nullptr);
+    check(cudaDeviceSynchronize(), "update_page_vmean_f16");
+    const auto got = download<float>(vm, std::size_t(kKv) * pages * kD);
+    double err = 0, scale = 0;
+    for (int h = 0; h < kKv; ++h) {
+        for (int p = 0; p < pages; ++p) {
+            const int begin = p * k::kScreenPageTokens, end = std::min(slots, begin + k::kScreenPageTokens);
+            for (int d = 0; d < kD; ++d) {
+                double s = 0;
+                for (int t = begin; t < end; ++t) {
+                    s += __half2float(vc[(std::size_t(h) * head_stride + t * kD + d)]);
+                }
+                const std::size_t at = (std::size_t(h) * pages + p) * kD + d;
+                err += (got[at] - s) * (got[at] - s);
+                scale += s * s;
+            }
+        }
+    }
+    report(std::sqrt(err / scale) < 1e-4, "fmm vmean F16: rel err " + num(std::sqrt(err / scale)));
+
+    // Plane path: sequence 0, slots [40, 300) of an Int8G64 V plane.
+    Plane plane(KvCoding::Int8G64, 2, 300);
+    std::vector<bool> written;
+    (void)fill_plane(plane, 1.0f, 40, rng, written);
+    const HostPlane host(plane);
+    const int first = 40, n = 300 - first;
+    const int ppages = (300 + k::kScreenPageTokens - 1) / k::kScreenPageTokens;
+    std::vector<std::int32_t> ppos(n);
+    std::iota(ppos.begin(), ppos.end(), first);
+    DeviceBuffer dpp = upload(ppos), pvm(std::size_t(kKv) * ppages * kD * 4);
+    pvm.fill(0);
+    k::PageStatsVPlaneArgs pstats;
+    pstats.v_plane   = plane.view();
+    pstats.positions = ptr<std::int32_t>(dpp);
+    pstats.sequence  = 0;
+    pstats.tokens    = n;
+    pstats.heads     = kKv;
+    pstats.pages     = ppages;
+    pstats.vmean     = ptr<float>(pvm);
+    k::update_page_vmean_plane(pstats, nullptr);
+    check(cudaDeviceSynchronize(), "update_page_vmean_plane");
+    const auto pgot = download<float>(pvm, std::size_t(kKv) * ppages * kD);
+    double perr = 0, pscale = 0;
+    for (int h = 0; h < kKv; ++h) {
+        for (int p = 0; p < ppages; ++p) {
+            const int begin = std::max(first, p * k::kScreenPageTokens),
+                      end   = std::min(300, (p + 1) * k::kScreenPageTokens);
+            if (begin >= end) { continue; }
+            for (int d = 0; d < kD; ++d) {
+                double s = 0;
+                for (int t = begin; t < end; ++t) { s += host.half(plane.row(0, h, t), d); }
+                const std::size_t at = (std::size_t(h) * ppages + p) * kD + d;
+                perr += (pgot[at] - s) * (pgot[at] - s);
+                pscale += s * s;
+            }
+        }
+    }
+    report(std::sqrt(perr / pscale) < 2e-3, "fmm vmean plane: rel err " + num(std::sqrt(perr / pscale)));
+}
+
+// FMM-2 prefill over an F16 cache: pages below indexed_end by cumulant far-field, the local
+// tail exact. Two regimes, against a host dense softmax over the same keys:
+//   * keys constant within a page (variance 0): the cumulant is exact, so the output must
+//     match dense to float rounding -- this pins the indexing, dequant and softmax;
+//   * keys with small within-page spread: the cumulant stays close.
+// (Random independent K/V with a large far-field share is a quality question for ABBA, not a
+// correctness one: mean V cannot carry the per-key V/weight correlation.)
+void fmm_prefill_case(std::mt19937& rng) {
+    std::normal_distribution<float> normal(0.0f, 1.0f);
+    const int slots = 512, t = 64, first = 256, indexed_end = 128;
+    const std::int64_t head_stride = std::int64_t(slots) * kD, seq_stride = head_stride * kKv;
+    const int pages = (slots + k::kScreenPageTokens - 1) / k::kScreenPageTokens;
+    std::vector<float> q(std::size_t(t) * kQuery * kD);
+    for (auto& v : q) { v = normal(rng); }
+    std::vector<std::int32_t> pos(t);
+    std::iota(pos.begin(), pos.end(), first);
+    std::vector<std::int32_t> write_pos(slots);
+    std::iota(write_pos.begin(), write_pos.end(), 0);
+
+    const auto run = [&](float spread, double bound, const char* name) {
+        std::vector<__half> kc(std::size_t(seq_stride), __float2half(0.0f)),
+                            vc(std::size_t(seq_stride), __float2half(0.0f));
+        for (int h = 0; h < kKv; ++h) {
+            for (int p = 0; p < pages; ++p) {
+                std::vector<float> mean(kD);
+                for (auto& v : mean) { v = normal(rng); }
+                for (int s = p * k::kScreenPageTokens; s < std::min(slots, (p + 1) * k::kScreenPageTokens); ++s) {
+                    for (int d = 0; d < kD; ++d) {
+                        kc[(std::size_t(h) * head_stride + s * kD + d)] =
+                            __float2half(mean[d] + spread * normal(rng));
+                        vc[(std::size_t(h) * head_stride + s * kD + d)] = __float2half(normal(rng));
+                    }
+                }
+            }
+        }
+        DeviceBuffer dk = upload(kc), dv = upload(vc), dq = upload(q), dp = upload(pos),
+                      dpw = upload(write_pos),
+                      fsum(std::size_t(kKv) * pages * kD * 4),
+                      fsum2(std::size_t(kKv) * pages * kD * 4),
+                      fvmean(std::size_t(kKv) * pages * kD * 4),
+                      out(std::size_t(t) * kQuery * kD * 4);
+        fsum.fill(0);
+        fsum2.fill(0);
+        fvmean.fill(0);
+        k::PageStatsF16Args stats;
+        stats.k_cache     = ptr<__half>(dk);
+        stats.head_stride = head_stride;
+        stats.positions   = ptr<std::int32_t>(dpw);
+        stats.tokens      = slots;
+        stats.heads       = kKv;
+        stats.pages       = pages;
+        stats.fmm_sum     = ptr<float>(fsum);
+        stats.sum2        = ptr<float>(fsum2);
+        k::update_page_stats_f16(stats, nullptr);
+        k::PageStatsV16Args vstats;
+        vstats.v_cache     = ptr<__half>(dv);
+        vstats.head_stride = head_stride;
+        vstats.positions   = ptr<std::int32_t>(dpw);
+        vstats.tokens      = slots;
+        vstats.heads       = kKv;
+        vstats.pages       = pages;
+        vstats.vmean       = ptr<float>(fvmean);
+        k::update_page_vmean_f16(vstats, nullptr);
+        check(cudaDeviceSynchronize(), "fmm prefill stats");
+        const int local_len = first + t - indexed_end;
+        DeviceBuffer lk(std::size_t(local_len) * kKv * kD * 2), lv(std::size_t(local_len) * kKv * kD * 2);
+        k::FmmPrefillArgs a;
+        a.q           = ptr<float>(dq);
+        a.positions   = ptr<std::int32_t>(dp);
+        a.tokens      = t;
+        a.query_heads = kQuery;
+        a.kv_heads    = kKv;
+        a.first       = first;
+        a.indexed_end = indexed_end;
+        a.scale       = 1.0f / std::sqrt(float(kD));
+        a.k_cache     = ptr<__half>(dk);
+        a.v_cache     = ptr<__half>(dv);
+        a.head_stride = head_stride;
+        a.page_sum    = ptr<float>(fsum);
+        a.page_sum2   = ptr<float>(fsum2);
+        a.page_vmean  = ptr<float>(fvmean);
+        a.pages       = pages;
+        a.out         = ptr<float>(out);
+        a.local_k     = ptr<__half>(lk);
+        a.local_v     = ptr<__half>(lv);
+        k::fmm_prefill(a, nullptr);
+        check(cudaDeviceSynchronize(), "fmm_prefill");
+        const auto got = download<float>(out, std::size_t(t) * kQuery * kD);
+        double err = 0, scale = 0;
+        for (int tau = 0; tau < t; ++tau) {
+            for (int h = 0; h < kQuery; ++h) {
+                const int kv = h * kKv / kQuery;
+                double m = -1e30;
+                std::vector<double> scores(first + tau + 1);
+                for (int s = 0; s <= first + tau; ++s) {
+                    double dot = 0;
+                    for (int d = 0; d < kD; ++d) {
+                        dot += double(q[(std::size_t(tau) * kQuery + h) * kD + d]) *
+                               __half2float(kc[(std::size_t(kv) * head_stride + s * kD + d)]);
+                    }
+                    scores[s] = a.scale * dot;
+                    m = std::max(m, scores[s]);
+                }
+                std::vector<double> ref(kD, 0.0);
+                double l = 0;
+                for (int s = 0; s <= first + tau; ++s) {
+                    const double w = std::exp(scores[s] - m);
+                    l += w;
+                    for (int d = 0; d < kD; ++d) {
+                        ref[d] += w * __half2float(vc[(std::size_t(kv) * head_stride + s * kD + d)]);
+                    }
+                }
+                for (int d = 0; d < kD; ++d) {
+                    const double want = ref[d] / l;
+                    const double e = got[(std::size_t(tau) * kQuery + h) * kD + d] - want;
+                    err += e * e;
+                    scale += want * want;
+                }
+            }
+        }
+        report(std::sqrt(err / scale) < bound,
+               std::string("fmm prefill F16 ") + name + ": rel RMS vs dense " +
+                   num(std::sqrt(err / scale)));
+    };
+    run(0.0f, 1e-4, "constant-page keys");
+    run(0.05f, 0.05, "spread 0.05");
+}
+
 int main() {
     int devices = 0;
     if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) {
@@ -1466,6 +1791,9 @@ int main() {
         attention_case({0, 0, 64, {40, 4999}}, rng);
         attention_case({0, 0, 128, {6000}}, rng);
         screen_case(rng);
+        fmm_stats_case(rng);
+        fmm_vmean_case(rng);
+        fmm_prefill_case(rng);
         attention_case({0, 0, 60, {999}}, rng);
         attention_case({0, 0, 12, {199, 200, 201, 202}, 4}, rng);
 

@@ -191,6 +191,11 @@ struct LayerPlan {
     // [sequences][kv_heads][pages][D] and page max |K| [sequences][kv_heads][pages], built
     // by kernels::update_page_stats_* as rows are written.
     DeviceBuffer screen_sum, screen_max;
+    // FMM-2 page statistics for a full block (null when disabled): the K^2 sums and the
+    // per-dimension key interval [box_min, box_max], laid out [sequences][kv_heads][pages][D],
+    // built by the same update_page_stats_* calls as the screen statistics; plus `fmm_vmean`,
+    // the per-page V sums in the same layout, built by update_page_vmean_*.
+    DeviceBuffer fmm_sum, fmm_sum2, fmm_box_min, fmm_box_max, fmm_vmean;
 };
 
 // Graph keys: a decode step's rows, kVerifyKey + a verification's rows, kSealedVerifyKey + the
@@ -317,7 +322,13 @@ struct Executor::Impl {
     int nvfp4_int8_max_tokens_ = 0;
     // Decode page-screening budget (NINFER_MUSE_DECODE_SCREEN_PAGES, 0 = dense).
     int screen_budget_ = 0;
+    // FMM-2 page-statistics foundation (NINFER_MUSE_FMM_STATS, default off): builds sum2 and
+    // k_box min/max alongside the screen statistics for every full block.
+    bool fmm_stats_ = false;
     DeviceBuffer staging_k, staging_v;
+    // FMM-2 prefill's planar local-tail workspace (NINFER_MUSE_FMM_PREFILL, default off):
+    // [prefill_chunk + local_tail + 64][kv_heads][D] F16 for K and V.
+    DeviceBuffer fmm_local_k, fmm_local_v;
     KvArea mask_full; // a prompt chunk's full-attention mask, [rows][full_slots]
     // The full blocks' KV storage. A quantized one's prompt chunk attends over F16 rows: one
     // sequence's full-attention keys and values, [kv heads][global_slots][D], decoded from a
@@ -418,6 +429,7 @@ struct Executor::Impl {
             if (end != text && v > 0) { nvfp4_int8_max_tokens_ = int(v); }
         }
         screen_budget_ = kernels::decode_screen_budget();
+        fmm_stats_     = kernels::fmm_stats_enabled();
         if (team == nullptr ? device.size() != 1 || model.ranks() != 1
                             : model.ranks() != device.size() || rank >= device.size()) {
             throw std::invalid_argument("Muse Glimmer runs on one device, or with "
@@ -739,6 +751,23 @@ struct Executor::Impl {
                 p.screen_max.fill(0);
                 kv_bytes += p.screen_sum.bytes + p.screen_max.bytes;
             }
+            if (p.full && kv_heads > 0 && fmm_stats_ && !kv.sealed()) {
+                const int pages = (p.slots + kernels::kScreenPageTokens - 1) /
+                                  kernels::kScreenPageTokens;
+                const std::size_t bytes =
+                    std::size_t(sequences) * kv_heads * pages * head_dim * 4;
+                p.fmm_sum     = DeviceBuffer(bytes);
+                p.fmm_sum2    = DeviceBuffer(bytes);
+                p.fmm_box_min = DeviceBuffer(bytes);
+                p.fmm_box_max = DeviceBuffer(bytes);
+                p.fmm_vmean   = DeviceBuffer(bytes);
+                p.fmm_sum.fill(0);
+                p.fmm_sum2.fill(0);
+                p.fmm_vmean.fill(0);
+                p.fmm_box_min.fill(0x7F); // every float +inf: the first row sets the min
+                p.fmm_box_max.fill(0xFF); // every float -inf: the first row sets the max
+                kv_bytes += 5 * bytes;
+            }
             if (options.checkpoints && kv_heads > 0) {
                 // Sized up front with the cache, so a configuration that cannot hold them is
                 // refused at startup instead of failing a request's first checkpoint.
@@ -771,6 +800,13 @@ struct Executor::Impl {
             staging_k.fill(0);
             staging_v.fill(0);
             kv_bytes += 2 * staging;
+            if (kernels::fmm_prefill_enabled() && !kv.sealed()) {
+                const std::size_t rows = std::size_t(options.prefill_chunk) +
+                                         std::size_t(kernels::fmm_prefill_local_tail()) + 64;
+                fmm_local_k = DeviceBuffer(rows * kv_heads * row_f16);
+                fmm_local_v = DeviceBuffer(rows * kv_heads * row_f16);
+                kv_bytes += 2 * fmm_local_k.bytes;
+            }
             if (!kv.sealed()) {
                 mask_full = KvArea(1, 1, std::size_t(options.prefill_chunk) * global_slots * 2,
                                    std::size_t(options.prefill_chunk) * 2);
@@ -865,21 +901,58 @@ struct Executor::Impl {
     [[nodiscard]] static bool screen_stats(const LayerPlan& p) noexcept {
         return p.screen_sum.p != nullptr && p.screen_max.p != nullptr;
     }
+    // The FMM-2 page-statistics foundation is on for a full block when its buffers are allocated.
+    [[nodiscard]] static bool fmm_stats(const LayerPlan& p) noexcept {
+        return p.fmm_sum.p != nullptr && p.fmm_sum2.p != nullptr && p.fmm_box_min.p != nullptr &&
+               p.fmm_box_max.p != nullptr && p.fmm_vmean.p != nullptr;
+    }
+    // Points a stats call at the FMM-2 buffers when the block holds them.
+    static void fill_fmm(kernels::PageStatsF16Args& stats, const LayerPlan& p) {
+        if (fmm_stats(p)) {
+            stats.fmm_sum = static_cast<float*>(p.fmm_sum.p);
+            stats.sum2    = static_cast<float*>(p.fmm_sum2.p);
+            stats.box_min = static_cast<float*>(p.fmm_box_min.p);
+            stats.box_max = static_cast<float*>(p.fmm_box_max.p);
+        }
+    }
+    static void fill_fmm(kernels::PageStatsPlaneArgs& stats, const LayerPlan& p) {
+        if (fmm_stats(p)) {
+            stats.fmm_sum = static_cast<float*>(p.fmm_sum.p);
+            stats.sum2    = static_cast<float*>(p.fmm_sum2.p);
+            stats.box_min = static_cast<float*>(p.fmm_box_min.p);
+            stats.box_max = static_cast<float*>(p.fmm_box_max.p);
+        }
+    }
     [[nodiscard]] static int screen_pages(const LayerPlan& p) {
         return (p.slots + kernels::kScreenPageTokens - 1) / kernels::kScreenPageTokens;
     }
     // Zeroes one sequence's page statistics in every full block (a reset reuses its slots).
-    void reset_screen_stats(std::uint32_t sequence) {
+    void reset_page_stats(std::uint32_t sequence) {
         for (const LayerPlan& p : layers) {
-            if (!screen_stats(p)) { continue; }
             const std::size_t pages = std::size_t(screen_pages(p));
-            CUDA_CHECK(cudaMemsetAsync(
-                static_cast<float*>(p.screen_sum.p) +
-                    std::size_t(sequence) * kv_heads * pages * head_dim,
-                0, std::size_t(kv_heads) * pages * head_dim * 4, stream));
-            CUDA_CHECK(cudaMemsetAsync(
-                static_cast<float*>(p.screen_max.p) + std::size_t(sequence) * kv_heads * pages, 0,
-                std::size_t(kv_heads) * pages * 4, stream));
+            if (screen_stats(p)) {
+                CUDA_CHECK(cudaMemsetAsync(
+                    static_cast<float*>(p.screen_sum.p) +
+                        std::size_t(sequence) * kv_heads * pages * head_dim,
+                    0, std::size_t(kv_heads) * pages * head_dim * 4, stream));
+                CUDA_CHECK(cudaMemsetAsync(
+                    static_cast<float*>(p.screen_max.p) + std::size_t(sequence) * kv_heads * pages, 0,
+                    std::size_t(kv_heads) * pages * 4, stream));
+            }
+            if (fmm_stats(p)) {
+                const std::size_t base =
+                    std::size_t(sequence) * kv_heads * pages * head_dim;
+                CUDA_CHECK(cudaMemsetAsync(static_cast<float*>(p.fmm_sum.p) + base, 0,
+                                           std::size_t(kv_heads) * pages * head_dim * 4, stream));
+                CUDA_CHECK(cudaMemsetAsync(static_cast<float*>(p.fmm_sum2.p) + base, 0,
+                                           std::size_t(kv_heads) * pages * head_dim * 4, stream));
+                CUDA_CHECK(cudaMemsetAsync(static_cast<float*>(p.fmm_vmean.p) + base, 0,
+                                           std::size_t(kv_heads) * pages * head_dim * 4, stream));
+                CUDA_CHECK(cudaMemsetAsync(static_cast<float*>(p.fmm_box_min.p) + base, 0x7F,
+                                           std::size_t(kv_heads) * pages * head_dim * 4, stream));
+                CUDA_CHECK(cudaMemsetAsync(static_cast<float*>(p.fmm_box_max.p) + base, 0xFF,
+                                           std::size_t(kv_heads) * pages * head_dim * 4, stream));
+            }
         }
     }
 
@@ -2183,7 +2256,7 @@ struct Executor::Impl {
                 qa.head_stride = p.head_stride;
             }
             if (!runs_attend) { kernels::qkv_post(qa, stream); }
-            if (!runs_attend && p.full && !quantized && screen_stats(p)) {
+            if (!runs_attend && p.full && !quantized && (screen_stats(p) || fmm_stats(p))) {
                 kernels::PageStatsF16Args stats;
                 stats.k_cache     = qa.k_cache;
                 stats.seq_stride  = qa.seq_stride;
@@ -2194,16 +2267,33 @@ struct Executor::Impl {
                 stats.tokens      = qa.tokens;
                 stats.heads       = kv_heads;
                 stats.pages       = screen_pages(p);
-                stats.sum         = static_cast<float*>(p.screen_sum.p);
-                stats.max_abs     = static_cast<float*>(p.screen_max.p);
+                if (screen_stats(p)) {
+                    stats.sum     = static_cast<float*>(p.screen_sum.p);
+                    stats.max_abs = static_cast<float*>(p.screen_max.p);
+                }
+                fill_fmm(stats, p);
                 kernels::update_page_stats_f16(stats, stream);
+                if (fmm_stats(p)) {
+                    kernels::PageStatsV16Args vstats;
+                    vstats.v_cache     = qa.v_cache;
+                    vstats.seq_stride  = qa.seq_stride;
+                    vstats.head_stride = qa.head_stride;
+                    vstats.positions   = qa.positions;
+                    vstats.sequence    = int(pc.sequence);
+                    vstats.slots       = qa.slots;
+                    vstats.tokens      = qa.tokens;
+                    vstats.heads       = kv_heads;
+                    vstats.pages       = screen_pages(p);
+                    vstats.vmean       = static_cast<float*>(p.fmm_vmean.p);
+                    kernels::update_page_vmean_f16(vstats, stream);
+                }
             }
             if (quantized) {
                 // The piece's rows into the planes (slot = position, a branch pass's too), then
                 // every row up to the piece's end back into the staging as the planes hold them.
                 store_rows(p, full_k, full_v, p.head_stride, first, pc.t, first,
                            int(pc.sequence), nullptr, nullptr);
-                if (screen_stats(p)) {
+                if (screen_stats(p) || fmm_stats(p)) {
                     kernels::PageStatsPlaneArgs stats;
                     stats.k_plane  = p.k_plane;
                     stats.positions = d_pos + pc.row;
@@ -2211,9 +2301,23 @@ struct Executor::Impl {
                     stats.tokens   = pc.t;
                     stats.heads    = kv_heads;
                     stats.pages    = screen_pages(p);
-                    stats.sum      = static_cast<float*>(p.screen_sum.p);
-                    stats.max_abs  = static_cast<float*>(p.screen_max.p);
+                    if (screen_stats(p)) {
+                        stats.sum     = static_cast<float*>(p.screen_sum.p);
+                        stats.max_abs = static_cast<float*>(p.screen_max.p);
+                    }
+                    fill_fmm(stats, p);
                     kernels::update_page_stats_plane(stats, stream);
+                    if (fmm_stats(p)) {
+                        kernels::PageStatsVPlaneArgs vstats;
+                        vstats.v_plane   = p.v_plane;
+                        vstats.positions = d_pos + pc.row;
+                        vstats.sequence  = int(pc.sequence);
+                        vstats.tokens    = pc.t;
+                        vstats.heads     = kv_heads;
+                        vstats.pages     = screen_pages(p);
+                        vstats.vmean     = static_cast<float*>(p.fmm_vmean.p);
+                        kernels::update_page_vmean_plane(vstats, stream);
+                    }
                 }
                 for (const auto& [plane, dst] :
                      {std::pair{p.k_plane, full_k}, std::pair{p.v_plane, full_v}}) {
@@ -2268,7 +2372,7 @@ struct Executor::Impl {
                     run_qa.positions = qa.positions + row;
                     run_qa.tokens    = rows;
                     kernels::qkv_post(run_qa, stream);
-                    if (p.full && screen_stats(p)) {
+                    if (p.full && (screen_stats(p) || fmm_stats(p))) {
                         kernels::PageStatsF16Args stats;
                         stats.k_cache     = run_qa.k_cache;
                         stats.seq_stride  = run_qa.seq_stride;
@@ -2279,9 +2383,26 @@ struct Executor::Impl {
                         stats.tokens      = rows;
                         stats.heads       = kv_heads;
                         stats.pages       = screen_pages(p);
-                        stats.sum         = static_cast<float*>(p.screen_sum.p);
-                        stats.max_abs     = static_cast<float*>(p.screen_max.p);
+                        if (screen_stats(p)) {
+                            stats.sum     = static_cast<float*>(p.screen_sum.p);
+                            stats.max_abs = static_cast<float*>(p.screen_max.p);
+                        }
+                        fill_fmm(stats, p);
                         kernels::update_page_stats_f16(stats, stream);
+                        if (fmm_stats(p)) {
+                            kernels::PageStatsV16Args vstats;
+                            vstats.v_cache     = run_qa.v_cache;
+                            vstats.seq_stride  = run_qa.seq_stride;
+                            vstats.head_stride = run_qa.head_stride;
+                            vstats.positions   = run_qa.positions;
+                            vstats.sequence    = int(pc.sequence);
+                            vstats.slots       = run_qa.slots;
+                            vstats.tokens      = rows;
+                            vstats.heads       = kv_heads;
+                            vstats.pages       = screen_pages(p);
+                            vstats.vmean       = static_cast<float*>(p.fmm_vmean.p);
+                            kernels::update_page_vmean_f16(vstats, stream);
+                        }
                     }
                     auto run_fa           = fa;
                     run_fa.q              = fa.q + std::int64_t(row) * q_floats;
@@ -2296,6 +2417,47 @@ struct Executor::Impl {
                     cross_attention(p, gated, i, output);
                 }
                 piped.block = -1;
+            } else if (p.full && attends && !seals && kernels::fmm_prefill_enabled() &&
+                       fmm_stats(p) && fmm_local_k.p != nullptr &&
+                       first >= kernels::fmm_prefill_min_pos()) {
+                // FMM-2 prefill: pages below indexed_end by cumulant far-field, the local
+                // tail exact. Falls back to dense flash_attention when the piece starts
+                // too close to the beginning to index a page.
+                const int local_tail  = kernels::fmm_prefill_local_tail();
+                const int indexed_end = ((first - local_tail) / kernels::kScreenPageTokens) *
+                                        kernels::kScreenPageTokens;
+                if (indexed_end >= kernels::kScreenPageTokens) {
+                    kernels::FmmPrefillArgs fmm;
+                    fmm.q           = piece_q;
+                    fmm.positions   = d_pos + pc.row;
+                    fmm.tokens      = pc.t;
+                    fmm.query_heads = query_heads;
+                    fmm.kv_heads    = kv_heads;
+                    fmm.sequence    = int(pc.sequence);
+                    fmm.first       = first;
+                    fmm.indexed_end = indexed_end;
+                    fmm.scale       = 1.0f / std::sqrt(float(head_dim));
+                    fmm.var_gain    = kernels::fmm_prefill_var_gain();
+                    if (quantized) {
+                        fmm.quantized = true;
+                        fmm.k_plane   = p.k_plane;
+                        fmm.v_plane   = p.v_plane;
+                    } else {
+                        fmm.k_cache     = full_k;
+                        fmm.v_cache     = full_v;
+                        fmm.head_stride = p.head_stride;
+                    }
+                    fmm.page_sum   = static_cast<float*>(p.fmm_sum.p);
+                    fmm.page_sum2  = static_cast<float*>(p.fmm_sum2.p);
+                    fmm.page_vmean = static_cast<float*>(p.fmm_vmean.p);
+                    fmm.pages      = screen_pages(p);
+                    fmm.out        = attn + std::int64_t(pc.row) * q_floats;
+                    fmm.local_k    = static_cast<__half*>(fmm_local_k.p);
+                    fmm.local_v    = static_cast<__half*>(fmm_local_v.p);
+                    kernels::fmm_prefill(fmm, stream);
+                } else {
+                    gguf::flash_attention(fa, fa_space, fa_bytes, stream);
+                }
             } else {
                 gguf::flash_attention(fa, fa_space, fa_bytes, stream);
             }
@@ -2637,7 +2799,7 @@ struct Executor::Impl {
                 qq.v_plane   = p.v_plane;
                 qq.sequences = static_cast<const std::int32_t*>(d_sequences.p);
                 kernels::qkv_post_quantized(qq, stream);
-                if (screen_stats(p)) {
+                if (screen_stats(p) || fmm_stats(p)) {
                     kernels::PageStatsPlaneArgs stats;
                     stats.k_plane  = p.k_plane;
                     stats.positions = static_cast<const std::int32_t*>(d_positions.p);
@@ -2645,9 +2807,23 @@ struct Executor::Impl {
                     stats.tokens    = b;
                     stats.heads     = kv_heads;
                     stats.pages     = screen_pages(p);
-                    stats.sum       = static_cast<float*>(p.screen_sum.p);
-                    stats.max_abs   = static_cast<float*>(p.screen_max.p);
+                    if (screen_stats(p)) {
+                        stats.sum     = static_cast<float*>(p.screen_sum.p);
+                        stats.max_abs = static_cast<float*>(p.screen_max.p);
+                    }
+                    fill_fmm(stats, p);
                     kernels::update_page_stats_plane(stats, stream);
+                    if (fmm_stats(p)) {
+                        kernels::PageStatsVPlaneArgs vstats;
+                        vstats.v_plane   = p.v_plane;
+                        vstats.positions = static_cast<const std::int32_t*>(d_positions.p);
+                        vstats.sequences = static_cast<const std::int32_t*>(d_sequences.p);
+                        vstats.tokens    = b;
+                        vstats.heads     = kv_heads;
+                        vstats.pages     = screen_pages(p);
+                        vstats.vmean     = static_cast<float*>(p.fmm_vmean.p);
+                        kernels::update_page_vmean_plane(vstats, stream);
+                    }
                 }
             } else {
                 if (seals) {
@@ -2674,7 +2850,7 @@ struct Executor::Impl {
                     qa.slots       = tree ? static_cast<const std::int32_t*>(d_slots.p) : nullptr;
                 }
                 kernels::qkv_post(qa, stream);
-                if (!seals && p.full && screen_stats(p)) {
+                if (!seals && p.full && (screen_stats(p) || fmm_stats(p))) {
                     kernels::PageStatsF16Args stats;
                     stats.k_cache     = qa.k_cache;
                     stats.seq_stride  = qa.seq_stride;
@@ -2685,9 +2861,26 @@ struct Executor::Impl {
                     stats.tokens      = b;
                     stats.heads       = kv_heads;
                     stats.pages       = screen_pages(p);
-                    stats.sum         = static_cast<float*>(p.screen_sum.p);
-                    stats.max_abs     = static_cast<float*>(p.screen_max.p);
+                    if (screen_stats(p)) {
+                        stats.sum     = static_cast<float*>(p.screen_sum.p);
+                        stats.max_abs = static_cast<float*>(p.screen_max.p);
+                    }
+                    fill_fmm(stats, p);
                     kernels::update_page_stats_f16(stats, stream);
+                    if (fmm_stats(p)) {
+                        kernels::PageStatsV16Args vstats;
+                        vstats.v_cache     = qa.v_cache;
+                        vstats.seq_stride  = qa.seq_stride;
+                        vstats.head_stride = qa.head_stride;
+                        vstats.positions   = qa.positions;
+                        vstats.sequences   = qa.sequences;
+                        vstats.slots       = qa.slots;
+                        vstats.tokens      = b;
+                        vstats.heads       = kv_heads;
+                        vstats.pages       = screen_pages(p);
+                        vstats.vmean       = static_cast<float*>(p.fmm_vmean.p);
+                        kernels::update_page_vmean_f16(vstats, stream);
+                    }
                 }
             }
             auto* gated = static_cast<__nv_bfloat16*>(
@@ -3507,7 +3700,7 @@ void Executor::reset(std::uint32_t sequence, bool keep_pages) {
             impl.image_floors.lower(sequence, 0);
             impl.ring_floor.at(sequence) = 0;
             impl.clear_media(sequence);
-            impl.reset_screen_stats(sequence);
+            impl.reset_page_stats(sequence);
             if (!keep_pages) { impl.trim_pages(sequence, 0); }
         },
         false);

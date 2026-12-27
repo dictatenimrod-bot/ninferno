@@ -851,7 +851,35 @@ __global__ void decode_combine_kernel(DecodeAttentionArgs a) {
 // over the page's rows (built by update_page_stats_* on every KV write). A page's centroid is
 // sum / (rows in the page); for a query q (already scaled) the page's scores obey
 //   q . k <= q . centroid + ||q||_1 * (max|K| + ||centroid||_inf)   for every row k of the page,
-// so the right-hand side ranks pages by an upper bound of their attention score.
+// so the right-hand side ranks pages by an upper bound of their attention score. The FMM-2
+// foundation accumulates the same rows' K^2 and per-dimension interval (k_box) so a page's
+// mean and diagonal variance, and a bound over its whole key box, follow without a rescan.
+
+// The box buffers start byte-filled with 0x7F/0xFF sentinels (a huge finite value and a NaN
+// bit pattern), so a NaN start is treated as +inf/-inf: the first row always wins.
+__device__ __forceinline__ float atomic_min_float(float* addr, float val) {
+    int* addr_i = reinterpret_cast<int*>(addr);
+    int old, wanted;
+    do {
+        old    = *addr_i;
+        wanted = (__isnan(__int_as_float(old)) || val < __int_as_float(old))
+                     ? __float_as_int(val)
+                     : old;
+    } while (atomicCAS(addr_i, old, wanted) != old);
+    return __int_as_float(old);
+}
+
+__device__ __forceinline__ float atomic_max_float(float* addr, float val) {
+    int* addr_i = reinterpret_cast<int*>(addr);
+    int old, wanted;
+    do {
+        old    = *addr_i;
+        wanted = (__isnan(__int_as_float(old)) || val > __int_as_float(old))
+                     ? __float_as_int(val)
+                     : old;
+    } while (atomicCAS(addr_i, old, wanted) != old);
+    return __int_as_float(old);
+}
 
 __global__ void update_page_stats_f16_kernel(PageStatsF16Args a) {
     ninfer::pdl::arch_enter_glue();
@@ -862,9 +890,15 @@ __global__ void update_page_stats_f16_kernel(PageStatsF16Args a) {
                                            std::int64_t(head) * a.head_stride +
                                            std::int64_t(slot) * kD + d]);
     const std::int64_t at = (std::int64_t(seq) * a.heads + head) * a.pages + (slot >> 6);
-    atomicAdd(&a.sum[at * kD + d], v);
-    // max_abs holds non-negative values, whose float bits order as unsigned integers.
-    atomicMax(reinterpret_cast<unsigned int*>(&a.max_abs[at]), __float_as_uint(fabsf(v)));
+    if (a.sum != nullptr) { atomicAdd(&a.sum[at * kD + d], v); }
+    if (a.fmm_sum != nullptr) { atomicAdd(&a.fmm_sum[at * kD + d], v); }
+    if (a.max_abs != nullptr) {
+        // max_abs holds non-negative values, whose float bits order as unsigned integers.
+        atomicMax(reinterpret_cast<unsigned int*>(&a.max_abs[at]), __float_as_uint(fabsf(v)));
+    }
+    if (a.sum2 != nullptr) { atomicAdd(&a.sum2[at * kD + d], v * v); }
+    if (a.box_min != nullptr) { atomic_min_float(&a.box_min[at * kD + d], v); }
+    if (a.box_max != nullptr) { atomic_max_float(&a.box_max[at * kD + d], v); }
 }
 
 template <KvCoding C>
@@ -880,8 +914,42 @@ __global__ void update_page_stats_plane_kernel(PageStatsPlaneArgs a) {
     #pragma unroll
     for (int j = 0; j < 8; ++j) {
         const float v = __half2float(vals[j]);
-        atomicAdd(&a.sum[at * kD + 8 * chunk + j], v);
-        atomicMax(reinterpret_cast<unsigned int*>(&a.max_abs[at]), __float_as_uint(fabsf(v)));
+        if (a.sum != nullptr) { atomicAdd(&a.sum[at * kD + 8 * chunk + j], v); }
+        if (a.fmm_sum != nullptr) { atomicAdd(&a.fmm_sum[at * kD + 8 * chunk + j], v); }
+        if (a.max_abs != nullptr) {
+            atomicMax(reinterpret_cast<unsigned int*>(&a.max_abs[at]), __float_as_uint(fabsf(v)));
+        }
+        if (a.sum2 != nullptr) { atomicAdd(&a.sum2[at * kD + 8 * chunk + j], v * v); }
+        if (a.box_min != nullptr) { atomic_min_float(&a.box_min[at * kD + 8 * chunk + j], v); }
+        if (a.box_max != nullptr) { atomic_max_float(&a.box_max[at * kD + 8 * chunk + j], v); }
+    }
+}
+
+__global__ void update_page_vmean_f16_kernel(PageStatsV16Args a) {
+    ninfer::pdl::arch_enter_glue();
+    const int t = blockIdx.x, head = blockIdx.y, d = threadIdx.x;
+    const int slot = a.slots != nullptr ? a.slots[t] : a.positions[t];
+    const int seq  = a.sequences != nullptr ? a.sequences[t] : a.sequence;
+    const float v  = __half2float(a.v_cache[std::int64_t(seq) * a.seq_stride +
+                                           std::int64_t(head) * a.head_stride +
+                                           std::int64_t(slot) * kD + d]);
+    const std::int64_t at = (std::int64_t(seq) * a.heads + head) * a.pages + (slot >> 6);
+    atomicAdd(&a.vmean[at * kD + d], v);
+}
+
+template <KvCoding C>
+__global__ void update_page_vmean_plane_kernel(PageStatsVPlaneArgs a) {
+    ninfer::pdl::arch_enter_glue();
+    const int t = blockIdx.x, head = blockIdx.y, chunk = threadIdx.x; // 16 chunks of 8 dims
+    const int slot = a.positions[t];
+    const int seq  = a.sequences != nullptr ? a.sequences[t] : a.sequence;
+    const uint4 word = ops::kv128::chunk_word<C>(row_codes(a.v_plane, seq, head, slot),
+                                                 row_scales(a.v_plane, seq, head, slot), chunk);
+    const __half* vals = reinterpret_cast<const __half*>(&word);
+    const std::int64_t at = (std::int64_t(seq) * a.heads + head) * a.pages + (slot >> 6);
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        atomicAdd(&a.vmean[at * kD + 8 * chunk + j], __half2float(vals[j]));
     }
 }
 
@@ -1356,9 +1424,20 @@ int decode_screen_budget() {
     return 0;
 }
 
+bool fmm_stats_enabled() {
+    if (const char* text = std::getenv("NINFER_MUSE_FMM_STATS")) {
+        if (text[0] == '\0') { return false; }
+        const std::string v(text);
+        return v != "0" && v != "off" && v != "false" && v != "OFF" && v != "FALSE";
+    }
+    return false;
+}
+
 void update_page_stats_f16(const PageStatsF16Args& args, cudaStream_t stream) {
     if (args.tokens <= 0 || args.heads <= 0 || args.pages <= 0 || args.k_cache == nullptr ||
-        args.sum == nullptr || args.max_abs == nullptr || args.positions == nullptr) {
+        args.positions == nullptr ||
+        (args.sum == nullptr && args.max_abs == nullptr && args.sum2 == nullptr &&
+         args.box_min == nullptr && args.box_max == nullptr && args.fmm_sum == nullptr)) {
         return;
     }
     ninfer::pdl::launch_arch(dim3(args.tokens, args.heads), kD, 0, stream,
@@ -1368,7 +1447,8 @@ void update_page_stats_f16(const PageStatsF16Args& args, cudaStream_t stream) {
 
 void update_page_stats_plane(const PageStatsPlaneArgs& args, cudaStream_t stream) {
     if (args.tokens <= 0 || args.heads <= 0 || args.pages <= 0 || args.positions == nullptr ||
-        args.sum == nullptr || args.max_abs == nullptr) {
+        (args.sum == nullptr && args.max_abs == nullptr && args.sum2 == nullptr &&
+         args.box_min == nullptr && args.box_max == nullptr && args.fmm_sum == nullptr)) {
         return;
     }
     const dim3 grid(args.tokens, args.heads);
@@ -1387,6 +1467,39 @@ void update_page_stats_plane(const PageStatsPlaneArgs& args, cudaStream_t stream
     default: return; // F16 planes keep their statistics from update_page_stats_f16
     }
     check_launch("update_page_stats_plane");
+}
+
+void update_page_vmean_f16(const PageStatsV16Args& args, cudaStream_t stream) {
+    if (args.tokens <= 0 || args.heads <= 0 || args.pages <= 0 || args.v_cache == nullptr ||
+        args.positions == nullptr || args.vmean == nullptr) {
+        return;
+    }
+    ninfer::pdl::launch_arch(dim3(args.tokens, args.heads), kD, 0, stream,
+                             update_page_vmean_f16_kernel, args);
+    check_launch("update_page_vmean_f16");
+}
+
+void update_page_vmean_plane(const PageStatsVPlaneArgs& args, cudaStream_t stream) {
+    if (args.tokens <= 0 || args.heads <= 0 || args.pages <= 0 || args.positions == nullptr ||
+        args.vmean == nullptr) {
+        return;
+    }
+    const dim3 grid(args.tokens, args.heads);
+    const auto launch = [&](auto kernel) {
+        ninfer::pdl::launch_arch(grid, kD / 8, 0, stream, kernel, args);
+    };
+    switch (args.v_plane.coding) {
+    case KvCoding::Int8G64: launch(update_page_vmean_plane_kernel<KvCoding::Int8G64>); break;
+    case KvCoding::Int4G32: launch(update_page_vmean_plane_kernel<KvCoding::Int4G32>); break;
+    case KvCoding::Lloyd4: launch(update_page_vmean_plane_kernel<KvCoding::Lloyd4>); break;
+    case KvCoding::Mxfp8: launch(update_page_vmean_plane_kernel<KvCoding::Mxfp8>); break;
+    case KvCoding::Fp8Row: launch(update_page_vmean_plane_kernel<KvCoding::Fp8Row>); break;
+    case KvCoding::Nvfp4G16: launch(update_page_vmean_plane_kernel<KvCoding::Nvfp4G16>); break;
+    case KvCoding::Int4E8: launch(update_page_vmean_plane_kernel<KvCoding::Int4E8>); break;
+    case KvCoding::RootE8: launch(update_page_vmean_plane_kernel<KvCoding::RootE8>); break;
+    default: return; // F16 planes keep their V sums from update_page_vmean_f16
+    }
+    check_launch("update_page_vmean_plane");
 }
 
 void kv_store(const KvStoreArgs& args, cudaStream_t stream) {

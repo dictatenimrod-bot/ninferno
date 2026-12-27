@@ -178,7 +178,12 @@ void decode_attention(const DecodeAttentionArgs& args, cudaStream_t stream);
 // (prefill pieces and decode appends). `sum` and `max_abs` are laid out [sequences][heads]
 // [pages][D] and [sequences][heads][pages], a page holding kScreenPageTokens slots from
 // `slot`. The slot of row t is slots[t] when given, else positions[t] (the qkv_post rule);
-// `pages` is ceil(slots / kScreenPageTokens) for the cache the rows land in.
+// `pages` is ceil(slots / kScreenPageTokens) for the cache the rows land in. The FMM-2
+// foundation outputs (NINFER_MUSE_FMM_STATS, default off) are laid out [sequences][heads]
+// [pages][D]: `sum2` accumulates K^2 (variance = sum2/n - mean^2), and `box_min`/`box_max`
+// hold the per-dimension interval of the page's keys. Every output is independent: null ones
+// are skipped, so a caller builds only what its flags ask for. `box_min`/`box_max` must start
+// at +inf/-inf (the accumulations take the extremum, never reset).
 struct PageStatsF16Args {
     const __half* k_cache = nullptr;
     std::int64_t seq_stride = 0, head_stride = 0;
@@ -188,6 +193,10 @@ struct PageStatsF16Args {
     int sequence = 0, tokens = 0, heads = 0, pages = 0;
     float* sum     = nullptr;
     float* max_abs = nullptr;
+    float* sum2    = nullptr;
+    float* box_min = nullptr;
+    float* box_max = nullptr;
+    float* fmm_sum = nullptr; // FMM-2's own K sums (same layout as `sum`): the page means
 };
 void update_page_stats_f16(const PageStatsF16Args& args, cudaStream_t stream);
 // The same, reading the rows just encoded into a K plane (decode appends and prefill pieces
@@ -200,8 +209,70 @@ struct PageStatsPlaneArgs {
     int sequence = 0, tokens = 0, heads = 0, pages = 0;
     float* sum     = nullptr;
     float* max_abs = nullptr;
+    float* sum2    = nullptr;
+    float* box_min = nullptr;
+    float* box_max = nullptr;
+    float* fmm_sum = nullptr; // FMM-2's own K sums (same layout as `sum`): the page means
 };
 void update_page_stats_plane(const PageStatsPlaneArgs& args, cudaStream_t stream);
+// Whether the FMM-2 page-statistics foundation (sum2 and k_box min/max per page, built by
+// update_page_stats_* alongside the screen statistics) is enabled via NINFER_MUSE_FMM_STATS
+// (default off).
+[[nodiscard]] bool fmm_stats_enabled();
+
+// The V half of the FMM-2 page statistics: sums of V rows per page, [sequences][heads]
+// [pages][D] (mean V = vmean / rows in the page), built by update_page_vmean_* at the same
+// KV writes as the K statistics. The far-field cumulant term of an FMM-2 prefill weighs a
+// page's mean V by the page's approximate softmax mass, so the prefill needs the V sums in
+// the same (possibly rotated) key space as the K statistics.
+struct PageStatsV16Args {
+    const __half* v_cache = nullptr;
+    std::int64_t seq_stride = 0, head_stride = 0;
+    const std::int32_t* positions = nullptr;
+    const std::int32_t* sequences = nullptr;
+    const std::int32_t* slots     = nullptr;
+    int sequence = 0, tokens = 0, heads = 0, pages = 0;
+    float* vmean = nullptr;
+};
+void update_page_vmean_f16(const PageStatsV16Args& args, cudaStream_t stream);
+struct PageStatsVPlaneArgs {
+    KvPlaneView v_plane;
+    const std::int32_t* positions = nullptr;
+    const std::int32_t* sequences = nullptr;
+    int sequence = 0, tokens = 0, heads = 0, pages = 0;
+    float* vmean = nullptr;
+};
+void update_page_vmean_plane(const PageStatsVPlaneArgs& args, cudaStream_t stream);
+
+// FMM-2 prefill (fmm_prefill.cu, NINFER_MUSE_FMM_PREFILL, default off): a prefill piece's
+// queries attend over the pages below `indexed_end` (a multiple of 64) by their second-order
+// cumulant (page mean and diagonal variance from fmm_sum/fmm_sum2, mean V from fmm_vmean) and
+// over the local tail [indexed_end, first + tokens) exactly, dequantized into the planar
+// F16 workspace `local_k`/`local_v` ([local_len][kv_heads][D]). Writes the normalized
+// pre-gate attention to `out` [tokens][query_heads][D], like gguf::flash_attention.
+struct FmmPrefillArgs {
+    const float* q = nullptr;                 // [tokens][query_heads][D]
+    const std::int32_t* positions = nullptr;  // [tokens]
+    int tokens = 0, query_heads = 0, kv_heads = 0, sequence = 0;
+    int first = 0;                            // piece start position
+    int indexed_end = 0;                      // indexed pages are [0, indexed_end)
+    float scale = 1.0f, var_gain = 1.0f;
+    const __half* k_cache = nullptr, *v_cache = nullptr; // F16 source (quantized = false)
+    std::int64_t seq_stride = 0, head_stride = 0;
+    KvPlaneView k_plane, v_plane;             // plane source (quantized = true)
+    bool quantized = false;
+    const float* page_sum = nullptr;          // [sequence][kv_heads][pages][D]
+    const float* page_sum2 = nullptr;
+    const float* page_vmean = nullptr;
+    int pages = 0;
+    float* out = nullptr;
+    __half* local_k = nullptr, *local_v = nullptr; // workspace, local_len rows each
+};
+void fmm_prefill(const FmmPrefillArgs& args, cudaStream_t stream);
+[[nodiscard]] bool fmm_prefill_enabled();
+[[nodiscard]] int fmm_prefill_local_tail();
+[[nodiscard]] int fmm_prefill_min_pos();
+[[nodiscard]] float fmm_prefill_var_gain();
 
 // Encodes F16 rows into a quantized plane (models/flint/kernels.h's kv_store).
 struct KvStoreArgs {
