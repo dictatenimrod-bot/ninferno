@@ -29,9 +29,15 @@ enum class QuantLayout : std::uint16_t {
     // so that a product reads only the columns whose inputs are not zero. A tile takes the bytes
     // its rows take in GgufBlocks, at the same offset.
     ColumnTiles = 8,
+    // An STQ matrix: its 16 x 16 tiles, the tiles of 16 consecutive rows together from the first
+    // column to the last, then one BF16 norm per row.
+    TrellisTiles = 9,
+    // The TCQ and NF formats: every row's codes in turn, then every row's FP16 scales.
+    CodeRows = 10,
 };
 
-inline constexpr int kColumnTileRows = 64;
+inline constexpr int kColumnTileRows  = 64;
+inline constexpr int kTrellisTileRows = 16;
 
 // Rows per stored panel. Four 32-byte records is exactly one 128-byte line, which is all the
 // prefill kernels need (measured flat from 2 to 64 in tools/w4a8_marlin_probe.cu), and it is the

@@ -86,6 +86,8 @@ constexpr std::array kLayouts = {
     std::pair{QuantLayout::GgufBlocks, std::string_view{"gguf_blocks_v1"}},
     std::pair{QuantLayout::RowBlocks, std::string_view{"row_blocks_v1"}},
     std::pair{QuantLayout::ColumnTiles, std::string_view{"column_tiles_m64_v1"}},
+    std::pair{QuantLayout::TrellisTiles, std::string_view{"trellis_tiles_m16_v1"}},
+    std::pair{QuantLayout::CodeRows, std::string_view{"code_rows_v1"}},
 };
 
 // Layouts a device may hold but an artifact may never declare. They are produced by a load-time

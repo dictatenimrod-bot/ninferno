@@ -3,10 +3,11 @@
 // The MoE matrix product on Volta (moe_matrix_product where the device runs sm_70 code). Volta has
 // no integer tensor cores, so ggml's integer kernels run there on dp4a; this route multiplies FP16
 // operands on the FP16 tensor cores instead (mma.m8n8k4 with FP32 accumulators), whose peak is
-// twice dp4a's. The activation is an FP16 plane of the pairs' columns in routing order, each column
-// scaled by a power of two that keeps its largest magnitude below 2^15, with the inverse factor
-// applied to its products (quantize_moe_matrix_activation on Volta): a column keeps BF16's range
-// and FP16's precision. The weights are the represented values of the GGUF blocks, decoded with the
+// twice dp4a's. The activation is an FP16 plane of the pairs' columns in routing order, each value
+// first on ggml's q8_1 grid (as every other matrix and vector path's activation) and then scaled by
+// a power of two that keeps its largest magnitude below 2^15, with the inverse factor applied to
+// its products (quantize_moe_matrix_activation on Volta). The weights are the represented values
+// of the GGUF blocks, decoded with the
 // vector kernels' slice decoders and rounded once to FP16, as sm_70's dense GGUF route rounds them.
 //
 // A CTA owns 128 rows of one expert and one column tile of its pairs (MoeRouting's tile lists of

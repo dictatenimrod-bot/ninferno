@@ -65,18 +65,24 @@ decltype(auto) with_causal_geometry(std::int32_t query_heads, std::int32_t kv_he
     if (!causal_attention_geometry_supported(query_heads, kv_heads)) {
         throw std::invalid_argument("causal attention: unsupported head geometry");
     }
-    const std::int32_t group = query_heads / kv_heads;
-    if (group == CausalD256H24Kv4::GroupSize) {
+    switch (query_heads / kv_heads) {
+    case CausalD256H24Kv4::GroupSize:
         return f.template operator()<CausalD256H24Kv4>();
     case CausalD256H16Kv4::GroupSize:
         return f.template operator()<CausalD256H16Kv4>();
     default:
         return f.template operator()<CausalD256H16Kv2>();
     }
-    if (group == CausalD256H16Kv4::GroupSize) {
-        return f.template operator()<CausalD256H16Kv4>();
-    }
-    return f.template operator()<CausalD256H16Kv2>();
+}
+
+// The widest small-T call of the geometry of `query_heads` over `kv_heads`: eight columns, or six
+// with eight query heads per KV head, whose calls take routes, chunks and tiles of their own.
+[[nodiscard]] inline std::int32_t causal_attention_small_t_widest(std::int32_t query_heads,
+                                                                  std::int32_t kv_heads) {
+    std::int32_t widest = 0;
+    with_causal_geometry(query_heads, kv_heads,
+                         [&]<typename Geometry>() { widest = Geometry::SmallTWidest; });
+    return widest;
 }
 
 // The same for a call named by its query heads alone. A call holds whole groups of query heads, and

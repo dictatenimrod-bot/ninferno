@@ -524,7 +524,7 @@ CausalAttentionRoute causal_attention_resolve_route(std::int32_t call_q_heads,
     }
     // A tensor-parallel share takes the routes measured for its model. Four query heads per KV head
     // take the 27B's, whose small-T calls are as wide.
-    const std::int32_t widest = causal_attention_small_t_widest(q_heads, kv_heads);
+    const std::int32_t widest = causal_attention_small_t_widest(call_q_heads, kv_heads);
     if (envelope.small_prefill && batch_size == 1 && width > kMaximumVerifyTokens &&
         width <= kMaximumSingleRowVerifyTokens) {
         const std::uint32_t keys_per_row =

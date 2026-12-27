@@ -66,7 +66,13 @@ int check_unfused_fallback(const Weight& weight, int tokens) {
     Tensor hidden(hidden_buffer.p, DType::BF16, {kInputRows, tokens});
     Tensor hidden3d(hidden_buffer.p, DType::BF16, {kHeadDim, kHeads, tokens});
     Tensor residual(residual_buffer.p, DType::BF16, {kOutputRows, tokens});
-    DeviceArena workspace(1);
+    // The unfused pair may take a workspace-using route (the sm_70 route on Volta), so size
+    // the arena through the capacity API instead of assuming a no-workspace route.
+    DeviceArena workspace(std::max<std::size_t>(
+        ops::linear_add_workspace_capacity_bytes(QType::FP8_E4M3FN_ROW_BF16, kOutputRows,
+                                                 kInputRows, ops::LinearPolicy::AllowA8, tokens,
+                                                 tokens),
+        256));
     try {
         ops::linear_add_fused_gated_rmsnorm_fp8(o, gain, z, kEps, weight, residual,
                                                 ops::LinearPolicy::AllowA8, workspace, nullptr);

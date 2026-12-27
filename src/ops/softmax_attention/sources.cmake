@@ -115,7 +115,7 @@ foreach(_ninfer_small_t_geometry IN ITEMS h24 h16 h16kv4)
     # Qwen3.5 dense 4B/9B: 16 query heads over 4 KV heads at head_dim 256.
     set(_ninfer_small_t_type CausalD256H16Kv4)
     set(_ninfer_small_t_group 4)
-    set(_ninfer_small_t_widest 6)
+    set(_ninfer_small_t_widest 8)
   endif()
   # The prompt kernels of one geometry and block-table form share a unit: the fast INT8-family
   # launch (in a build with post-Volta code), the standard INT8-family launch over the codings with

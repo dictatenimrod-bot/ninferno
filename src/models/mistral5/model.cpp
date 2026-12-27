@@ -270,6 +270,19 @@ std::unique_ptr<Model> load_as(const artifact::Reader& reader, const std::filesy
         if (where == artifact::Residency::Pinned) { pinned.emplace_back(data, object); }
         return ref;
     };
+    // The format of the token table or of a layer's stored experts, where it is one of ggml's block
+    // types whose products need no rotated input and have expert kernels.
+    const auto block_format = [&](const std::string& name) -> std::optional<QType> {
+        const auto& bindings = reader.directory().bindings;
+        const auto found     = bindings.find(component + name);
+        if (found == bindings.end() || found->second.parts.size() != 1) { return std::nullopt; }
+        const QType format = reader.geometry(found->second.parts[0].object).format;
+        if (!is_gguf(format) || is_gguf_expert_only(format) || format == QType::GGUF_PTQ1_0) {
+            return std::nullopt;
+        }
+        return format;
+    };
+    const auto table_format = block_format("tok_embeddings/weight");
     // --dense-bits: a dense Matrix requantized at load. Its BF16 words (the artifact's own, or
     // its 12-bit blocks decoded here) are read from the files as it is bound, encoded, uploaded
     // and dropped: no BF16 device or host copy stays. `kind` selects the mix's width.
@@ -354,7 +367,8 @@ std::unique_ptr<Model> load_as(const artifact::Reader& reader, const std::filesy
         out.dense_storage.push_back(std::move(storage));
     };
     const auto table =
-        bind(out.embedding, "tok_embeddings/weight", {vocab, hidden}, QType::BF16,
+        bind(out.embedding, "tok_embeddings/weight", {vocab, hidden},
+             table_format.value_or(QType::BF16),
              host_embedding ? artifact::Residency::Mapped : artifact::Residency::Device);
     const int head_bits = head_q6 ? 6 : 0;
     bind_dense(out.head, "output/weight", {vocab, hidden}, "head", head_bits);

@@ -340,7 +340,8 @@ std::size_t gated_delta_net_workspace_capacity_bytes(std::int32_t qk_heads,
         max_tokens < min_tokens) {
         throw std::invalid_argument("gated_delta_net workspace: invalid profile or interval");
     }
-    if (detail::gated_delta_net::chunked::volta20::enabled() && max_tokens >= 64) {
+    if (detail::gated_delta_net::chunked::volta20::enabled() && max_tokens >= 64 &&
+        !two_stage_route(value_heads, max_tokens)) {
         WorkspaceLayoutBuilder layout;
         (void)layout.alloc_bytes(
             detail::gated_delta_net::chunked::volta20::workspace_bytes(qk_heads, value_heads,
@@ -425,7 +426,10 @@ void gated_delta_net(const Tensor& q, const Tensor& k, const Tensor& v, const Te
                      const Tensor& ssm_state_in, Tensor& ssm_state_out, Tensor& out,
                      cudaStream_t stream) {
     validate_chunked(q, k, v, g, beta, scale, ssm_state_in, ssm_state_out, out);
-    if (detail::gated_delta_net::chunked::volta20::enabled() && q.ne[2] >= 64) {
+    // The two-stage route wins when it is routed (forced in tests, or by profile): the
+    // stops overload and the split calls it compares against must take the same route.
+    if (detail::gated_delta_net::chunked::volta20::enabled() && q.ne[2] >= 64 &&
+        !two_stage_route(v.ne[1], q.ne[2])) {
         namespace volta20      = detail::gated_delta_net::chunked::volta20;
         auto scratch_scope     = ws.scope();
         const std::int32_t T   = q.ne[2];

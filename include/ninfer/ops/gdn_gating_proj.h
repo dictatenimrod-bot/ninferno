@@ -35,10 +35,12 @@ namespace ninfer::ops {
  *   g[h,t]    = -exp(A_log[h]) * softplus(a[h,t] + dt_bias[h])
  *   beta[h,t] = sigmoid(b[h,t]).
  *
- * The registered form takes x contiguous BF16 [5120,T]; both weights contiguous BF16 [48,5120];
- * A_log and dt_bias contiguous FP32 [48]; g and beta distinct contiguous FP32 [48,T]. A GDN
- * control of another shape takes the same formula with [hidden,T], [heads,hidden], [heads] and
- * [heads,T] operands. The numerical contract accepts every positive T. The oracle evaluates the logical formula naively in FP64
+ * `x` is contiguous BF16 [D,T]; both weights are contiguous BF16 [H,D], H a multiple of 16 and D
+ * of 128; A_log and dt_bias are contiguous FP32 [H]; g and beta are distinct contiguous FP32 [H,T].
+ * [48,5120] (Qwen3.8-27B) and [32,2048] (Qwen3.6-35B-A3B) have kernels compiled for them; every
+ * other shape, such as [32,4096], [32,2560], [16,2048] and [16,1024] of the 9B, 4B, 2B and 0.8B,
+ * takes kernels that read their geometry at run time. The numerical
+ * contract accepts every positive T. The oracle evaluates the logical formula naively in FP64
  * from the represented inputs. Projection staging, accumulator precision, and any private
  * materialization are implementation choices. The FP32 outputs are promoted and compared directly
  * with that oracle under the Op's named criterion. All inputs and outputs are non-overlapping.
@@ -52,17 +54,12 @@ void gdn_gating_proj(const Tensor& x, const Weight& a_weight, const Weight& b_we
                      Tensor& beta, DeviceExecutionView execution);
 
 /**
- * Registered contiguous-parent storage forms of gdn_gating_proj:
- *
- * - Qwen3.8-27B: BF16 `ab_weight [96,5120]`, with A in rows [0,48) and B in [48,96);
- * - Qwen3.6-35B-A3B: BF16 `ab_weight [64,2048]`, with A in rows [0,32) and B in [32,64);
- * - Dense Qwen3.5 4B/9B: BF16 `ab_weight [64,2560]` and `[64,4096]` at the same A/B layout.
+ * The contiguous-parent storage form of gdn_gating_proj: BF16 `ab_weight [2H,D]`, with A in rows
+ * [0,H) and B in [H,2H), such as the 27B's [96,5120] and the 35B-A3B's [64,2048].
  *
  * The complete immutable parent is the public weight. Its halves are consumed as zero-copy views
- * and produce FP32 g/beta `[heads,T]` under the same logical formula and oracle. The two registered
- * shapes use the fused BF16 kernels; other `[2*heads,hidden]` shapes project into FP32 and run the
- * same gate arithmetic through a generic route. All other effects and non-overlap requirements
- * match the two-weight form.
+ * and produce FP32 g/beta `[heads,T]` under the same logical formula and oracle. All other effects
+ * and non-overlap requirements match the two-weight form.
  */
 void gdn_gating_proj(const Tensor& x, const Weight& ab_weight, const Tensor& A_log,
                      const Tensor& dt_bias, WorkspaceArena& ws, Tensor& g, Tensor& beta,

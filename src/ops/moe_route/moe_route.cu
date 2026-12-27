@@ -20,6 +20,7 @@
 #include "ops/common/device_tier.h"
 #include "ops/common/math.h"
 #include "ops/common/route_order.cuh"
+#include "ops/linear/sm70/sm70_bf16_f16.cuh"
 #include "ops/linear/sm70/sm70_gemm.h"
 
 #include <cuda/atomic>
@@ -450,7 +451,49 @@ __global__ void bf16_to_f16_kernel(const __nv_bfloat16* __restrict__ in, __half*
                                    std::int64_t count) {
     const std::int64_t i = std::int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= count) { return; }
-    out[i] = __float2half_rn(__bfloat162float(in[i]));
+    // Clamp to FP16's range first, as sm70::bf16x2_to_f16x2 does: __float2half_rn alone
+    // overflows to infinity, which no saturated-excess correction can repair.
+    const float v = __bfloat162float(in[i]);
+    out[i]        = __float2half_rn(fminf(fmaxf(v, -65504.0f), 65504.0f));
+}
+
+// One flag per token column of a BF16 [k, tokens] plane: whether any value saturates in the
+// FP16 conversion above (the __float2half_rn rounding there is exact for every BF16 value
+// below 2^16, so only saturated values need the correction below).
+__global__ void bf16_saturation_flags_kernel(const __nv_bfloat16* __restrict__ in, int k,
+                                             int tokens, std::uint32_t* __restrict__ flags) {
+    const int t = blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= tokens) { return; }
+    const auto* column = reinterpret_cast<const unsigned*>(in + static_cast<std::int64_t>(t) * k);
+    std::uint32_t flag = 0;
+    for (int e = 0; e < k / 2; ++e) {
+        if (detail::sm70::bf16x2_beyond_f16(column[e])) { flag = 1; break; }
+    }
+    flags[t] = flag;
+}
+
+// What the FP16 conversion took from the saturated columns of `x`, added back to the logits
+// of the FP16 weights `weights` [rows][k] (sm70::bf16_product's add_saturated_kernel): the
+// GEMM used the saturated activation, so each flagged column gains sum_e w[e] * excess(x[e]).
+__global__ void __launch_bounds__(256)
+    add_saturated_logits_kernel(const __half* __restrict__ weights,
+                                const __nv_bfloat16* __restrict__ x,
+                                const std::uint32_t* __restrict__ flags, int k, int rows,
+                                int tokens, float* __restrict__ out, std::int64_t ldc) {
+    int flagged = 0;
+    for (int t = static_cast<int>(threadIdx.x); t < tokens; t += static_cast<int>(blockDim.x)) {
+        flagged |= flags[t] != 0u ? 1 : 0;
+    }
+    if (__syncthreads_or(flagged) == 0) { return; }
+    const int r = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) +
+                  static_cast<int>(threadIdx.x);
+    if (r >= rows) { return; }
+    for (int t = 0; t < tokens; ++t) {
+        if (flags[t] == 0u) { continue; }
+        out[static_cast<std::int64_t>(t) * ldc + r] += detail::sm70::saturated_part(
+            weights + static_cast<std::int64_t>(r) * k,
+            x + static_cast<std::int64_t>(t) * k, k);
+    }
 }
 
 // logits rows [first, first + rows) of every token (column-major, ldc = experts + 1) = W . m for
@@ -498,6 +541,8 @@ std::size_t moe_route_workspace_bytes(std::int32_t tokens, std::int32_t experts,
         (void)layout.alloc(DType::FP16, {2560, tokens});
         (void)layout.alloc(DType::FP16, {2560, experts});
         (void)layout.alloc(DType::FP16, {2560, 1});
+        // The FP16 path's saturation flags, one per token column.
+        (void)layout.alloc_bytes(static_cast<std::size_t>(tokens) * sizeof(std::uint32_t));
     } else if (tokens > kColumnChunk && detail::sm70::takes_bf16_product()) {
         (void)layout.alloc_bytes(detail::sm70::bf16_product_bytes(experts, hidden, tokens));
     }
@@ -632,10 +677,27 @@ void moe_route(const Tensor& m, const Tensor& router, const Tensor& shared_gate,
                 convert(x, x16, std::int64_t(kHidden) * tokens);
                 convert(r, router16, std::int64_t(kHidden) * experts);
                 convert(g, gate16, kHidden);
+                auto* flags = static_cast<std::uint32_t*>(
+                    workspace.alloc_bytes(static_cast<std::size_t>(tokens) *
+                                          sizeof(std::uint32_t))
+                        .data);
+                bf16_saturation_flags_kernel<<<static_cast<unsigned>((tokens + 255) / 256), 256,
+                                               0, stream>>>(x, kHidden, tokens, flags);
+                CUDA_CHECK(cudaGetLastError());
                 logits_gemm(stream, router16, experts, x16, tokens, kHidden, logits_p,
                             experts + 1);
                 logits_gemm(stream, gate16, 1, x16, tokens, kHidden, logits_p + experts,
                             experts + 1);
+                // BF16 activations beyond FP16's range saturate in x16: add what the
+                // conversion took back, as sm70::bf16_product does for its FP16 route.
+                const auto correct = [&](const __half* weights, int rows, float* out) {
+                    add_saturated_logits_kernel<<<static_cast<unsigned>((rows + 255) / 256), 256,
+                                                  0, stream>>>(weights, x, flags, kHidden, rows,
+                                                               tokens, out, experts + 1);
+                };
+                correct(router16, experts, logits_p);
+                correct(gate16, 1, logits_p + experts);
+                CUDA_CHECK(cudaGetLastError());
             } else {
                 if (detail::sm70::takes_bf16_product()) {
                     const DeviceSpan scratch = workspace.alloc_bytes(

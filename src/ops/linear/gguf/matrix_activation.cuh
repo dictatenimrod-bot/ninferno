@@ -115,41 +115,66 @@ __global__ void __launch_bounds__(kQuantizeThreads)
 }
 
 // Volta's plane (ggml_bridge.cu, moe_sm70_activation_column): column c's k values computed once
-// into shared memory, then 2^-e times them in FP16 and the factor 2^e, e the least non-negative
-// exponent that keeps the column's largest finite magnitude below 2^15 (zero for a column with an
-// infinity or NaN).
+// into shared memory, then on ggml's q8_1 grid (each 32-value block's largest magnitude over 127,
+// as quantize_values), times 2^-e in FP16 and the factor 2^e, e the least non-negative exponent
+// that keeps the column's largest finite magnitude below 2^15 (zero for a column with an
+// infinity or NaN). Raw values when k exceeds kSm70GluBlocks * 32 (unseen: k <= 7168).
+inline constexpr int kSm70GluBlocks = 2048;
 template <class Act>
 __global__ void __launch_bounds__(kSm70Threads)
     glu_sm70_kernel(Act act, const std::int32_t* __restrict__ sorted, int k, int k_padded,
                     __half* __restrict__ plane, float* __restrict__ factors) {
     extern __shared__ float values[];
-    __shared__ float warp_max[kSm70Threads / 32];
-    const int c    = int(blockIdx.x);
-    const int pair = sorted[c];
-    float largest  = 0.0f;
+    __shared__ float block_max[kSm70GluBlocks];
+    __shared__ float largest_shared;
+    const int c        = int(blockIdx.x);
+    const int pair     = sorted[c];
+    const int blocks   = k / 32;
+    const bool quantize = blocks <= kSm70GluBlocks;
+    for (int b = int(threadIdx.x); quantize && b < blocks; b += kSm70Threads) { block_max[b] = 0.0f; }
+    if (threadIdx.x == 0) { largest_shared = 0.0f; }
+    __syncthreads();
     for (int i = 4 * int(threadIdx.x); i < k; i += 4 * kSm70Threads) {
         const float4 v = act(pair, i);
         *reinterpret_cast<float4*>(values + i) = v;
-        largest = fmaxf(largest, fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
-        if (!isfinite(v.x) || !isfinite(v.y) || !isfinite(v.z) || !isfinite(v.w)) {
-            largest = INFINITY;
+        float m = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+        if (!isfinite(v.x) || !isfinite(v.y) || !isfinite(v.z) || !isfinite(v.w)) { m = INFINITY; }
+        // m is a magnitude, so its bit pattern orders as an int (sm_70 has no atomicMax(float*)).
+        if (quantize) {
+            atomicMax(reinterpret_cast<int*>(&block_max[i / 32]), __float_as_int(m));
+        } else {
+            atomicMax(reinterpret_cast<int*>(&largest_shared), __float_as_int(m));
         }
     }
-#pragma unroll
-    for (int offset = 16; offset > 0; offset >>= 1) {
-        largest = fmaxf(largest, __shfl_xor_sync(0xFFFFFFFFu, largest, offset));
-    }
-    if ((threadIdx.x & 31) == 0) { warp_max[threadIdx.x / 32] = largest; }
     __syncthreads();
-    largest = warp_max[0];
-#pragma unroll
-    for (int w = 1; w < kSm70Threads / 32; ++w) { largest = fmaxf(largest, warp_max[w]); }
-    const int e      = isfinite(largest) && largest >= 32768.0f ? ilogbf(largest) - 14 : 0;
+    if (threadIdx.x == 0) {
+        float largest = largest_shared;
+        if (quantize) {
+            largest = 0.0f;
+            for (int b = 0; b < blocks; ++b) { largest = fmaxf(largest, block_max[b]); }
+        }
+        largest_shared = largest;
+    }
+    __syncthreads();
+    const int e      = isfinite(largest_shared) && largest_shared >= 32768.0f
+                           ? ilogbf(largest_shared) - 14
+                           : 0;
     const float down = ldexpf(1.0f, -e);
     __half2* out     = reinterpret_cast<__half2*>(plane + std::int64_t(c) * k_padded);
     for (int i = int(threadIdx.x); i < k_padded / 2; i += kSm70Threads) {
         float2 v = make_float2(0.0f, 0.0f);
-        if (2 * i < k) { v = make_float2(values[2 * i], values[2 * i + 1]); }
+        if (2 * i < k) {
+            v = make_float2(values[2 * i], values[2 * i + 1]);
+            if (quantize) {
+                const float amax = block_max[(2 * i) / 32];
+                if (isfinite(amax) && amax > 0.0f) {
+                    const float d_inv = 127.0f / amax;
+                    const float d     = 1.0f / d_inv;
+                    v.x               = roundf(v.x * d_inv) * d;
+                    v.y               = roundf(v.y * d_inv) * d;
+                }
+            }
+        }
         out[i] = __floats2half2_rn(v.x * down, v.y * down);
     }
     if (threadIdx.x == 0) { factors[c] = ldexpf(1.0f, e); }

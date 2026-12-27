@@ -55,25 +55,37 @@ struct TextWeights {
     std::vector<LayerWeights> layers;
 };
 
-// A tensor-parallel rank's share of the divided dimensions: its contiguous KV heads (with the
-// query heads that read them) and its rows of the dense FFN.
+// Tensor parallelism (LoadOptions::tensor_split): what one rank computes of every block. Its query
+// heads with the KV heads they read (the rows of the [Q; K; V; gate] parent and the input columns
+// of O), and its run of the MLP's middle rows (the rows of [gate; up] and the input columns of
+// down). With more ranks than KV heads the ranks past them hold no attention. Its rows of the head:
+// every row on rank 0 where the ranks do not divide it (divides_head()).
+// The query heads (absolute, 0..num_attention_heads) this rank projects: the whole groups of its
+// KV heads, or, with more ranks than KV heads, the group's query heads divided between the KV
+// head's replicas instead of being replicated with it (plan_shares).
 struct TensorShare {
     std::uint32_t kv_head_begin = 0, kv_head_end = 0;
-    // The query heads (absolute, 0..num_attention_heads) this rank projects. They lie inside the
-    // rank's KV heads' group; with more ranks than KV heads the group's query heads divide
-    // between the replicas of that KV head instead of being replicated with it.
     std::uint32_t query_head_begin = 0, query_head_end = 0;
-    std::uint32_t ffn_begin = 0, ffn_end = 0;
+    std::uint64_t mlp_begin = 0, mlp_end = 0;
+    std::uint64_t head_begin = 0, head_end = 0;
+
+    [[nodiscard]] bool attends() const noexcept { return kv_head_end > kv_head_begin; }
 };
 
-// One tensor-parallel rank's text weights beyond the token table: its layer pieces, its rows of
-// the vocabulary head, a replica of the final norm, and the replicas of the ablation directions.
-struct RankTextWeights {
+// One rank's block weights and replicas: its pieces of the block matrices, its copies of the
+// norms and the ablation's directions, the token table it gathers from (rank 0's when mapped host
+// memory holds it), and its rows of the head (TensorShare::head_begin; none: no weight).
+struct RankWeights {
+    struct Scales {
+        WeightId input;
+        std::optional<WeightId> output;
+    };
+
+    // Index in the bound weights of this rank's matrix -> the matching channel vectors.
+    std::unordered_map<std::size_t, Scales> scales;
+    WeightId token_embedding, final_norm, output_head;
     std::vector<LayerWeights> layers;
-    WeightId final_norm;
-    // This rank's rows of the vocabulary head, for decode and verification.
-    WeightId output_head;
-    std::vector<WeightId> attention_directions, mlp_directions;
+    std::optional<std::vector<WeightId>> attention_ablation, mlp_ablation;
 };
 
 struct VisionLayerWeights {
@@ -114,10 +126,15 @@ struct LoadOptions {
     // Applies the artifact's ablation (its `ablation` component) when it has one; false runs the
     // release's model from an artifact that carries one (the real-artifact tests compare both).
     bool ablation = true;
-    // Dense tensor parallelism over the devices of the context (one share weight per rank), and
-    // each rank's relative share of the attention KV heads and dense FFN rows; empty: even.
-    bool tensor_parallel = false;
+    // Keeps the token table in pinned host memory mapped into the device, which the gathers
+    // read in place over the bus (--embedding-residency host), instead of in device memory.
+    bool host_embedding = false;
+    // Tensor parallelism over the device context's ranks: each rank's relative share, one positive
+    // weight per device (empty: one device). The vision tower stays on rank 0.
     std::vector<double> tensor_split;
+    // The ranks divide the head, and with it the drafter, where they can (divides_head()); false
+    // keeps both on rank 0 (the real-artifact tests compare the two).
+    bool divide_head = true;
 };
 
 class Model {
@@ -130,15 +147,6 @@ public:
     [[nodiscard]] const TextWeights& weights() const noexcept { return weights_; }
     [[nodiscard]] const BoundWeight& weight(WeightId id) const { return bound_.at(id.index); }
     [[nodiscard]] std::span<const BoundWeight> weight_data() const noexcept { return bound_; }
-    [[nodiscard]] bool tensor_parallel() const noexcept { return tensor_parallel_; }
-    [[nodiscard]] std::span<const TensorShare> tensor_shares() const noexcept { return shares_; }
-    // Tensor parallelism: the output head's row boundaries per rank (empty on one device).
-    [[nodiscard]] std::span<const std::uint64_t> output_head_rows() const noexcept {
-        return output_head_rows_;
-    }
-    [[nodiscard]] const RankTextWeights& rank_text(std::size_t rank) const {
-        return rank_text_.at(rank);
-    }
     [[nodiscard]] ops::WeightInput input(WeightId id) const;
     [[nodiscard]] ScaledHadamard scaled_basis(WeightId id, std::size_t rank) const;
     [[nodiscard]] const FrontendResources& resources() const noexcept { return resources_; }
@@ -208,10 +216,8 @@ private:
     std::vector<DeviceBuffer> drafter_copies_; // the other ranks' copies of its BF16 tensors
     std::optional<AblationConfig> ablation_config_;
     std::optional<AblationWeights> ablation_;
-    bool tensor_parallel_ = false;
     std::vector<TensorShare> shares_;
-    std::vector<std::uint64_t> output_head_rows_;
-    std::vector<RankTextWeights> rank_text_;
+    std::vector<RankWeights> rank_weights_;
 };
 
 // Whether the artifact's text component is Muse Glimmer's, and which of its other components it

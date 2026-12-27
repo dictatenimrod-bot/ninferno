@@ -122,7 +122,8 @@ template <class G>
 void narrow_experts(const Layer& layer, const void* const* table, int count, const int* ids,
                     const B* input, B* intermediate, B* products, int n, int routes,
                     cudaStream_t stream, bool sparse_stage = false);
-// The products of a call, narrow or grouped by its pairs.
+// The products of a call, narrow or grouped by its pairs. `fast` (--fast-prefill's prompt calls):
+// on a card with E4M3 tensor cores, a grouped call's products in E4M3, lossy (experts_e4m3.cu).
 template <class G>
 void expert_products(const Layer& layer, const void* const* table, int count, const int* ids,
                      const B* input, B* intermediate, B* products, void* workspace, int n,
@@ -319,7 +320,8 @@ inline constexpr std::int64_t rows_bytes(int bits, std::int64_t rows, int cols) 
 
 inline constexpr std::int64_t matrix_bytes(const Matrix& m, std::int64_t rows, int cols) {
     if (m.bits) { return rows_bytes(m.bits, rows, cols); }
-    return m.coded    ? rows * (cols / 256) * 400
+    return m.blocks ? rows * m.row_bytes
+           : m.coded  ? rows * (cols / 256) * 400
            : m.scales ? rows * cols
                       : rows * cols * std::int64_t(sizeof(B));
 }

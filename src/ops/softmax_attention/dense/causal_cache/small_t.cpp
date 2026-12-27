@@ -208,7 +208,7 @@ std::int32_t causal_attention_split_capacity(std::int32_t q_heads, std::int32_t 
                                              CausalAttentionExecutionEnvelope envelope,
                                              std::int32_t batch_size) {
     return with_causal_geometry(q_heads, kv_heads, [&]<typename Geometry>() -> std::int32_t {
-        if (tokens < 1 || tokens > (Geometry::GroupSize == 6 ? 8 : 6) ||
+        if (tokens < 1 || tokens > Geometry::SmallTWidest ||
             envelope.min_visible_keys == 0 ||
             envelope.min_visible_keys > envelope.max_visible_keys) {
             throw std::invalid_argument("causal_softmax_attention split capacity: invalid profile");

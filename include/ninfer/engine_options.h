@@ -503,14 +503,17 @@ struct GraftSource {
     std::filesystem::path path;
 };
 
-// A LoRA adapter in llama.cpp's GGUF form (convert_lora_to_gguf.py, `adapter.type` lora). On
-// Qwen3.5-core models NInfer runs the adapters that remove one residual direction r: rank one at
-// every site, the same B = -r everywhere and A = r^T W, on the token embedding and on the outputs
-// of the layers that write the residual (attn_output, ssm_out, ffn_down), as abliteration tools
-// write them. Each site's output o becomes o - s * alpha * r (r^T o), which is what llama.cpp
-// computes for such an adapter. On Qwen4Exp artifacts NInfer runs output-head adapters instead:
-// `output.weight` only, whose scaled logits llama.cpp-style LoRA adds to the head's. A request
-// selects its scale s (PromptOptions::lora); `scale` is the default for requests that name none.
+// A GGUF adapter that removes residual directions. The ninfer.direction format stores a basis
+// and per-column strengths for Nano, Qwen4-35B-A3B, Inkling 2 Mini and DeepSeek-V4.1-Flash 1214.
+// The llama.cpp LoRA format on Qwen3.5-core uses one direction r, rank
+// one at every site, the same B = -r everywhere and A = r^T W, on the token embedding and on the
+// outputs of the layers that write the residual (attn_output, ssm_out, ffn_down), as abliteration
+// tools write them; each site's output o becomes o - s * alpha * r (r^T o), which is what
+// llama.cpp computes for such an adapter. On Mistral 5: up to four orthogonal rows of B a site,
+// which may differ by site, on each decoder layer's attn_output, ffn_down and ffn_down_shexp
+// (models/mistral5/lora.h). Muse Glimmer takes one direction per attn_output or ffn_down.
+// A request selects its scale s (PromptOptions::lora). `scale` is the
+// default for requests that name none.
 struct LoraAdapterSource {
     std::filesystem::path path;
     float scale = 1.0F;

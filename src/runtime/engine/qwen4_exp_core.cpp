@@ -1276,9 +1276,6 @@ struct Qwen4ExpCore::Request {
     // A chat prompt with thinking off runs without the loop adapter's LoopCD-Hidden
     // (PreparedPromptData::loop_cd_off); it resumes only from states computed so.
     bool loop_cd_off = false;
-    // The request's scale for each loaded output-head adapter (PreparedPromptData::lora_scales);
-    // zero for all without adapters. Set on the sequence when the request is admitted.
-    std::array<float, kMaximumLoraAdapters> lora_scales{};
     // Engine::submit_branches: the prompt is the branches' shared prefix, and once it is in, each
     // branch runs from the snapshot at its end and its first token is read. branch_fed counts the
     // current branch's tokens fed, branch_results the branches read; the first branch's token and
@@ -1552,7 +1549,8 @@ struct Qwen4ExpCore::Impl {
           reuse_prefixes(options.context_cache.enabled),
           stable_chunk(options.context_cache.stable_prefill ? i.executor->options().prefill_chunk
                                                             : 0),
-          drafts(i.executor->draft_tokens()), lookup_ngram(options.speculative.lookup_ngram),
+          backend(options.speculative.backend), drafts(i.executor->draft_tokens()),
+          lookup_ngram(options.speculative.lookup_ngram),
           ngram_copy_tokens(options.speculative.backend == SpeculativeBackend::Mtp
                                 ? options.speculative.ngram_draft_tokens
                                 : 0),

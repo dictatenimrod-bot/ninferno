@@ -47,7 +47,7 @@ void destroy_ev(cudaEvent_t& ev) noexcept {
 
 ExpertParallelExchange::ExpertParallelExchange(const DeviceContext& context,
                                                std::size_t input_bytes, std::size_t part_bytes,
-                                               bool force_staged, bool prefer_peer)
+                                               bool force_staged, bool graph_waits)
     : root_device_(context.size() > 0 ? context.rank(0).device : 0), input_bytes_(input_bytes),
       part_bytes_(part_bytes), graph_waits_(graph_waits) {
     if (context.size() < 2) {
@@ -59,8 +59,7 @@ ExpertParallelExchange::ExpertParallelExchange(const DeviceContext& context,
     }
     std::vector<int> devices(context.size());
     for (std::size_t r = 0; r < devices.size(); ++r) { devices[r] = context.rank(r).device; }
-    shared_ = force_staged ? devices.size() > 2
-                           : (share_expert_input(devices) && !prefer_peer);
+    shared_ = force_staged ? devices.size() > 2 : share_expert_input(devices);
     // Rank 0 writes every input and reads every part, so the staging buffers sit beside it.
     const GpuSocketScope beside_root(root_device_);
     peers_.resize(context.size());
@@ -68,19 +67,14 @@ ExpertParallelExchange::ExpertParallelExchange(const DeviceContext& context,
         Peer& peer  = peers_[r];
         peer.device = devices[r];
         if (!shared_ || (devices[r] == root_device_ && !force_staged)) {
-            peer.down = std::make_unique<StageLink>(
-                context, 0, r,
-                StageLinkOptions{.slot_bytes   = input_bytes,
-                                 .slots        = 2,
-                                 .force_staged = force_staged,
-                                 .peer         = prefer_peer});
+            peer.down = std::make_unique<StageLink>(context, 0, r,
+                                                    StageLinkOptions{.slot_bytes   = input_bytes,
+                                                                     .slots        = 2,
+                                                                     .force_staged = force_staged});
         }
         peer.up = std::make_unique<StageLink>(
             context, r, 0,
-            StageLinkOptions{.slot_bytes   = part_bytes,
-                             .slots        = 2,
-                             .force_staged = force_staged,
-                             .peer         = prefer_peer});
+            StageLinkOptions{.slot_bytes = part_bytes, .slots = 2, .force_staged = force_staged});
         {
             RankBinding bind(context, r);
             peer.input = DeviceBuffer(input_bytes);
@@ -255,24 +249,9 @@ std::vector<void*> ExpertParallelExchange::collect(cudaStream_t stream) {
     return out;
 }
 
-namespace {
-// The device memory a link's slots hold: pinned host slots cost no device bytes.
-std::size_t link_device_bytes(const StageLink& link) {
-    return link.transport() == LinkTransport::StagedHost ? 0 : link.slots() * link.slot_bytes();
-}
-} // namespace
-
 std::size_t ExpertParallelExchange::device_bytes(std::size_t rank) const {
-    if (rank == 0) {
-        std::size_t bytes = (peers_.size() - 1) * part_bytes_;
-        for (const Peer& peer : peers_) {
-            if (peer.up) { bytes += link_device_bytes(*peer.up); }
-        }
-        return bytes;
-    }
-    const Peer& peer = peers_.at(rank);
-    return input_bytes_ + part_bytes_ +
-           (peer.down ? link_device_bytes(*peer.down) : std::size_t(0));
+    if (rank == 0) { return (peers_.size() - 1) * part_bytes_; }
+    return input_bytes_ + part_bytes_;
 }
 
 } // namespace ninfer

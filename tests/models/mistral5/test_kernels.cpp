@@ -491,6 +491,35 @@ void routing(int routes) {
     }
 }
 
+// A hidden state that overflowed gives NaN scores. Its row still names distinct experts of the bank:
+// the finite scores in their order, then the lowest ids. The other rows route as without it.
+template <class G>
+void routing_nan(int routes) {
+    constexpr int rows = 4;
+    Array<float> logits(rows * experts), bias(experts), w(rows * routes);
+    Array<int> ids(rows * routes);
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    for (int i = 0; i < experts; ++i) {
+        const bool finite = i == 7 || i == 100 || i == 500;
+        logits[i] = logits[3 * experts + i] = float(i % 23 - 11) / 8;
+        logits[experts + i]                 = nan;
+        logits[2 * experts + i]             = finite ? float(i) / 500 : nan;
+    }
+    logits.upload();
+    bias.upload();
+    k::route<G>(logits.p(), bias.p(), ids.p(), w.p(), rows, routes, nullptr);
+    ids.load();
+    std::vector<int> partly{500, 100, 7};
+    for (int i = 0; int(partly.size()) < routes; ++i) {
+        if (i != 7) { partly.push_back(i); }
+    }
+    for (int j = 0; j < routes; ++j) {
+        expect(ids[routes + j] == j, "router index of a NaN row");
+        expect(ids[2 * routes + j] == partly[j], "router index of a partly NaN row");
+        expect(ids[3 * routes + j] == ids[j], "a NaN row changed another row's experts");
+    }
+}
+
 // One expert's [latent][width] rows of 17-byte blocks in column tiles, code by code from the
 // layout's description (docs/maintainer/storage-layouts.md): a tile's block has 64 scales, then a
 // column after the other, 32 bytes of which byte 4 g + i holds row 8 g + i in its low nibble and
@@ -532,7 +561,7 @@ void cpu_rows(Array<unsigned char>& up, Array<unsigned char>& down, Array<int>& 
         for (unsigned threads : {1U, 5U, 12U, 16U}) {
             if (threads > 5 && ids.host.size() != std::size_t(routes)) { continue; }
             CpuSpinPool pool(threads, false);
-            CpuExperts cpu(G::latent, G::width, routes, tiled, backend);
+            CpuExperts cpu(G::latent, G::width, routes, tiled, {}, backend);
             std::vector<B> out(rows.host.size());
             const auto done = cpu.compute({0, used, blobs, ids.host,
                                            reinterpret_cast<const std::byte*>(x.host.data()),
@@ -562,7 +591,7 @@ void single_expert_scales() {
     const std::int32_t ids[] = {0};
     std::vector<B> x(32, B(0.0F)), y(32);
     x[0] = B(0x1p-30F);
-    CpuExperts cpu(32, 32, 1, false, Backend::Avx2);
+    CpuExperts cpu(32, 32, 1, false, {}, Backend::Avx2);
     cpu.compute({0, ids, blobs, ids, reinterpret_cast<const std::byte*>(x.data()),
                  reinterpret_cast<std::byte*>(y.data()), nullptr});
     for (int r = 0; r < 32; ++r) {

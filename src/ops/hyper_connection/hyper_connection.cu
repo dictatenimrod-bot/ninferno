@@ -1565,7 +1565,8 @@ void gemm_bf16(cudaStream_t stream, int m, int n, int k, const __nv_bfloat16* a,
                const __nv_bfloat16* b, float* c, void* fp16 = nullptr) {
     if (fp16 != nullptr) { return detail::sm70::bf16_product(a, m, k, b, n, c, m, fp16, stream); }
     if (detail::bf16_lt::try_projection(b, a, c, n, m, k, m, CUDA_R_32F, stream)) { return; }
-    const detail::CublasCall blas(stream);
+    const cublasHandle_t handle = blas_handle();
+    check_blas(cublasSetStream(handle, stream), "set stream");
     const float one = 1.0f, zero = 0.0f;
     const cudaDataType_t dt = CUDA_R_16BF;
     check_blas(cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, m, n, k, &one, a, dt, k, b,
@@ -1931,7 +1932,10 @@ void read(const Tensor& stack, const Tensor* y, const Tensor* previous_inject,
 
     auto* normalized_p   = static_cast<float*>(normalized.data);
     const int chunks     = div_up(tokens, kColumnChunk);
-    if (tokens > kColumnChunk) {
+    // DecodeColumns must stay bit-identical to independent single-token Decode calls, so it
+    // never takes the wide path (its FP16/BF16 GEMMs round differently); it falls through to
+    // the column-grouped narrow launches below.
+    if (wide && !columns) {
         const bool coded_matrices = coded(weights.down) || coded(weights.up) ||
                                     (has_inject && coded(weights.inject));
         if (!coded_matrices) {

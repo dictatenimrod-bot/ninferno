@@ -1298,7 +1298,18 @@ void grouped_experts(const Layer& l, const void* const* table, int count, const 
             }
         }
         run.template operator()<false>();
-    };    if (table && ops::current_device_volta()) {
+    };
+    if (fast && ops::current_device_fp8_mma()) {
+        e4m3_experts<G>(l, table, count, r.bounds, r.sorted, r.active, r.active_count, slots, input,
+                        intermediate, products, n, routes, stream);
+        return;
+    }
+    if (fast && ops::current_device_tier() == ops::DeviceTier::Ampere) {
+        i8_experts<G>(l, table, count, r.bounds, r.sorted, r.active, r.active_count, slots, input,
+                      intermediate, products, n, routes, stream);
+        return;
+    }
+    if (table && ops::current_device_volta()) {
         auto* space = static_cast<std::byte*>(workspace) +
                       round256(ops::gguf::moe_routing_bytes(experts, pairs));
         volta_experts<G>(table, count, r, slots, input, intermediate, products, space, pairs, routes,

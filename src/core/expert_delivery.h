@@ -105,10 +105,23 @@ struct ExpertDeliveryOptions {
     // keep_free_bytes free after physical allocation rounding.
     std::optional<std::uint64_t> cache_bytes;
     std::uint64_t keep_free_bytes = 512ULL << 20;
-    // prime(): a profile expert placed in a slot that has no copy in host memory (the pinned block
-    // left it to this cache) keeps the slot: the tier never takes it as a victim.
+    // prime(): a profile expert placed in a slot that has no copy in host memory keeps the slot.
     bool lock_primed = false;
-    std::uint64_t staging_bytes = 128ULL << 20; // disk only, two pinned halves
+    // What else the owner placed on the device, for an error that finds it short: "12,288 MiB of
+    // weights, 9,216 MiB of attention caches for 393,216 positions".
+    std::string residents;
+    // Disk only: the pinned memory that reads of the artifact's files fill, in four parts: while one
+    // or two are read, the copies of the others run. In two halves, each read to its end before the
+    // next began, Mistral 5 Nano with disk experts, the file in the page cache and no drafts
+    // reached the first token of 4,096 and 64,000 tokens in 1.87-1.88 and 9.23-9.25 s with 16 MiB
+    // against 2.03-2.05 and 9.39-9.40 s with 128 MiB on an RTX 4090 (i9-13900KF), and in 0.97-1.03
+    // and 6.28-6.35 s against 1.33-1.77 and 6.66-6.70 s on an RTX 5090 (Ryzen 9 9950X3D); 8 and 32
+    // MiB were slower on the RTX 4090, 4 and 2 MiB on the RTX 5090, decode the same; an RTX 3090 (EPYC
+    // 7B12) took 2.46-2.49 and 18.94-18.97 s against 2.89-3.06 and 19.13-19.44 s (2.34-2.37 and
+    // 18.73-18.78 s with 8 MiB).
+    std::uint64_t staging_bytes = 16ULL << 20;
+    // Disk only: the two parts of the direct path's device window (core/expert_direct.h).
+    std::uint64_t direct_bytes = 128ULL << 20;
     // Disk only: a drive mirror and the direct path (core/expert_disk.h).
     ExpertDiskReads disk{};
     // Whole-layer device windows that hold the experts the cache does not. Two let the next layer

@@ -55,11 +55,12 @@ class ExpertParallelExchange {
 public:
     // `input_bytes` and `part_bytes`: the largest input and part of one call. `force_staged` takes
     // every rank for one on another card, so that a test runs the shared download on one card.
-    // `prefer_peer` crosses a pair of devices with peer access by a device-to-device copy instead
-    // of staging through pinned host memory; a pair without peer access stages either way.
+    // `graph_waits`: whether a graph that holds the calls also waits on the device for a host
+    // service while other branches of the pass stay open (Mistral 5 Nano's divided host and disk
+    // experts beside its weight read-ahead).
     ExpertParallelExchange(const DeviceContext& context, std::size_t input_bytes,
                            std::size_t part_bytes, bool force_staged = false,
-                           bool prefer_peer = false);
+                           bool graph_waits = false);
     ~ExpertParallelExchange();
 
     ExpertParallelExchange(const ExpertParallelExchange&)            = delete;

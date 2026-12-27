@@ -25,7 +25,7 @@ using detail::device_facts;
 // columns per warp (Volta takes 32), `cp_async` the configuration's multi-stage K/V ring. On Volta
 // the warps of a `wide` tile also exchange their maxima and weights (ninfer_split_channels).
 constexpr std::size_t tile_shared_bytes(const fattn_mma_config& config, int D, int ncols1,
-                                        int ncols2, bool turing_mma, bool cp_async, bool wide) {
+                                        int ncols2, bool turing_mma, bool cp_async, bool wide = false) {
     const int ncols         = ncols1 * ncols2;
     const int nstages       = cp_async && ncols2 >= 2 ? config.nstages_target : 0;
     const int cols_per_warp = std::min(ncols, turing_mma ? 16 : 32);
@@ -164,8 +164,8 @@ const Launch& launch_for() {
         const int nthreads  = config.nthreads;
         const int nbatch_fa = config.nbatch_fa;
         Launch& out = launches[device & 15];
-        out.kernel  = flash_attn_ext_f16<D, D, ncols1, ncols2, false, false, false, false>;
-        out.lse_kernel = flash_attn_ext_f16<D, D, ncols1, ncols2, false, false, false, true>;
+        out.kernel  = flash_attn_ext_f16<D, D, ncols1, ncols2, false, false, false, Wide, false>;
+        out.lse_kernel = flash_attn_ext_f16<D, D, ncols1, ncols2, false, false, false, Wide, true>;
         out.threads = nthreads;
         out.shared  = shared;
         out.nbatch_fa = nbatch_fa;
@@ -211,8 +211,8 @@ const DequantLaunch& launch_for_dequant() {
             config, D, ncols1, ncols2, turing_mma_available(cc), cp_async_available(cc));
         const int nthreads  = config.nthreads;
         DequantLaunch& out  = launches[device & 15];
-        out.kernel          = flash_attn_ext_f16_dequant<D, D, ncols1, ncols2, false, false, false, false>;
-        out.lse_kernel      = flash_attn_ext_f16_dequant<D, D, ncols1, ncols2, false, false, false, true>;
+        out.kernel          = flash_attn_ext_f16_dequant<D, D, ncols1, ncols2, false, false, false, false, false>;
+        out.lse_kernel      = flash_attn_ext_f16_dequant<D, D, ncols1, ncols2, false, false, false, false, true>;
         out.threads         = nthreads;
         out.shared          = shared;
         out.nbatch_fa       = config.nbatch_fa;
@@ -333,7 +333,11 @@ void run(const FlashAttentionArgs& a, void* workspace, std::size_t workspace_byt
     }
     // Query heads per key/value head come in groups of ncols2, one tile column each.
     const int z_gqa      = a.query_heads / (a.kv_heads * ncols2);
-    const Launch& launch = launch_for<D, Tier>();
+    // A long prefix with similar scores can saturate or overflow an FP16 numerator. Keep FP32
+    // across key tiles (the wide-tile kernel) for long prompts. The LSE export needs one whole
+    // tile per block, so it always uses the ordinary, non-wide launch.
+    const Launch& launch = (a.lse == nullptr && count > 4096)
+        ? launch_for<D, Tier, true>() : launch_for<D, Tier>();
     Grid g               = grid_for<D, Tier>(launch, a.tokens, a.kv_heads, z_gqa, a.slots);
     const int gqa        = a.query_heads / a.kv_heads;
     // An LSE export reads the tile's final (max, rowsum) from the first ncols entries of the
@@ -390,10 +394,10 @@ void run(const FlashAttentionArgs& a, void* workspace, std::size_t workspace_byt
         dq.pairs      = a.kv_rope_pairs;
         const fattn_dequant_kernel_t kernel = a.lse != nullptr ? dl.lse_kernel : dl.kernel;
         kernel<<<dim3(g.blocks, 1, 1), block, dl.shared, stream>>>(
-            NINFER_FATTN_COMMON_ARGS, dq);
+            NINFER_FATTN_COMMON_ARGS, dq, span);
     } else {
         const fattn_kernel_t kernel = a.lse != nullptr ? launch.lse_kernel : launch.kernel;
-        kernel<<<dim3(g.blocks, 1, 1), block, launch.shared, stream>>>(NINFER_FATTN_COMMON_ARGS);
+        kernel<<<dim3(g.blocks, 1, 1), block, launch.shared, stream>>>(NINFER_FATTN_COMMON_ARGS, span);
     }
 #undef NINFER_FATTN_COMMON_ARGS
     check(cudaGetLastError(), "flash attention launch");

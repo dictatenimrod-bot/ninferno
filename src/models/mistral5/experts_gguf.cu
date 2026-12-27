@@ -154,7 +154,8 @@ void gguf_experts(const Layer& l, const void* const* table, int count, const int
             n * routes < grouped_pairs ||
             (tokens <= kDecodeTokens && vector_call_pays(up, down, latent, width, pairs));
         const auto matrix = [&](gguf::GgmlType type, int rows, int k, bool first_product) {
-            return !vectors && gguf::moe_matrix_supported(type, rows, k, false, false) &&
+            return !vectors &&
+                   gguf::moe_matrix_supported(type, rows, k, false, false) &&
                    (type != gguf::GgmlType::IQ1_M ||
                     gguf::iq1m_moe_matrix_pays(first_product, pairs, experts));
         };

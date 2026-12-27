@@ -19,6 +19,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <stdexcept>
 
 namespace ninfer::ops::detail::sm70 {
 
@@ -174,6 +175,12 @@ template <class Routes>
 std::size_t capacity(Product product, QType format, std::int32_t max_rows, std::int32_t k,
                      std::int32_t min_tokens, std::int32_t max_tokens, LinearPolicy policy,
                      Routes&& routes) {
+    // The covered route's over_band() clamps an empty interval to nothing instead of
+    // reporting it, so validate here: a caller sizing workspace for min > max (or a
+    // non-positive min) must fail the same way the Op's own routes() does.
+    if (min_tokens <= 0 || max_tokens < min_tokens) {
+        throw std::invalid_argument("sm70 capacity: invalid token interval");
+    }
     if (!covered_format(format, k)) { return routes(min_tokens, max_tokens); }
     const std::size_t bytes = over_band(
         band(format, product), min_tokens, max_tokens,

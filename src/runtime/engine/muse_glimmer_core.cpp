@@ -56,8 +56,8 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& options, Devi
                                     "--prefill-stall-budget-ms applies to Qwen3.5-family models");
     }
     if (options.tensor_parallel ? device.size() < 2 : device.size() != 1) {
-        throw std::invalid_argument("Muse Glimmer runs on one GPU, or divides its dense layers "
-                                    "over several with --tensor-parallel");
+        throw std::invalid_argument("Muse Glimmer runs on one device, or divides its blocks over "
+                                    "several with --tensor-parallel");
     }
     const auto& hybrid = options.hybrid_experts;
     if (options.expert_residency != ExpertResidency::Device ||
@@ -134,11 +134,40 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& options, Devi
     }
     install_device_route_profile_for(options, device);
     StartupPhaseScope materialize(options.startup_observer, StartupPhase::TargetPlan);
-    mg::LoadOptions load{.artifact         = options.artifact_path,
-                         .vision           = options.enable_vision,
-                         .dflash2          = dflash2,
-                         .tensor_parallel  = options.tensor_parallel,
-                         .tensor_split     = options.tensor_split};
+    mg::LoadOptions load{.artifact       = options.artifact_path,
+                         .vision         = options.enable_vision,
+                         .vision_overlay = options.enable_vision &&
+                                           options.vision_residency == VisionResidency::Overlay,
+                         .dflash2        = dflash2,
+                         .host_embedding = options.embedding_residency == EmbeddingResidency::Host};
+    // Tensor parallelism: each device's KV heads and run of the MLP rows. Without --tensor-split
+    // each takes a share of its speed that fits beside what it holds (rank 0: the token table
+    // unless host memory holds it, the vision tower, and the head and the drafter where the ranks
+    // do not divide them).
+    if (options.tensor_parallel) {
+        const bool divided = mg::divides_head(device.size(), dflash2);
+        load.tensor_split = options.tensor_split;
+        if (load.tensor_split.empty()) {
+            load.tensor_split = models::default_expert_split(
+                reader,
+                [&](std::string_view name) {
+                    return (name.starts_with("text/") &&
+                            !(load.host_embedding && name == "text/token_embedding")) ||
+                           name.starts_with("ablation/") ||
+                           (dflash2 && name.starts_with("dflash2/")) ||
+                           (options.enable_vision && name.starts_with("vision/"));
+                },
+                [&](std::string_view name) {
+                    return name.starts_with("text/layers/") ||
+                           (divided &&
+                            (name == "text/output_head" || name.starts_with("dflash2/layers/")));
+                },
+                rank_free_bytes(device), rank_copy_bandwidth(device));
+        }
+        if (load.tensor_split.size() != device.size()) {
+            throw std::invalid_argument("--tensor-split: one share per device");
+        }
+    }
     auto model = mg::load_model(reader, load, device, &options.startup_observer);
     device.synchronize();
     materialize.complete();
@@ -311,6 +340,8 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& options, Devi
                           : "");
     if (model->ranks() > 1) {
         std::string shares;
+        const unsigned group =
+            model->config().num_attention_heads / model->config().num_key_value_heads;
         for (std::size_t r = 0; r < model->ranks(); ++r) {
             const mg::TensorShare& share = model->share(r);
             shares += (r == 0 ? "" : "; ") + std::string("GPU ") +
@@ -320,6 +351,12 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& options, Devi
                                        : std::string("none")) +
                       ", MLP rows " + std::to_string(share.mlp_begin) + "-" +
                       std::to_string(share.mlp_end - 1);
+            if (share.attends() && share.query_head_end - share.query_head_begin !=
+                                       (share.kv_head_end - share.kv_head_begin) * group) {
+                // A replicated rank: a slice of the KV head's query heads, not the whole group.
+                shares += ", Q heads " + std::to_string(share.query_head_begin) + "-" +
+                          std::to_string(share.query_head_end - 1);
+            }
             if (model->head_divided()) {
                 shares += ", head rows " + std::to_string(share.head_begin) + "-" +
                           std::to_string(share.head_end - 1);
@@ -330,6 +367,11 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& options, Devi
                            model->ranks(),
                            tensor_parallel_transport_name(options.tensor_parallel_transport),
                            shares.c_str());
+    }
+    if (const std::string exchange = instance->executor->exchange_description();
+        !exchange.empty()) {
+        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
+                           "Muse Glimmer: %s", exchange.c_str());
     }
     if (memory.vision_encode_bytes != 0 && memory.vision_window_bytes != 0) {
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
@@ -345,12 +387,37 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& options, Devi
                            "frame pairs up to %u; encode workspace %.0f MiB",
                            image_cells, frame_cells, double(memory.vision_encode_bytes) / 1048576.0);
     }
-    if (const std::string exchange = instance->executor->exchange_description();
-        !exchange.empty()) {
+    if (options.int4_w4a8) {
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
-                           "Muse Glimmer: %s", exchange.c_str());
+                           executor.int4_int8
+                               ? "Muse Glimmer: INT8 activations for the packed INT4 weights "
+                                 "(--int4-w4a8)"
+                               : "Muse Glimmer: --int4-w4a8 does not apply: the text blocks are not "
+                                 "packed INT4 in the tensor cores' order (fractional_q4_g256_mma)");
     }
-    if (lookup_drafts != 0) {
+    if (options.fast_prefill || options.prefill_cublas) {
+        const char* outcome =
+            instance->executor->int8_prompts() ? "wide prompt passes in int8 through cuBLAS"
+            : executor.fast_prefill_int8_cores
+                ? "prompt passes on the int8 tensor cores (--fast-prefill); --prefill-cublas is "
+                  "faster and costs more quality"
+            : !int8_room ? "--fast-prefill is off: its int8 matrices need more device memory than "
+                           "is free; lower --max-context or --max-concurrency"
+            : options.nvfp4_w4a16 ? "--fast-prefill does not apply beside --nvfp4-w4a16, which "
+                                    "keeps every activation BF16"
+            : gguf_text           ? "--fast-prefill does not apply to a GGUF's text blocks "
+                                    "(--gguf-shared-scales does)"
+            : mg::has_packed_int4_text(reader)
+                ? "--fast-prefill does not apply to packed INT4 text blocks (--int4-w4a8 does)"
+            : options.nvfp4_w4a8_int && ada
+                ? "--fast-prefill adds nothing to --nvfp4-w4a8-int here; --prefill-cublas does"
+                : "--fast-prefill does not apply: it takes NVFP4 text blocks on cards from Turing "
+                  "to Ada";
+        publish_diagnostic(options.diagnostic_observer,
+                           int8_room ? DiagnosticLevel::Info : DiagnosticLevel::Warning,
+                           "Muse Glimmer: %s", outcome);
+    }
+    if (lookups.copies != 0) {
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
                            "Muse Glimmer: context-lookup speculative decoding, %u-token match, up "
                            "to %u drafts a round for a copy and %u for a table's rows",

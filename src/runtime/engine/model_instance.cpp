@@ -1399,7 +1399,8 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
             return std::make_unique<models::qwen3_5::execution::NativeExpertRuntime>(
                 *instance->model, device, reserved, options.expert_cache_bytes, std::move(profile),
                 models::qwen3_5::execution::NativeExpertCpu{options.hybrid_experts.dma_share,
-                                                            options.hybrid_experts.cpu_threads},
+                                                            options.hybrid_experts.cpu_threads,
+                                                            options.hybrid_experts.lock_cache},
                 ExpertDiskReads{options.hybrid_experts.mirror, options.hybrid_experts.direct},
                 options.cuda_graph_mode == CudaGraphMode::On);
         };
@@ -1418,21 +1419,6 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
             resolution = resolve_capacity();
             experts    = deliver();
         }
-        // The routing profile given, else the one recorded on this family's release.
-        models::qwen3_5::execution::NativeExpertProfile profile;
-        const auto widths = models::qwen3_5::execution::NativeExpertRuntime::widths(*instance->model);
-        profile.counts = models::expert_profile(options.hybrid_experts.routing_profile,
-                                                instance->model->info().artifact_id, "qwen3.5-moe",
-                                                widths, instance->model->info().expert_counts);
-        profile.record   = options.hybrid_experts.record_profile;
-        profile.artifact = instance->model->info().artifact_id;
-        experts          = std::make_unique<models::qwen3_5::execution::NativeExpertRuntime>(
-            *instance->model, device, reserved, options.expert_cache_bytes, std::move(profile),
-            models::qwen3_5::execution::NativeExpertCpu{options.hybrid_experts.dma_share,
-                                                        options.hybrid_experts.cpu_threads,
-                                                        options.hybrid_experts.lock_cache},
-            ExpertDiskReads{options.hybrid_experts.mirror, options.hybrid_experts.direct},
-            options.cuda_graph_mode == CudaGraphMode::On);
         experts->set_route_bias(options.hybrid_experts.route_bias,
                                 options.hybrid_experts.route_bias_prompts);
         if (const std::string cpu = experts->cpu_description(); !cpu.empty()) {

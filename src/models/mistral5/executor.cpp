@@ -801,7 +801,8 @@ struct Core {
                           : std::vector<std::uint32_t>{options.expert_cpu_threads};
             if (dma_share < 1) {
                 const int most              = (kernels::grouped_pairs - 1) / routes;
-                cpu_experts                 = std::make_unique<CpuExperts>(latent, width, routes, model.tiled);
+                cpu_experts                 = std::make_unique<CpuExperts>(latent, width, routes,
+                                                           model.tiled, bank_formats());
                 transport.cpu.products      = cpu_experts.get();
                 transport.cpu.input_bytes   = CpuExperts::input_bytes(latent, most);
                 transport.cpu.product_bytes = CpuExperts::product_bytes(latent, most, routes);
@@ -1908,19 +1909,18 @@ struct Core {
                               void* workspace, int n, cudaStream_t on) {
         const auto table = from.tables(l.bank);
         if (narrow(n)) {
-            const auto stage = [&](const int* which) {
+            const auto stage = [&](const int* which, bool sparse = false) {
                 if (l.gguf()) {
                     kernels::gguf_experts<G>(l, table, count, which, x, intermediate, products,
                                              workspace, n, routes, on);
                 } else {
                     kernels::narrow_experts<G>(l, table, count, which, x, intermediate, products, n,
-                                               routes, on);
+                                               routes, on, sparse);
                 }
             };
             stage(c.cached_ids);
             from.await(on);
-            kernels::narrow_experts<G>(l, table, count, c.missing_ids, x, intermediate, products, n,
-                                       routes, on, true);
+            stage(c.missing_ids, true);
         } else {
             from.await(on);
             kernels::expert_products<G>(l, table, count, ids, x, intermediate, products, workspace,

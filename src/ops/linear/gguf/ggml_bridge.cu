@@ -1460,44 +1460,75 @@ int moe_padded_k(int k) { return (k + kMatrixStep - 1) / kMatrixStep * kMatrixSt
 bool moe_matrix_sm70() { return current_device_volta(); }
 
 // Volta's activation: an FP16 plane [pairs][k_padded], zero past k, then one FP32 factor per
-// column. Column c holds x column sorted[c] / column_group times 2^-e and factor 2^e, e the least
-// non-negative exponent that keeps the column's largest finite magnitude below 2^15 (zero for a
-// column with an infinity or NaN, which then propagates as it would in BF16).
+// column. Column c holds x column sorted[c] / column_group on ggml's q8_1 grid (each 32-value
+// block's largest magnitude over 127, as quantize_values in matrix_activation.cuh), times 2^-e,
+// with factor 2^e: e the least non-negative exponent that keeps the column's largest finite
+// magnitude below 2^15 (zero for a column with an infinity or NaN, which then propagates as it
+// would in BF16). The q8_1 grid is the activation every other matrix and vector path multiplies
+// by; storing the raw values instead moved a call's products past the tolerance of the products
+// over quantized inputs once the up product's activation amplified the difference.
 std::size_t moe_sm70_activation_bytes(int k_padded, int pairs) {
     return std::size_t(pairs) * k_padded * sizeof(__half) + std::size_t(pairs) * sizeof(float);
 }
 
 constexpr int kSm70ActivationThreads = 256;
+// 32-value blocks of one column whose largest magnitudes the kernel keeps in shared memory.
+constexpr int kSm70ActivationBlocks = 2048;
 
 // One column c of the plane from `load(i)`, values 2 i and 2 i + 1 of the column (i < k / 2).
 template <typename Load>
 __device__ __forceinline__ void moe_sm70_activation_column(Load load, int c, int k, int k_padded,
                                                            __half* __restrict__ plane,
                                                            float* __restrict__ factors) {
-    __shared__ float warp_max[kSm70ActivationThreads / 32];
-    float largest = 0.0f;
+    __shared__ float block_max[kSm70ActivationBlocks];
+    __shared__ float largest_shared;
+    const int blocks    = k / 32;
+    const bool quantize = blocks <= kSm70ActivationBlocks;
+    for (int b = int(threadIdx.x); quantize && b < blocks; b += kSm70ActivationThreads) {
+        block_max[b] = 0.0f;
+    }
+    if (threadIdx.x == 0) { largest_shared = 0.0f; }
+    __syncthreads();
     for (int i = int(threadIdx.x); i < k / 2; i += kSm70ActivationThreads) {
         const float2 v = load(i);
-        largest        = fmaxf(largest, fmaxf(fabsf(v.x), fabsf(v.y)));
-        if (!isfinite(v.x) || !isfinite(v.y)) { largest = INFINITY; }
+        float m        = fmaxf(fabsf(v.x), fabsf(v.y));
+        if (!isfinite(v.x) || !isfinite(v.y)) { m = INFINITY; }
+        // m is a magnitude, so its bit pattern orders as an int (sm_70 has no atomicMax(float*)).
+        if (quantize) {
+            atomicMax(reinterpret_cast<int*>(&block_max[i / 16]), __float_as_int(m));
+        } else {
+            atomicMax(reinterpret_cast<int*>(&largest_shared), __float_as_int(m));
+        }
     }
-#pragma unroll
-    for (int offset = 16; offset > 0; offset >>= 1) {
-        largest = fmaxf(largest, __shfl_xor_sync(0xFFFFFFFFu, largest, offset));
-    }
-    if ((threadIdx.x & 31) == 0) { warp_max[threadIdx.x / 32] = largest; }
     __syncthreads();
-    largest = warp_max[0];
-#pragma unroll
-    for (int w = 1; w < kSm70ActivationThreads / 32; ++w) { largest = fmaxf(largest, warp_max[w]); }
+    if (threadIdx.x == 0) {
+        float largest = largest_shared;
+        if (quantize) {
+            largest = 0.0f;
+            for (int b = 0; b < blocks; ++b) { largest = fmaxf(largest, block_max[b]); }
+        }
+        largest_shared = largest;
+    }
+    __syncthreads();
     // largest < 2^(ilogb + 1), so largest * 2^-(ilogb - 14) < 2^15.
-    const int e      = isfinite(largest) && largest >= 32768.0f ? ilogbf(largest) - 14 : 0;
+    const int e      = isfinite(largest_shared) && largest_shared >= 32768.0f
+                           ? ilogbf(largest_shared) - 14
+                           : 0;
     const float down = ldexpf(1.0f, -e);
     __half2* out     = reinterpret_cast<__half2*>(plane + std::int64_t(c) * k_padded);
     for (int i = int(threadIdx.x); i < k_padded / 2; i += kSm70ActivationThreads) {
         float2 v = make_float2(0.0f, 0.0f);
         if (2 * i < k) {
             v = load(i);
+            if (quantize) {
+                const float amax = block_max[i / 16];
+                if (isfinite(amax) && amax > 0.0f) {
+                    const float d_inv = 127.0f / amax;
+                    const float d     = 1.0f / d_inv;
+                    v.x               = roundf(v.x * d_inv) * d;
+                    v.y               = roundf(v.y * d_inv) * d;
+                }
+            }
         }
         out[i] = __floats2half2_rn(v.x * down, v.y * down);
     }

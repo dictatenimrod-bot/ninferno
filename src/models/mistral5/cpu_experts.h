@@ -19,8 +19,13 @@ namespace ninfer::models::mistral5 {
 class CpuExperts final : public ExpertCpuProducts {
 public:
     // The experts of a model whose latent rows have `latent` values and whose experts `width` rows,
-    // `routes` of them a token (kernels::route); `tiled`: their w2 is in column tiles.
-    CpuExperts(int latent, int width, int routes, bool tiled,
+    // `routes` of them a token (kernels::route); `tiled`: their w2 is in column tiles. `formats`:
+    // each bank's w1 and w2, or none where all are MXFP4.
+    struct Formats {
+        QType up = QType::GGUF_MXFP4, down = QType::GGUF_MXFP4;
+    };
+
+    CpuExperts(int latent, int width, int routes, bool tiled, std::vector<Formats> formats = {},
                ops::GgufCpuBackend backend = ops::GgufCpuBackend::Automatic);
 
     // The tokens' BF16 latents [tokens][latent], what a call passes to ExpertDelivery::begin.
@@ -57,7 +62,10 @@ private:
 
     int latent_, width_, routes_;
     ops::GgufCpuBackend backend_;
+    ops::GgufCpuBackend blocks_backend_;
     bool tiled_;
+    std::vector<Formats> formats_;
+    std::vector<Job> jobs_;
     std::vector<Group> groups_;
     std::vector<float> inputs_, middle_, rows_;
 };

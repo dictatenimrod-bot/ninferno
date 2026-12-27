@@ -45,6 +45,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace ninfer::models::dspine { struct ProposalTree; }
@@ -181,9 +182,21 @@ public:
     [[nodiscard]] std::span<const std::pair<std::uint32_t, double>>
     shared_round_seconds() const noexcept;
     [[nodiscard]] ExecutorMemory memory() const noexcept;
+    [[nodiscard]] ExecutorMemory rank_memory(std::size_t rank) const;
     // The tensor-parallel exchange's measured bands, one line (empty on one device).
     [[nodiscard]] std::string exchange_description() const;
-    void reset(std::uint32_t sequence);
+    // The sequence holds nothing; with the shared KV page pool its pages go back unless
+    // `keep_pages`.
+    void reset(std::uint32_t sequence, bool keep_pages = false);
+    // The shared KV page pool (ExecutorOptions::kv_page_budget_bytes, runtime/engine/kv_page_pool.h).
+    // Admission runs on the engine thread and grants a request its positions before any work on its
+    // sequence; reserve_pages() is false when the pool lacks the pages.
+    [[nodiscard]] bool paged_kv() const noexcept;
+    [[nodiscard]] std::uint32_t kv_pool_pages() const noexcept;
+    [[nodiscard]] std::uint32_t pages_for(std::uint32_t sequence, std::uint32_t tokens) const;
+    [[nodiscard]] std::uint32_t held_pages(std::uint32_t sequence) const;
+    [[nodiscard]] bool reserve_pages(std::uint32_t sequence, std::uint32_t tokens);
+    void trim_pages(std::uint32_t sequence, std::uint32_t tokens);
     // The sequence's prompt media: its items and their patches, encoded as its prompt chunks reach
     // their placeholder tokens (items wholly before the sequence's position are in its state).
     void set_media(std::uint32_t sequence, const qwen3_5::PreparedPromptData& prompt);
