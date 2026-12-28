@@ -7,6 +7,9 @@
 //    only the final FP16 store and the FP32 accumulation order move).
 //  - nvfp4 prefill SwiGLU: the same GEMM over a stacked [gate | up] matrix with the fused
 //    silu(gate) * up epilogue, versus silu of two CPU dot products; inv_sh comes back all ones.
+//  - plain GEMM + SwiGLU epilogue (the NINFER_MUSE_VOLTA_PLAIN_MLP route): the stacked GEMM's
+//    FP16 [gate; up] product through prefill_glue.h's element-wise epilogue into BF16, versus
+//    the fused kernel's own FP16 output at the same shape.
 //  - prepack roundtrip: the QPN-K64 planes dequantized back to FP16 weights, versus the direct
 //    CPU decode of the native codes and scales -- exact at the test's shapes.
 //  - fused QK-norm + NeoX RoPE + FP16 KV append at the model's real head shape (32 query heads
@@ -21,6 +24,7 @@
 #include "core/device_buffer.h"
 #include "models/muse_glimmer/volta/norms_rope.h"
 #include "models/muse_glimmer/volta/nvfp4_prefill.h"
+#include "models/muse_glimmer/volta/prefill_glue.h"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -270,6 +274,59 @@ void prepack_swiglu_case(std::mt19937& rng) {
     }
 }
 
+// ---- plain GEMM + element-wise SwiGLU epilogue versus the fused kernel ----------------------------------------
+
+// The NINFER_MUSE_VOLTA_PLAIN_MLP route: the stacked GEMM writes its FP16 [gate; up] product,
+// prefill_glue.h's epilogue runs the SwiGLU in FP32 over those FP16 rows and stores BF16. The
+// fused kernel instead applies the epilogue to the GEMM's FP32 accumulators, so the two agree
+// only up to the plain route's FP16 rounding of gate and up: loose tolerances (rel 2e-2, abs
+// 0.1) cover it, while a layout or arithmetic mistake would not.
+void plain_gemm_swiglu_case(std::mt19937& rng) {
+    constexpr int inter = 128, k = 512, n = 2 * inter;
+    std::vector<std::uint8_t> codes, scales;
+    fill_native_nvfp4(rng, n, k, codes, scales);
+    std::normal_distribution<float> normal(0.0f, 1.0f);
+    auto d_codes = upload(codes), d_scales = upload(scales);
+    DeviceBuffer d_pack(std::size_t(n) * k / 2), d_pack_s(std::size_t(n) * k / 16);
+    vt::volta_nvfp4_prepack(d_codes.p, d_scales.p, d_pack.p, d_pack_s.p, n, k, nullptr);
+    const vt::VoltaNvfp4Matrix gate_up{.codes = static_cast<const std::uint8_t*>(d_pack.p),
+                                       .scales = static_cast<const std::uint8_t*>(d_pack_s.p),
+                                       .inv_weight_divisor = kInvDiv,
+                                       .n                  = n,
+                                       .k                  = k,
+                                       .prepacked          = true};
+    for (const int m : {64, 17}) {
+        std::vector<half> x(std::size_t(m) * k);
+        for (auto& v : x) { v = __float2half(normal(rng)); }
+        auto d_x = upload(x);
+        DeviceBuffer d_fused(std::size_t(m) * inter * 2), d_inv_sh(std::size_t(m) * 4);
+        vt::volta_nvfp4_prefill_swiglu(ptr<half>(d_x), gate_up, ptr<half>(d_fused),
+                                       ptr<float>(d_inv_sh), m, nullptr);
+        DeviceBuffer d_gu(std::size_t(m) * n * 2), d_mid(std::size_t(m) * inter * 2);
+        vt::volta_nvfp4_prefill_gemm(ptr<half>(d_x), gate_up, ptr<half>(d_gu), m, nullptr);
+        vt::volta_prefill_swiglu_f16(ptr<half>(d_gu), ptr<__nv_bfloat16>(d_mid), std::int64_t(m),
+                                     inter, nullptr);
+        check(cudaDeviceSynchronize(), "plain gemm + swiglu epilogue");
+        const auto fused = download<half>(d_fused, std::size_t(m) * inter);
+        const auto plain = download<__nv_bfloat16>(d_mid, std::size_t(m) * inter);
+        bool        ok = true;
+        double      worst_rel = 0, worst_abs = 0;
+        for (int i = 0; i < m; ++i) {
+            for (int c = 0; c < inter; ++c) {
+                const double f = double(__half2float(fused[std::size_t(i) * inter + c]));
+                const double p = double(__bfloat162float(plain[std::size_t(i) * inter + c]));
+                const double e = std::fabs(p - f);
+                ok &= e <= 2e-2 * (std::fabs(f) + 1e-3) && e <= 0.1;
+                worst_abs = std::max(worst_abs, e);
+                worst_rel = std::max(worst_rel, e / (std::fabs(f) + 1e-3));
+            }
+        }
+        report(ok, "plain gemm + swiglu epilogue vs fused swiglu M=" + std::to_string(m) +
+                       " inter=" + std::to_string(inter) + " K=" + std::to_string(k) +
+                       ": max rel " + num(worst_rel) + ", max abs " + num(worst_abs));
+    }
+}
+
 // ---- prepack roundtrip -------------------------------------------------------------------------------------
 
 void prepack_roundtrip_case(std::mt19937& rng) {
@@ -420,6 +477,7 @@ int main() {
         decoder_sanity_case();
         prepack_gemm_case(rng);
         prepack_swiglu_case(rng);
+        plain_gemm_swiglu_case(rng);
         prepack_roundtrip_case(rng);
         qknorm_rope_case(rng);
     } catch (const std::exception& error) {

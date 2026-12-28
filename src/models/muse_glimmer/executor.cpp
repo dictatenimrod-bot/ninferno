@@ -363,6 +363,11 @@ struct Executor::Impl {
     bool volta_prefill_       = false;
     bool volta_tier_checked_  = false;
     bool volta_tier_ok_       = false;
+    // NINFER_MUSE_VOLTA_PLAIN_MLP (default off): the mlp_middle volta branch runs the plain
+    // QPN-K64 GEMM into the stacked [gate; up] FP16 product plus the element-wise SwiGLU
+    // epilogue (volta/prefill_glue.h) instead of the fused kernel -- measured faster at the
+    // model's shape (6.23 vs 5.44 ms at M=1024, N=19968, K=8192).
+    bool volta_plain_mlp_     = false;
     std::size_t volta_plane_cache_budget = 0;  // resolved on first volta_matrix call
     std::size_t volta_plane_cache_bytes  = 0;
     struct VoltaPlaneEntry {
@@ -510,6 +515,9 @@ struct Executor::Impl {
         }
         if (const char* text = std::getenv("NINFER_MUSE_VOLTA_PREFILL")) {
             volta_prefill_ = text[0] != '0' && text[0] != '\0';
+        }
+        if (const char* text = std::getenv("NINFER_MUSE_VOLTA_PLAIN_MLP")) {
+            volta_plain_mlp_ = text[0] != '0' && text[0] != '\0';
         }
         if (const char* text = std::getenv("NINFER_MUSE_TIMING")) {
             timing_enabled_ = text[0] != '0' && text[0] != '\0';
@@ -1870,7 +1878,7 @@ struct Executor::Impl {
                 if (reported.insert(w.qdata).second) {
                     fprintf(stderr,
                             "[volta-dbg] reject qdata=%p qtype=%d layout=%d n=%d k=%d "
-                            "divisors=%p divisor_rows=%zu input_cols=%p output_rows=%p "
+                            "divisors=%p divisor_rows=%d input_cols=%p output_rows=%p "
                             "divisor=%g\n",
                             w.qdata, int(w.qtype), int(w.layout), w.n, w.k, w.weight_divisors,
                             w.weight_divisor_rows, w.input_columns, w.output_rows,
@@ -2185,6 +2193,22 @@ struct Executor::Impl {
                     volta_stage(volta_x_f16, std::size_t(t) * hidden * sizeof(half)));
                 timing_begin();
                 volta::volta_prefill_bf16_to_fp16(mlp_x, x_f16, std::int64_t(t) * hidden, stream);
+                if (volta_plain_mlp_) {
+                    // NINFER_MUSE_VOLTA_PLAIN_MLP: the plain GEMM into the stacked [gate; up]
+                    // FP16 product (gate rows first, up rows next), then the element-wise
+                    // SwiGLU epilogue (volta/prefill_glue.h) writing `mid`'s BF16 rows
+                    // directly -- no FP32 plane, no inv_sh. The fused path below stays the
+                    // default; the GEMM segment keeps the fused branch's "mlp_gemm_only" mark
+                    // so the two routes compare, the tail carries "volta_mlp_plain".
+                    half* gu = static_cast<half*>(
+                        volta_stage(volta_out_f16, std::size_t(t) * 2 * width * sizeof(half)));
+                    timing_begin();
+                    volta::volta_nvfp4_prefill_gemm(x_f16, *mat, gu, t, stream);
+                    timing_mark("mlp_gemm_only");
+                    volta::volta_prefill_swiglu_f16(gu, mid, std::int64_t(t), width, stream);
+                    timing_mark("volta_mlp_plain");
+                    return;
+                }
                 half* h_out = static_cast<half*>(
                     volta_stage(volta_out_f16, std::size_t(t) * width * sizeof(half)));
                 float* inv_sh = static_cast<float*>(
