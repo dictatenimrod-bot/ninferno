@@ -362,6 +362,14 @@ struct Executor::Impl {
     std::string lens_layers_;
     std::vector<char> lens_selected_;
     void* lens_host_ = nullptr; // pinned [vocab] BF16 for the logit lens
+    // NINFER_GEMMA4_STEER=<file>:<layers>:<alpha> (default off): after each block's
+    // block_tail, add alpha * dir (FP32 [hidden] binary file) to the residual h on rank 0.
+    // Skipped during CUDA graph capture (a baked-in direction would leak into graphs).
+    std::string steer_path_;
+    std::string steer_layers_;
+    float steer_alpha_ = 0.0f;
+    std::vector<char> steer_selected_;
+    DeviceBuffer steer_dir_;
     // Block-by-block prompt spans (forward_span): with host or disk experts, every chunk of a span
     // passes a block before any passes the next, so the block's missing experts cross the bus once
     // for the span instead of once a chunk. span_capacity: the most tokens the staging takes for
@@ -499,6 +507,19 @@ struct Executor::Impl {
         }
         if (const char* v = std::getenv("NINFER_GEMMA4_LOGIT_LENS")) {
             if (*v != '\0') { lens_layers_ = v; }
+        }
+        if (const char* v = std::getenv("NINFER_GEMMA4_STEER")) {
+            const std::string spec(v);
+            const auto alpha_colon = spec.rfind(':');
+            const auto layer_colon =
+                alpha_colon == std::string::npos ? std::string::npos
+                                                 : spec.rfind(':', alpha_colon - 1);
+            if (alpha_colon != std::string::npos && layer_colon != std::string::npos &&
+                layer_colon > 0 && alpha_colon > layer_colon + 1) {
+                steer_path_   = spec.substr(0, layer_colon);
+                steer_layers_ = spec.substr(layer_colon + 1, alpha_colon - layer_colon - 1);
+                steer_alpha_  = std::strtof(spec.substr(alpha_colon + 1).c_str(), nullptr);
+            }
         }
         query_heads = int(config.num_attention_heads);
         vocab       = int(config.vocab_size);
@@ -2243,6 +2264,63 @@ struct Executor::Impl {
         std::cerr << '\n';
     }
 
+    // Steering: add alpha * dir to block `layer`'s residual h (FP32 [T][H]) after block_tail.
+    // Lazily loads the direction file on first use; any bad input disables steering with a
+    // warning. No-op when unset, alpha == 0, off rank 0, or during CUDA graph capture.
+    void steer_apply(std::size_t layer, float* h, int t) {
+        if (steer_path_.empty() || steer_alpha_ == 0.0f || active_rank_ != 0 || t <= 0) {
+            return;
+        }
+        cudaStreamCaptureStatus capture;
+        if (cudaStreamIsCapturing(stream, &capture) == cudaSuccess &&
+            capture == cudaStreamCaptureStatusActive) {
+            return;
+        }
+        if (steer_selected_.empty()) {
+            steer_selected_.assign(layers.size(), 0);
+            if (steer_layers_ == "all") {
+                std::fill(steer_selected_.begin(), steer_selected_.end(), 1);
+            } else {
+                std::size_t at = 0;
+                while (at <= steer_layers_.size()) {
+                    const auto comma = steer_layers_.find(',', at);
+                    const auto tok   = steer_layers_.substr(
+                        at, comma == std::string::npos ? std::string::npos : comma - at);
+                    if (!tok.empty()) {
+                        const auto idx = std::size_t(std::strtoul(tok.c_str(), nullptr, 10));
+                        if (idx < steer_selected_.size()) { steer_selected_[idx] = 1; }
+                    }
+                    if (comma == std::string::npos) { break; }
+                    at = comma + 1;
+                }
+            }
+        }
+        if (layer >= steer_selected_.size() || !steer_selected_[layer]) { return; }
+        if (steer_dir_.p == nullptr) {
+            std::ifstream in(steer_path_, std::ios::binary);
+            if (!in) {
+                std::cerr << "gemma4 steer: cannot open " << steer_path_ << ", disabled\n";
+                steer_path_.clear();
+                return;
+            }
+            std::vector<float> host(std::size_t{hidden});
+            in.read(reinterpret_cast<char*>(host.data()), std::streamsize(host.size() * 4));
+            if (!in || in.gcount() != std::streamsize(host.size() * 4)) {
+                std::cerr << "gemma4 steer: " << steer_path_ << " is not hidden=" << hidden
+                          << " FP32, disabled\n";
+                steer_path_.clear();
+                return;
+            }
+            steer_dir_ = DeviceBuffer(std::size_t(hidden) * 4);
+            CUDA_CHECK(cudaMemcpyAsync(static_cast<float*>(steer_dir_.p), host.data(),
+                                       std::size_t(hidden) * 4, cudaMemcpyHostToDevice, stream));
+            std::cerr << "gemma4 steer: loaded " << steer_path_ << " alpha=" << steer_alpha_
+                      << " layers=" << steer_layers_ << '\n';
+        }
+        kernels::steer_add(h, static_cast<const float*>(steer_dir_.p), hidden, t, steer_alpha_,
+                           stream);
+    }
+
     void draft(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> anchors,
                std::uint32_t k, std::span<std::int32_t> drafts, std::span<float> confidence,
                std::span<const ops::SamplingConfig> samplers = {}) {
@@ -3809,6 +3887,7 @@ struct Executor::Impl {
                        ? nullptr
                        : static_cast<__nv_bfloat16*>(x.data),
                    q8 ? &xq : nullptr);
+        steer_apply(li, h, t);
         if (!kv_only && !branching && !several) {
             dump_hidden(li, h, t, pieces.front().first);
             logit_lens(li, h, t, pieces.front().first);
@@ -5045,6 +5124,7 @@ struct Executor::Impl {
             guess_scale           = guess_next ? layers[li + 1].router_scale : nullptr;
             block_tail(p, h, b, o, last ? final_norm : layers[li + 1].input_norm, next,
                        q8 ? &xq : nullptr);
+            steer_apply(li, h, b);
             guess_scale = nullptr;
             if (guess_next) {
                 guess(layers[li + 1]);

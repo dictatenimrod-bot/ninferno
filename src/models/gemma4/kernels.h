@@ -30,6 +30,11 @@ void scale(float* x, std::int64_t n, float s, cudaStream_t stream);
 // dst[i] = src[i], as a kernel so it can be captured in a graph (cudaMemcpyPeerAsync cannot).
 void copy_floats(const float* src, float* dst, std::int64_t n, cudaStream_t stream);
 
+// h[t][i] += alpha * dir[i] for every row t of the FP32 residual [T][hidden]; hidden must be a
+// multiple of 4. Steering: an additive direction on the residual stream, applied after a block.
+void steer_add(float* h, const float* dir, int hidden, int tokens, float alpha,
+               cudaStream_t stream);
+
 // out[t][i] = bf16(x[t][i] * rsqrt(mean_i x[t]^2 + eps) * w[i]); w null: no gamma. With q, the
 // same rows also (or, with out null, only) in q8_1 form.
 void rms_norm(const float* x, const float* w, int hidden, int tokens, float eps,

@@ -156,6 +156,21 @@ __global__ void copy_floats_kernel(const float* __restrict__ src, float* __restr
     if (i < n) { dst[i] = src[i]; }
 }
 
+// h[t][i] += alpha * dir[i], one float4 per thread; q runs row-major over [T][hidden/4].
+__global__ void steer_add_kernel(float* __restrict__ h, const float* __restrict__ dir,
+                                 std::int64_t quads, int hidden_quads, float alpha) {
+    ninfer::pdl::arch_enter_glue();
+    const std::int64_t q = std::int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (q < quads) {
+        const float4 d = reinterpret_cast<const float4*>(dir)[q % hidden_quads];
+        float4* v      = reinterpret_cast<float4*>(h) + q;
+        v->x += alpha * d.x;
+        v->y += alpha * d.y;
+        v->z += alpha * d.z;
+        v->w += alpha * d.w;
+    }
+}
+
 // The block of a row kernel (rms_norm, attn_residual, ffn_combine): row_threads() launches up to
 // 1,024 threads, as row_quads() takes rows of up to 2,048 float4s, two a thread. The bound keeps
 // each kernel's registers within that block in every build; without it CUDA 13.4's sm_120a
@@ -1508,6 +1523,18 @@ void copy_floats(const float* src, float* dst, std::int64_t n, cudaStream_t stre
     if (n <= 0) { return; }
     ninfer::pdl::launch_arch(blocks_for(n, 256), 256, 0, stream, copy_floats_kernel, src, dst, n);
     check_launch("copy floats");
+}
+
+void steer_add(float* h, const float* dir, int hidden, int tokens, float alpha,
+               cudaStream_t stream) {
+    if (h == nullptr || dir == nullptr || hidden <= 0 || hidden % 4 != 0 || tokens <= 0 ||
+        alpha == 0.0f) {
+        return;
+    }
+    const std::int64_t quads = std::int64_t(tokens) * (hidden / 4);
+    ninfer::pdl::launch_arch(blocks_for(quads, 256), 256, 0, stream, steer_add_kernel, h, dir,
+                             quads, hidden / 4, alpha);
+    check_launch("steer add");
 }
 
 // A row kernel's float4s per thread: one up to width 4096, two up to 8192.
