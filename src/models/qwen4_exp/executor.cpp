@@ -87,6 +87,8 @@
 #include <bit>
 #include <cstdio>
 #include <cstdlib>
+#include <iostream>
+#include <mutex>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -1600,6 +1602,15 @@ struct Executor::Impl {
     // tokens, leaves its state in, a layer's as soon as that part has run it; branch_origin points
     // to it, and the branches start from it.
     SequenceSnapshot* branch_capture = nullptr;
+    // Cross-stream exchange (NINFER_QWEN4_XCHANGE): two host slots holding the last
+    // completed-stack column of a single-token decode pass, one per sequence-slot parity.
+    // A pass writes its own slot and mixes the other slot's vector into its stack column, so
+    // concurrent sequences exchange residual state without sharing a pass or any text.
+    std::array<std::vector<float>, 2> xchange_slots_{};
+    std::array<std::uint32_t, 2> xchange_writer_{std::uint32_t(-1), std::uint32_t(-1)};
+    std::array<bool, 2> xchange_ready_{};
+    std::mutex xchange_mutex_;
+    std::atomic<std::uint64_t> xchange_hits_{0};
     // The MTP chain on the head rank: token ids, positions (sequence indices) and 1-D RoPE
     // positions of a pass's cells (a draft step's at step * sequences), and for a catch-up over a
     // media prompt's images or video their three-axis RoPE positions ([3, cells]) and the cells
@@ -9499,6 +9510,15 @@ struct Executor::Impl {
                 pending = false;
                 capture_tap(rank, rank.stack, i);
             }
+            // Cross-stream exchange (NINFER_QWEN4_XCHANGE): publish/mix stack columns
+            // at the configured layer, single-token parts only.
+            if (const auto [x_layer, x_alpha] = xchange_setting(); x_layer >= 0 &&
+                std::int32_t(i) == x_layer) {
+                (void)x_alpha;
+                if (pending) { ops::hyper_connection_write(stack, moe_out, inject, rank.stream); }
+                pending = false;
+                xchange_apply(parts, rank, h, hc, std::int32_t(i));
+            }
         }
         if (pending) { ops::hyper_connection_write(stack, moe_out, inject, rank.stream); }
         for (std::size_t lane = 0; lane < rank.ahead.size(); ++lane) {
@@ -9997,6 +10017,24 @@ struct Executor::Impl {
                 pending = false;
                 on(0, [&](RankState& rank) { capture_tap(rank, rank.stack, i); });
             }
+            // Cross-stream exchange (NINFER_QWEN4_XCHANGE): publish/mix on every rank
+            // identically, keeping the replicated stacks in sync.
+            if (const auto [x_layer, x_alpha] = xchange_setting(); x_layer >= 0 &&
+                std::int32_t(i) == x_layer) {
+                (void)x_alpha;
+                for (std::size_t r = 0; r < n && pending; ++r) {
+                    on(r, [&](RankState& rank) {
+                        Tensor stack  = stack_of(rank);
+                        Tensor inject = inject_of(rank);
+                        ops::hyper_connection_write(stack, Tensor(rank.y, DType::FP32, {h, t}),
+                                                    inject, rank.stream);
+                    });
+                }
+                pending = false;
+                for (std::size_t r = 0; r < n; ++r) {
+                    on(r, [&](RankState& rank) { xchange_apply(parts, rank, h, hc, std::int32_t(i)); });
+                }
+            }
         }
         for (std::size_t r = 0; r < n && pending; ++r) {
             on(r, [&](RankState& rank) {
@@ -10412,6 +10450,9 @@ struct Executor::Impl {
     // first run, else they are captured, or updated, for the parts' sequences (PassGraphs).
     bool bind_segments(PassGraphs& shape, std::span<const Segment> plan,
                        std::span<const Part> parts, std::int32_t t) {
+        // Cross-stream exchange hooks run on the host inside run_segment; captured graphs
+        // would replay without them, so every pass stays eager while it is enabled.
+        if (xchange_setting().first >= 0) { return false; }
         if (shape.eager || (shape.graphs.empty() && shape.runs++ == 0)) { return false; }
         if (bound_batch(shape, parts)) { return true; }
         shape.segment_plan = plan;
@@ -10474,6 +10515,86 @@ struct Executor::Impl {
             return static_cast<std::size_t>(parsed);
         }();
         return setting;
+    }
+
+    // NINFER_QWEN4_XCHANGE=layer:alpha mixes the completed stack columns of a two-sequence
+    // decode pass at that layer index (both columns move toward each other by alpha). Unset
+    // or malformed leaves every pass untouched. Phase 0 of cross-stream exchange: the two
+    // sequences in one batch share weights and the same pass, never text.
+    [[nodiscard]] static std::pair<std::int32_t, float> xchange_setting() {
+        static const std::pair<std::int32_t, float> setting = [] {
+            const char* value = std::getenv("NINFER_QWEN4_XCHANGE");
+            if (value == nullptr) { return std::pair<std::int32_t, float>{-1, 0.0F}; }
+            char* end = nullptr;
+            const long layer = std::strtol(value, &end, 10);
+            if (end == value || *end != ':' || layer < 0 || layer > 100000) {
+                return std::pair<std::int32_t, float>{-1, 0.0F};
+            }
+            const char* alpha_begin = end + 1;
+            const float alpha       = std::strtof(alpha_begin, &end);
+            if (end == alpha_begin || *end != '\0' || alpha < 0.0F || alpha > 2.0F) {
+                return std::pair<std::int32_t, float>{-1, 0.0F};
+            }
+            return std::pair<std::int32_t, float>{std::int32_t(layer), alpha};
+        }();
+        return setting;
+    }
+
+    // Cross-stream exchange for one completed layer: for every single-token part, publish its
+    // stack column to its slot and mix the peer slot's column toward it by alpha. No-op unless
+    // NINFER_QWEN4_XCHANGE names this layer. Called after the layer's hyper_connection_write, on
+    // the rank owning the stack.
+    void xchange_apply(std::span<const Part> parts, RankState& rank, std::int32_t h,
+                       std::int32_t hc, std::int32_t layer_index) {
+        const auto [x_layer, x_alpha] = xchange_setting();
+        if (x_layer < 0 || layer_index != x_layer) { return; }
+        const std::size_t elements = std::size_t(h) * std::size_t(hc);
+        for (const Part& part : parts) {
+            if (part.count != 1) { continue; }
+            const std::size_t slot = part.sequence->slot % 2;
+            float* col = static_cast<float*>(rank.stack) +
+                         std::size_t(part.column) * elements;
+            std::vector<float> peer;
+            bool have_peer = false;
+            {
+                std::lock_guard<std::mutex> lock(xchange_mutex_);
+                const std::size_t other = slot ^ 1;
+                if (xchange_ready_[other] && xchange_writer_[other] != part.sequence->slot) {
+                    peer      = xchange_slots_[other];
+                    have_peer = true;
+                }
+            }
+            std::vector<float> own(elements);
+            CUDA_CHECK(cudaMemcpyAsync(own.data(), col, elements * sizeof(float),
+                                       cudaMemcpyDeviceToHost, rank.stream));
+            CUDA_CHECK(cudaStreamSynchronize(rank.stream));
+            {
+                std::lock_guard<std::mutex> lock(xchange_mutex_);
+                if (xchange_slots_[slot].size() != elements) {
+                    xchange_slots_[slot].resize(elements);
+                }
+                std::copy(own.begin(), own.end(), xchange_slots_[slot].begin());
+                xchange_writer_[slot] = part.sequence->slot;
+                xchange_ready_[slot]  = true;
+            }
+            if (x_alpha > 1.5F) { // destructive control: zero the column outright
+                std::vector<float> zeros(elements, 0.0F);
+                CUDA_CHECK(cudaMemcpyAsync(col, zeros.data(), elements * sizeof(float),
+                                           cudaMemcpyHostToDevice, rank.stream));
+                ++xchange_hits_;
+                continue;
+            }
+            if (!have_peer) { continue; }
+            std::vector<float> mixed(elements);
+            for (std::size_t e = 0; e < elements; ++e) {
+                mixed[e] = own[e] + x_alpha * (peer[e] - own[e]);
+            }
+            CUDA_CHECK(cudaMemcpyAsync(col, mixed.data(), elements * sizeof(float),
+                                       cudaMemcpyHostToDevice, rank.stream));
+            if (++xchange_hits_ % 25 == 0) {
+                std::cerr << "qwen4_exp xchange: hits=" << xchange_hits_.load() << '\n';
+            }
+        }
     }
 
     // NINFER_QWEN4_PIPE_OVERLAP_DEBUG=1 prints one line per launch and a pass total to stderr.
