@@ -282,8 +282,16 @@ OperationalRecord render_request_done(const RequestLogContext& context,
     }
     out << " | prompt "
         << product::format_pretty_count(
-               static_cast<std::uint64_t>(std::max(outcome.prompt_tokens, 0)))
-        << " | output "
+               static_cast<std::uint64_t>(std::max(outcome.prompt_tokens, 0)));
+    // The prefill rate below is computed over the uncached tail only; say so, or a
+    // 99% cache hit reads as if the whole prompt ran at that rate.
+    if (metrics.prefix_cache_hit_tokens > 0) {
+        out << " | new "
+            << product::format_pretty_count(
+                   static_cast<std::uint64_t>(std::max<int64_t>(0, static_cast<int64_t>(
+                                                       std::llround(computed_prefill_tokens)))));
+    }
+    out << " | output "
         << product::format_pretty_count(
                static_cast<std::uint64_t>(std::max(outcome.completion_tokens, 0)));
     const double cache_ratio = outcome.prompt_tokens > 0
@@ -305,6 +313,7 @@ OperationalRecord render_request_done(const RequestLogContext& context,
         out << " | prefill "
             << product::format_pretty_rate(computed_prefill_tokens / metrics.prefill_seconds,
                                            "tok");
+        if (metrics.prefix_cache_hit_tokens > 0) { out << " (new only)"; }
     }
     if (metrics.decode_seconds > 0.0) {
         out << " | decode "
