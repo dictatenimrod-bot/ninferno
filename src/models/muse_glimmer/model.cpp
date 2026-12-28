@@ -746,6 +746,7 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     auto model = std::unique_ptr<Model>(new Model(std::move(config), std::move(weights),
                                                   std::move(bound), std::move(resources),
                                                   std::move(info), std::move(backing)));
+    model->artifact_path_   = options.artifact;
     model->vision_config_   = std::move(vision_config);
     model->vision_          = std::move(vision);
     model->vision_overlay_  = model->vision_.has_value() && options.vision_overlay;

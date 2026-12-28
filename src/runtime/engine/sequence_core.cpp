@@ -1807,11 +1807,13 @@ struct SequenceCore<Instance>::Impl {
         if (r.branches && r.prefilled + n == prompt_n && n < executor.options().prefill_chunk) {
             next_branches(r, executor.options().prefill_chunk - n, branch_tokens, lengths);
         }
+        executor.begin_prompt_fill(prompt_n, r.prefilled);
         if (r.scores_prompt) {
             // Every token of a scored prompt's step leaves its logits; the last one's at the
             // prompt's end draw the first token as an ordinary prompt's single column does.
             executor.forward(r.slot, chunk, n, 0);
             NINFER_CUDA_STAGE("prefill");
+            executor.clear_ridge_fill();
             score_prompt(r, n);
             end_prefill(request, n, n - 1, n);
             return;
@@ -1825,6 +1827,7 @@ struct SequenceCore<Instance>::Impl {
         } else {
             executor.forward_prompt_branches(r.slot, chunk, branch_tokens, lengths);
         }
+        executor.clear_ridge_fill();
         end_prefill(request, n, 0, 1, lengths);
     }
 

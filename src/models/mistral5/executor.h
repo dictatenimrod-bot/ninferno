@@ -119,6 +119,9 @@ public:
     void warm_up();
     cudaStream_t head_stream() const;
     void check_experts() const;
+    // Ridge fill is Muse Glimmer only.
+    void begin_prompt_fill(std::uint32_t, std::uint32_t) {}
+    void clear_ridge_fill() {}
     ExpertDeliveryStats expert_stats() const;
     ExpertRouteCounts expert_totals() const;
     std::string expert_cpu_description() const; // ExpertDelivery::cpu_description

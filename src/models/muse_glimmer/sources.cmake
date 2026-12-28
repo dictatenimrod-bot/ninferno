@@ -21,4 +21,5 @@ target_sources(ninfer_model_runtime PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/volta/osf_mlp_volta.cu"
   "${CMAKE_CURRENT_LIST_DIR}/volta/prefill_glue.cu"
   "${CMAKE_CURRENT_LIST_DIR}/volta/ridge_fill.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/volta/ridge_maps.cu"
 )

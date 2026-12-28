@@ -23,7 +23,9 @@
 #include "models/muse_glimmer/vision_kernels.h"
 #include "models/muse_glimmer/volta/nvfp4_lm_head.h"
 #include "models/muse_glimmer/volta/nvfp4_prefill.h"
+#include "models/muse_glimmer/volta/dflash2.h"
 #include "models/muse_glimmer/volta/prefill_glue.h"
+#include "models/muse_glimmer/volta/ridge_maps.h"
 #include "models/sealed_sequences.h"
 #include "ninfer/ops/batch_rows.h"
 #include "ninfer/ops/candidate_selector.h"
@@ -53,6 +55,8 @@
 #include <numeric>
 #include <optional>
 #include <stdexcept>
+#include <fstream>
+#include <sstream>
 #include <string>
 #include <deque>
 #include <list>
@@ -369,6 +373,30 @@ struct Executor::Impl {
     // fused kernel -- measured faster at the model's shape (6.23 vs 5.44 ms at M=1024,
     // N=19968, K=8192) and +2.3-2.7% prefill end to end.
     bool volta_plain_mlp_     = false;
+    // Ridge fill (NINFER_MUSE_RIDGE, default off): prompt chunks ending at or before
+    // fill_until_ run layers 0..ridge_split_-1 exactly and predict the K/V of the rest
+    // from the split layer's hidden state (volta/ridge_maps.h). fill_until_ is set per
+    // prompt by score(); 0 disables the fill for the current prompt.
+    bool ridge_enabled_       = false;
+    int ridge_split_          = 0;
+    int ridge_tail_           = 2304;
+    int ridge_min_new_        = 8192;
+    int fill_until_           = 0;
+    volta::RidgeMaps ridge_maps_;
+    cublasHandle_t ridge_blas_ = nullptr;
+    // Ridge capture (NINFER_MUSE_RIDGE_CAPTURE=<prefix>, _SPLITS=40): Gram sums for
+    // fitting maps, accumulated during score() prompts and dumped as
+    // <prefix>.rank<rank> after each score(). Each rank accumulates only its own
+    // KV heads' xty/ys; merge_rank_captures.py assembles the global file
+    // fit_maps.py reads. xtx/xs are identical on every rank (replicated hidden
+    // state); the dump keeps them from rank 0 only.
+    bool ridge_capturing_ = false;
+    std::string ridge_capture_prefix_;
+    std::vector<int> ridge_cap_splits_;
+    int ridge_cap_pairs_ = 0;
+    std::int64_t ridge_cap_rows_ = 0;
+    DeviceBuffer ridge_cap_x, ridge_cap_y, ridge_cap_y2, ridge_cap_ones, ridge_cap_xtx,
+        ridge_cap_xs, ridge_cap_xty, ridge_cap_ys;
     // Startup warm_up only loads kernels; its prompt forward must not pack prepacks into
     // the pool ahead of the CUDA graph captures, whose allocations then find the device
     // out of memory on a large-context launch (measured: ctx 500k, conc 1, free 2.68 GiB
@@ -600,6 +628,92 @@ struct Executor::Impl {
         window        = int(config.sliding_window);
         width         = int(share.mlp_end - share.mlp_begin);
         qkvg_rows     = 2 * (query_heads + kv_heads) * head_dim;
+        {
+            // Ridge fill: NINFER_MUSE_RIDGE=1 loads <artifact>.ridge beside the model,
+            // any other non-empty value is a map path. Maps predict K/V for layers
+            // >= split from the split layer's hidden state, so a long prompt's early
+            // chunks skip those layers (see ridge_fill_layers).
+            const char* ridge_env = std::getenv("NINFER_MUSE_RIDGE");
+            std::string ridge_file = ridge_env != nullptr ? ridge_env : "";
+            if (ridge_file == "1") {
+                ridge_file = std::filesystem::path(m.artifact_path())
+                                 .replace_extension(".ridge")
+                                 .string();
+            }
+            const auto num_env = [](const char* name, long fallback) {
+                if (const char* text = std::getenv(name)) {
+                    char* end = nullptr;
+                    const long v = std::strtol(text, &end, 10);
+                    if (end != text) { return v; }
+                }
+                return fallback;
+            };
+            if (!ridge_file.empty() && ridge_file != "0" && kv_heads > 0 && !fmm_prefill_) {
+                const int split = int(num_env("NINFER_MUSE_RIDGE_SPLIT", 0));
+                ridge_tail_     = std::max(window + 128, int(num_env("NINFER_MUSE_RIDGE_TAIL", 2304)));
+                ridge_min_new_  = int(num_env("NINFER_MUSE_RIDGE_MIN_NEW", 8192));
+                std::string error;
+                if (volta::load_ridge_maps(ridge_file, split, hidden,
+                                           2 * int(config.num_key_value_heads) * head_dim,
+                                           int(config.num_hidden_layers), head_dim,
+                                           int(share.kv_head_begin), kv_heads, ridge_maps_, error)) {
+                    ridge_split_   = ridge_maps_.split;
+                    ridge_enabled_ = true;
+                    fprintf(stderr, "[muse] ridge fill: prompts with >= %d uncached tokens run "
+                                    "layers 0-%d only, except their last %d tokens (%s)\n",
+                            ridge_min_new_, ridge_split_ - 1, ridge_tail_, ridge_file.c_str());
+                } else {
+                    fprintf(stderr, "[muse] ridge fill off: %s\n", error.c_str());
+                }
+            }
+        }
+        {
+            // Ridge capture for fitting maps (offline calibration only).
+            if (const char* cap = std::getenv("NINFER_MUSE_RIDGE_CAPTURE")) {
+                if (cap[0] != '\0' && kv_heads > 0) {
+                    ridge_capture_prefix_ = cap;
+                    std::string splits_text = "40";
+                    if (const char* s = std::getenv("NINFER_MUSE_RIDGE_SPLITS")) {
+                        if (s[0] != '\0') { splits_text = s; }
+                    }
+                    std::stringstream ss(splits_text);
+                    for (std::string tok; std::getline(ss, tok, ','); ) {
+                        char* end = nullptr;
+                        const long v = std::strtol(tok.c_str(), &end, 10);
+                        if (end != tok.c_str() && v > 0 && v < int(config.num_hidden_layers)) {
+                            ridge_cap_splits_.push_back(int(v));
+                        }
+                    }
+                    if (!ridge_cap_splits_.empty()) {
+                        for (const int s : ridge_cap_splits_) {
+                            ridge_cap_pairs_ += int(config.num_hidden_layers) - s;
+                        }
+                        const std::size_t chunk = std::size_t(options.prefill_chunk);
+                        const std::size_t ns = ridge_cap_splits_.size();
+                        const std::size_t rank_kout = std::size_t(2 * kv_heads * head_dim);
+                        ridge_cap_x = DeviceBuffer(ns * chunk * hidden * sizeof(float));
+                        ridge_cap_y = DeviceBuffer(chunk * rank_kout * sizeof(float));
+                        ridge_cap_y2 = DeviceBuffer(chunk * rank_kout * sizeof(float));
+                        ridge_cap_ones = DeviceBuffer(chunk * sizeof(float));
+                        ridge_cap_xtx = DeviceBuffer(ns * hidden * hidden * sizeof(float));
+                        ridge_cap_xs = DeviceBuffer(ns * hidden * sizeof(float));
+                        ridge_cap_xty =
+                            DeviceBuffer(std::size_t(ridge_cap_pairs_) * hidden * rank_kout * sizeof(float));
+                        ridge_cap_ys = DeviceBuffer(std::size_t(config.num_hidden_layers) * 2 * rank_kout * sizeof(float));
+                        std::vector<float> ones(chunk, 1.0F);
+                        CUDA_CHECK(cudaMemcpy(ridge_cap_ones.p, ones.data(),
+                                              ones.size() * sizeof(float), cudaMemcpyHostToDevice));
+                        CUDA_CHECK(cudaMemset(ridge_cap_xtx.p, 0, ridge_cap_xtx.bytes));
+                        CUDA_CHECK(cudaMemset(ridge_cap_xs.p, 0, ridge_cap_xs.bytes));
+                        CUDA_CHECK(cudaMemset(ridge_cap_xty.p, 0, ridge_cap_xty.bytes));
+                        CUDA_CHECK(cudaMemset(ridge_cap_ys.p, 0, ridge_cap_ys.bytes));
+                        ridge_capturing_ = true;
+                        fprintf(stderr, "[muse] ridge capture: prefix %s, splits %s, rank %zu\n",
+                                cap, splits_text.c_str(), std::size_t(rank));
+                    }
+                }
+            }
+        }
         // A team divides the pool's budget as it divides the KV heads, so its pages hold the
         // positions one device's would.
         page_budget = options.kv_page_budget_bytes / config.num_key_value_heads * std::uint64_t(kv_heads);
@@ -2664,12 +2778,21 @@ struct Executor::Impl {
                const LogitRows& take) {
         static const LogitRows none = [](std::size_t, const Tensor&) {};
         const ScoreRows rows{.take = root() ? &take : &none, .first = first_row};
+        // Ridge fill: only a long stretch of uncached prompt tokens, and only up to
+        // 64 tokens before the tail that runs every layer.
+        const int cached = int(positions[sequence]);
+        const int end    = cached + int(tokens.size());
+        fill_until_      = 0;
+        if (ridge_enabled_ && end - cached >= std::max(ridge_min_new_, ridge_tail_ + 1024)) {
+            fill_until_ = (end - ridge_tail_) / 64 * 64;
+        }
         for (std::size_t at = 0; at < tokens.size(); at += options.prefill_chunk) {
             const auto part = tokens.subspan(
                 at, std::min<std::size_t>(options.prefill_chunk, tokens.size() - at));
             const ScoreRows own = rows.from(at);
             forward(sequence, part, 0, {}, 0, 0, own.before(part.size()) ? &own : nullptr);
         }
+        fill_until_ = 0;
     }
 
     // The first `rows` logit rows.
@@ -3145,6 +3268,7 @@ struct Executor::Impl {
             }
         }
         loop_mark("piece_loop");
+        ridge_capture_qkvg(int(li), qkvg, t);
         if (!attends) { return false; }
         if (!runs_attend && !fmm_gated) { gate_rows(0, t); }
         const int tap = spine ? spine_tap_after[li] : -1;
@@ -3251,6 +3375,231 @@ struct Executor::Impl {
                                     stream);
         }
         return true;
+    }
+
+    void ridge_capture_ensure_blas() {
+        if (ridge_blas_ == nullptr) {
+            if (cublasCreate(&ridge_blas_) != CUBLAS_STATUS_SUCCESS) {
+                throw std::runtime_error("muse_glimmer ridge capture: cublasCreate");
+            }
+            cublasSetStream(ridge_blas_, stream);
+        }
+    }
+
+    // Accumulates xtx/xs for the split layer that is li (a no-op elsewhere).
+    void ridge_capture_input(int li, const __nv_bfloat16* x, int t) {
+        if (!ridge_capturing_) { return; }
+        int si = -1;
+        for (std::size_t i = 0; i < ridge_cap_splits_.size(); ++i) {
+            if (ridge_cap_splits_[i] == li) { si = int(i); break; }
+        }
+        if (si < 0) { return; }
+        ridge_capture_ensure_blas();
+        const std::size_t chunk = std::size_t(options.prefill_chunk);
+        auto* X = static_cast<float*>(ridge_cap_x.p) + std::size_t(si) * chunk * hidden;
+        volta::dflash2_convert_bf16_to_fp32(x, X, std::size_t(t) * hidden, stream);
+        const float one = 1.0F;
+        auto* xtx = static_cast<float*>(ridge_cap_xtx.p) + std::size_t(si) * hidden * hidden;
+        if (cublasSsyrk(ridge_blas_, CUBLAS_FILL_MODE_LOWER, CUBLAS_OP_N, hidden, t, &one, X,
+                        hidden, &one, xtx, hidden) != CUBLAS_STATUS_SUCCESS) {
+            throw std::runtime_error("muse_glimmer ridge capture: Ssyrk");
+        }
+        auto* xs = static_cast<float*>(ridge_cap_xs.p) + std::size_t(si) * hidden;
+        if (cublasSgemv(ridge_blas_, CUBLAS_OP_N, hidden, t, &one, X, hidden,
+                        static_cast<float*>(ridge_cap_ones.p), 1, &one, xs, 1) !=
+            CUBLAS_STATUS_SUCCESS) {
+            throw std::runtime_error("muse_glimmer ridge capture: Sgemv xs");
+        }
+    }
+
+    // Accumulates ys and xty for layer li from its qkvg (rank-local K/V only).
+    void ridge_capture_qkvg(int li, const float* qkvg, int t) {
+        if (!ridge_capturing_ || li < ridge_cap_splits_.front()) { return; }
+        ridge_capture_ensure_blas();
+        const std::size_t rank_kout = std::size_t(2 * kv_heads * head_dim);
+        auto* Y = static_cast<float*>(ridge_cap_y.p);
+        volta::ridge_extract_kv(qkvg, t, query_heads, kv_heads, head_dim, qkvg_rows, Y, stream);
+        const float one = 1.0F, zero = 0.0F;
+        auto* ys = static_cast<float*>(ridge_cap_ys.p) +
+                   std::size_t(li) * 2 * rank_kout;
+        if (cublasSgemv(ridge_blas_, CUBLAS_OP_N, int(rank_kout), t, &one, Y, int(rank_kout),
+                        static_cast<float*>(ridge_cap_ones.p), 1, &one, ys, 1) !=
+            CUBLAS_STATUS_SUCCESS) {
+            throw std::runtime_error("muse_glimmer ridge capture: Sgemv ys");
+        }
+        auto* Y2 = static_cast<float*>(ridge_cap_y2.p);
+        if (cublasSdgmm(ridge_blas_, CUBLAS_SIDE_LEFT, int(std::size_t(t) * rank_kout), 1, Y,
+                        int(std::size_t(t) * rank_kout), Y, 1, Y2,
+                        int(std::size_t(t) * rank_kout)) != CUBLAS_STATUS_SUCCESS) {
+            throw std::runtime_error("muse_glimmer ridge capture: Sdgmm");
+        }
+        if (cublasSgemv(ridge_blas_, CUBLAS_OP_N, int(rank_kout), t, &one, Y2, int(rank_kout),
+                        static_cast<float*>(ridge_cap_ones.p), 1, &one, ys + rank_kout, 1) !=
+            CUBLAS_STATUS_SUCCESS) {
+            throw std::runtime_error("muse_glimmer ridge capture: Sgemv ys2");
+        }
+        const std::size_t chunk = std::size_t(options.prefill_chunk);
+        for (std::size_t si = 0; si < ridge_cap_splits_.size(); ++si) {
+            if (li < ridge_cap_splits_[si]) { continue; }
+            int pair = 0;
+            for (std::size_t j = 0; j < si; ++j) {
+                pair += int(config.num_hidden_layers) - ridge_cap_splits_[j];
+            }
+            pair += li - ridge_cap_splits_[si];
+            auto* X = static_cast<float*>(ridge_cap_x.p) + si * chunk * hidden;
+            auto* xty = static_cast<float*>(ridge_cap_xty.p) +
+                        std::size_t(pair) * hidden * rank_kout;
+            if (cublasSgemm(ridge_blas_, CUBLAS_OP_N, CUBLAS_OP_T, hidden, int(rank_kout), t,
+                            &one, X, hidden, Y, int(rank_kout), &one, xty, hidden) !=
+                CUBLAS_STATUS_SUCCESS) {
+                throw std::runtime_error("muse_glimmer ridge capture: Sgemm xty");
+            }
+        }
+    }
+
+    // Writes the accumulated sums in upstream capture_dump layout (rank-local
+    // xty/ys); merge_rank_captures.py assembles the global file.
+    void ridge_capture_dump() {
+        if (!ridge_capturing_) { return; }
+        CUDA_CHECK(cudaDeviceSynchronize());
+        const std::string path = ridge_capture_prefix_ + ".rank" + std::to_string(rank);
+        std::ofstream f(path, std::ios::binary);
+        if (!f) { throw std::runtime_error("muse_glimmer ridge capture: cannot write " + path); }
+        const std::int64_t hdr[2] = {ridge_cap_rows_, std::int64_t(ridge_cap_splits_.size())};
+        f.write(reinterpret_cast<const char*>(hdr), sizeof(hdr));
+        for (const int s : ridge_cap_splits_) {
+            const std::int64_t v = s;
+            f.write(reinterpret_cast<const char*>(&v), sizeof(v));
+        }
+        const auto dump = [&](const DeviceBuffer& b) {
+            std::vector<char> tmp(16u << 20);
+            for (std::size_t o = 0; o < b.bytes; o += tmp.size()) {
+                const std::size_t n = std::min(tmp.size(), b.bytes - o);
+                CUDA_CHECK(cudaMemcpy(tmp.data(), static_cast<char*>(b.p) + o, n,
+                                      cudaMemcpyDeviceToHost));
+                f.write(tmp.data(), std::streamsize(n));
+            }
+        };
+        dump(ridge_cap_xtx);
+        dump(ridge_cap_xs);
+        dump(ridge_cap_xty);
+        dump(ridge_cap_ys);
+        if (!f) { throw std::runtime_error("muse_glimmer ridge capture: write failed " + path); }
+        fprintf(stderr, "[muse] ridge capture dumped %s (rows %lld)\n", path.c_str(),
+                static_cast<long long>(ridge_cap_rows_));
+    }
+
+    // Ridge fill for one KV-only chunk at the split layer: for every layer from
+    // ridge_split_ on, predict its K/V from x (the split layer's normed hidden
+    // state) with the fitted maps and write them through the same qkv_post /
+    // store_rows / ring writeback run_block uses, so RoPE, K-norm and KV
+    // quantization are the exact ones. The chunk's own attention and MLP are
+    // skipped: these tokens only ever feed later tokens' attention. Each rank
+    // predicts only its own KV heads from the replicated hidden state.
+    void ridge_fill_layers(const PassPiece& pc, int t, const std::int32_t* d_pos,
+                           const __nv_bfloat16* x) {
+        if (ridge_blas_ == nullptr) {
+            if (cublasCreate(&ridge_blas_) != CUBLAS_STATUS_SUCCESS) {
+                throw std::runtime_error("muse_glimmer ridge: cublasCreate");
+            }
+            cublasSetStream(ridge_blas_, stream);
+        }
+        const int first        = int(pc.first);
+        const int rank_kout    = ridge_maps_.rank_kout();
+        const std::int64_t stage_stride = std::int64_t(prefill_ring) * head_dim;
+        auto scope             = workspace->scope();
+        auto* x_f16            = static_cast<__half*>(
+            workspace->alloc_bytes(std::size_t(t) * hidden * sizeof(__half)).data);
+        auto* pred             = static_cast<float*>(
+            workspace->alloc_bytes(std::size_t(t) * rank_kout * sizeof(float)).data);
+        auto* qkvg             = static_cast<float*>(
+            workspace->alloc_bytes(std::size_t(t) * qkvg_rows * sizeof(float)).data);
+        auto* q_scratch        = static_cast<float*>(
+            workspace->alloc_bytes(std::size_t(t) * query_heads * head_dim * sizeof(float)).data);
+        volta::volta_prefill_bf16_to_fp16(x, x_f16, std::int64_t(t) * hidden, stream);
+        const float one = 1.0F, zero = 0.0F;
+        for (std::size_t li = std::size_t(ridge_split_); li < layers.size(); ++li) {
+            const LayerPlan& p = layers[li];
+            if (kv_heads == 0) { continue; }
+            const int l = int(li);
+            // moe_route's operand order: OP_T on the row-major [rank_kout][hidden]
+            // map, OP_N on the row-major [t][hidden] hidden state; the FP32 product
+            // lands in row-major [t][rank_kout] (ldc = rank_kout).
+            if (cublasGemmEx(ridge_blas_, CUBLAS_OP_T, CUBLAS_OP_N, rank_kout, t, hidden,
+                             &one, ridge_maps_.w_layer(l), CUDA_R_16F, hidden, x_f16, CUDA_R_16F,
+                             hidden, &zero, pred, CUDA_R_32F, rank_kout, CUBLAS_COMPUTE_32F,
+                             CUBLAS_GEMM_DEFAULT_TENSOR_OP) != CUBLAS_STATUS_SUCCESS) {
+                throw std::runtime_error("muse_glimmer ridge: GEMM");
+            }
+            CUDA_CHECK(cudaMemsetAsync(qkvg, 0, std::size_t(t) * qkvg_rows * sizeof(float), stream));
+            volta::ridge_scatter_kv_f32(pred, ridge_maps_.sb_layer(l),
+                                        ridge_maps_.sb_layer(l) + rank_kout, t, query_heads,
+                                        kv_heads, head_dim, qkvg, qkvg_rows, stream);
+            const bool quantized = p.full && kv.quantized();
+            const std::int64_t seq_offset =
+                quantized ? 0 : std::int64_t(pc.sequence) * p.seq_stride;
+            kernels::QkvArgs qa;
+            qa.qkvg        = qkvg;
+            qa.tokens      = t;
+            qa.query_heads = query_heads;
+            qa.kv_heads    = kv_heads;
+            qa.eps         = eps;
+            qa.q_scale     = q_scale;
+            qa.positions   = d_pos + pc.row;
+            qa.inv_freq    = p.full ? nullptr : static_cast<const float*>(inv_freq.p);
+            qa.q_out       = q_scratch;
+            qa.sequence    = 0;
+            if (!p.full) {
+                kernels::RingCopyArgs keep;
+                keep.kv_heads       = kv_heads;
+                keep.head_dim       = head_dim;
+                keep.src_k          = static_cast<const __half*>(p.k.p) + seq_offset;
+                keep.src_v          = static_cast<const __half*>(p.v.p) + seq_offset;
+                keep.dst_k          = static_cast<__half*>(staging_k.p);
+                keep.dst_v          = static_cast<__half*>(staging_v.p);
+                keep.src_head_stride = p.head_stride;
+                keep.dst_head_stride = stage_stride;
+                keep.src_ring       = p.ring;
+                keep.dst_ring       = prefill_ring;
+                keep.begin          = std::max(0, first - window);
+                keep.end            = first;
+                kernels::ring_copy(keep, stream);
+                qa.k_cache     = static_cast<__half*>(staging_k.p);
+                qa.v_cache     = static_cast<__half*>(staging_v.p);
+                qa.seq_stride  = 0;
+                qa.head_stride = stage_stride;
+                qa.ring        = prefill_ring;
+            } else {
+                qa.k_cache     = quantized ? static_cast<__half*>(full_stage_k.p)
+                                           : static_cast<__half*>(p.k.p) + seq_offset;
+                qa.v_cache     = quantized ? static_cast<__half*>(full_stage_v.p)
+                                           : static_cast<__half*>(p.v.p) + seq_offset;
+                qa.seq_stride  = 0;
+                qa.head_stride = p.head_stride;
+            }
+            kernels::qkv_post(qa, stream);
+            if (p.full && quantized) {
+                store_rows(p, static_cast<const __half*>(qa.k_cache),
+                           static_cast<const __half*>(qa.v_cache), p.head_stride, first, t,
+                           first, int(pc.sequence), nullptr, nullptr);
+            }
+            if (!p.full) {
+                kernels::RingCopyArgs back;
+                back.kv_heads       = kv_heads;
+                back.head_dim       = head_dim;
+                back.src_k          = static_cast<const __half*>(staging_k.p);
+                back.src_v          = static_cast<const __half*>(staging_v.p);
+                back.dst_k          = static_cast<__half*>(p.k.p) + seq_offset;
+                back.dst_v          = static_cast<__half*>(p.v.p) + seq_offset;
+                back.src_head_stride = stage_stride;
+                back.dst_head_stride = p.head_stride;
+                back.src_ring       = prefill_ring;
+                back.dst_ring       = p.ring;
+                back.begin          = std::max(0, first + t - window);
+                back.end            = first + t;
+                kernels::ring_copy(back, stream);
+            }
+        }
     }
 
     void pass(std::vector<PassPiece>& pieces, std::span<const std::int32_t> tokens,
@@ -3388,6 +3737,16 @@ struct Executor::Impl {
         }
         bool finished = true;
         for (std::size_t li = 0; li < layers.size(); ++li) {
+            // Ridge fill: a KV-only single-piece chunk fully inside the fill region
+            // stops at the split layer; ridge_fill_layers predicts the K/V of the
+            // remaining layers from x (the split layer's normed hidden state).
+            if (ridge_enabled_ && pieces.size() == 1 && branches.empty() && kv_only &&
+                !last_tap && int(li) == ridge_split_ &&
+                int(pieces.front().first) + pieces.front().t <= fill_until_) {
+                ridge_fill_layers(pieces.front(), t, d_pos, x);
+                break;
+            }
+            ridge_capture_input(int(li), x, t);
             if (!run_block(li, pieces, t, h, x, mlp_x, final_f32, mask_ring, mask_full, windows,
                            widest, d_pos, kv_only, last_tap, branches, shared, tap_first,
                            tap_rows)) {
@@ -3456,6 +3815,10 @@ struct Executor::Impl {
         for (const PassPiece& pc : pieces) {
             positions[pc.sequence]  = pc.first + std::uint32_t(pc.t);
             ring_floor[pc.sequence] = pc.first + std::uint32_t(pc.t);
+        }
+        if (ridge_capturing_) {
+            for (const PassPiece& pc : pieces) { ridge_cap_rows_ += pc.t; }
+            ridge_capture_dump();
         }
     }
 
@@ -4591,6 +4954,23 @@ void Executor::forward_prompt_branches(std::uint32_t sequence,
 
 void Executor::forward_pieces(std::span<const PromptPiece> pieces) {
     each_rank([&](Impl& impl) { impl.forward_pieces(pieces); }, true);
+}
+
+void Executor::begin_prompt_fill(std::uint32_t prompt_len, std::uint32_t cached) {
+    each_rank(
+        [&](Impl& impl) {
+            impl.fill_until_ = 0;
+            if (impl.ridge_enabled_ &&
+                prompt_len - cached >= std::max<std::uint32_t>(std::uint32_t(impl.ridge_min_new_),
+                                                               std::uint32_t(impl.ridge_tail_ + 1024))) {
+                impl.fill_until_ = int((prompt_len - std::uint32_t(impl.ridge_tail_)) / 64 * 64);
+            }
+        },
+        true);
+}
+
+void Executor::clear_ridge_fill() {
+    each_rank([&](Impl& impl) { impl.fill_until_ = 0; }, true);
 }
 
 void Executor::decode(std::span<const std::uint32_t> sequences,

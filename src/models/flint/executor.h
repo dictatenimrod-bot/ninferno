@@ -174,6 +174,9 @@ public:
     void warm_up();
     // Check after a stream completion and before output publication.
     void check_experts() const;
+    // Ridge fill is Muse Glimmer only.
+    void begin_prompt_fill(std::uint32_t, std::uint32_t) {}
+    void clear_ridge_fill() {}
     [[nodiscard]] ExpertDeliveryStats expert_stats() const;
     // Every route the decode and verification calls took through each expert layer's experts
     // since warm-up, the form a recorded routing profile takes.

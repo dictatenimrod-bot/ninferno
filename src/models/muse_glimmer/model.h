@@ -144,6 +144,9 @@ public:
     Model& operator=(const Model&) = delete;
 
     [[nodiscard]] const TextConfig& config() const noexcept { return config_; }
+    [[nodiscard]] const std::filesystem::path& artifact_path() const noexcept {
+        return artifact_path_;
+    }
     [[nodiscard]] const TextWeights& weights() const noexcept { return weights_; }
     [[nodiscard]] const BoundWeight& weight(WeightId id) const { return bound_.at(id.index); }
     [[nodiscard]] std::span<const BoundWeight> weight_data() const noexcept { return bound_; }
@@ -203,6 +206,7 @@ private:
           FrontendResources resources, InstanceInfo info, artifact::MaterializedArtifact backing);
 
     artifact::MaterializedArtifact backing_;
+    std::filesystem::path artifact_path_;
     TextConfig config_;
     TextWeights weights_;
     std::vector<BoundWeight> bound_;

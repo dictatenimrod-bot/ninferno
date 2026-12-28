@@ -226,6 +226,12 @@ public:
                                  std::span<const std::uint32_t> lengths);
     // Prompt tokens of several sequences in one pass.
     void forward_pieces(std::span<const PromptPiece> pieces);
+    // Ridge fill (NINFER_MUSE_RIDGE): before feeding a prompt's chunks, tell the
+    // executor the prompt's total length and already-cached prefix so single-piece
+    // KV-only chunks ending before the tail predict layers >= split. A no-op when
+    // ridge fill is off; clear_ridge_fill() after the prompt's chunks.
+    void begin_prompt_fill(std::uint32_t prompt_len, std::uint32_t cached);
+    void clear_ridge_fill();
     void decode(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> tokens);
     // BF16 [vocab, rows], ready on head_stream().
     [[nodiscard]] Tensor logits(std::uint32_t rows) const;
