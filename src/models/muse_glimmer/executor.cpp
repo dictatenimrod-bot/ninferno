@@ -48,10 +48,13 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
+#include <iostream>
 #include <map>
+#include <mutex>
 #include <numeric>
 #include <optional>
 #include <stdexcept>
@@ -504,6 +507,16 @@ struct Executor::Impl {
     std::uint64_t kv_bytes      = 0;
     int decode_splits_full = 1, decode_splits_sliding = 1;
     std::array<bool, 2> paired_rows{}; // 8 and 16 rows
+    // Cross-stream exchange (NINFER_MUSE_XCHANGE): two host slots holding the last
+    // completed-residual row of a single-token decode pass, one per sequence-slot parity.
+    // A pass publishes its own row and mixes the peer slot's row into its residual, so
+    // concurrent sequences exchange state without sharing a pass or any text. Per Impl
+    // (one per TP rank); every rank runs the same hook over its replicated residual.
+    std::array<std::vector<float>, 2> xchange_slots_{};
+    std::array<std::uint32_t, 2> xchange_writer_{std::uint32_t(-1), std::uint32_t(-1)};
+    std::array<bool, 2> xchange_ready_{};
+    std::mutex xchange_mutex_;
+    std::atomic<std::uint64_t> xchange_hits_{0};
     std::map<std::uint32_t, GraphEntry> graphs;
     std::vector<std::uint32_t> verify_widths; // rows per sequence of the last verify()
     // The seconds of a round of several sequences by its rows in all, timed at startup.
@@ -3875,7 +3888,89 @@ struct Executor::Impl {
     // `keep` (a decode step) each row's drafter taps go into its sequence's lane; a verification
     // keeps them for commit(). With `one` the rows are one sequence's consecutive positions,
     // which a sealed block reads in one call over its pages.
-    void decode_body(int b, bool keep, bool one = false, bool pair_rows = false, bool tree = false) {
+    // NINFER_MUSE_XCHANGE=layer:alpha mixes the completed residual row of a single-token
+    // decode pass with the peer sequence's row at that layer (both move toward each other
+    // by alpha; alpha > 1.5 zeroes the row as a control). Unset or malformed leaves every
+    // pass untouched. Phase 0 of cross-stream exchange, as in qwen4_exp.
+    [[nodiscard]] static std::pair<std::int32_t, float> xchange_setting() {
+        static const std::pair<std::int32_t, float> setting = [] {
+            const char* value = std::getenv("NINFER_MUSE_XCHANGE");
+            if (value == nullptr) { return std::pair<std::int32_t, float>{-1, 0.0F}; }
+            char* end = nullptr;
+            const long layer = std::strtol(value, &end, 10);
+            if (end == value || *end != ':' || layer < 0 || layer > 100000) {
+                return std::pair<std::int32_t, float>{-1, 0.0F};
+            }
+            const char* alpha_begin = end + 1;
+            const float alpha       = std::strtof(alpha_begin, &end);
+            if (end == alpha_begin || *end != '\0' || alpha < 0.0F || alpha > 2.0F) {
+                return std::pair<std::int32_t, float>{-1, 0.0F};
+            }
+            return std::pair<std::int32_t, float>{std::int32_t(layer), alpha};
+        }();
+        return setting;
+    }
+
+    // Publish each row's residual to its slot and mix the peer slot's row toward it by alpha.
+    // The caller recomputes the normalized input from the mixed residual, since tail already
+    // derived it from the unmixed one. No-op unless NINFER_MUSE_XCHANGE names this layer.
+    void xchange_apply(std::span<const std::uint32_t> sequences, float* h, int b,
+                       std::size_t li) {
+        const auto [x_layer, x_alpha] = xchange_setting();
+        if (x_layer < 0 || std::int32_t(li) != x_layer || sequences.size() != std::size_t(b)) {
+            return;
+        }
+        const std::size_t elems = std::size_t(hidden);
+        for (int r = 0; r < b; ++r) {
+            const std::size_t slot = std::size_t(sequences[std::size_t(r)] % 2);
+            float* row = h + std::size_t(r) * std::size_t(hidden);
+            std::vector<float> peer;
+            bool have_peer = false;
+            {
+                std::lock_guard<std::mutex> lock(xchange_mutex_);
+                const std::size_t other = slot ^ 1;
+                if (xchange_ready_[other] &&
+                    xchange_writer_[other] != sequences[std::size_t(r)]) {
+                    peer      = xchange_slots_[other];
+                    have_peer = true;
+                }
+            }
+            std::vector<float> own(elems);
+            CUDA_CHECK(cudaMemcpy(own.data(), row, std::size_t(hidden) * sizeof(float),
+                                  cudaMemcpyDeviceToHost));
+
+            {
+                std::lock_guard<std::mutex> lock(xchange_mutex_);
+                if (xchange_slots_[slot].size() != std::size_t(hidden)) {
+                    xchange_slots_[slot].resize(std::size_t(hidden));
+                }
+                std::copy(own.begin(), own.end(), xchange_slots_[slot].begin());
+                xchange_writer_[slot] = sequences[std::size_t(r)];
+                xchange_ready_[slot]  = true;
+            }
+
+            if (x_alpha > 1.5F) { // destructive control: zero the row outright
+                std::vector<float> zeros(elems, 0.0F);
+                CUDA_CHECK(cudaMemcpy(row, zeros.data(), std::size_t(hidden) * sizeof(float),
+                                      cudaMemcpyHostToDevice));
+                ++xchange_hits_;
+                continue;
+            }
+            if (!have_peer) { continue; }
+            std::vector<float> mixed(elems);
+            for (std::size_t e = 0; e < std::size_t(hidden); ++e) {
+                mixed[e] = own[e] + x_alpha * (peer[e] - own[e]);
+            }
+            CUDA_CHECK(cudaMemcpy(row, mixed.data(), std::size_t(hidden) * sizeof(float),
+                                  cudaMemcpyHostToDevice));
+            if (++xchange_hits_ % 25 == 0) {
+                std::cerr << "muse_glimmer xchange: hits=" << xchange_hits_.load() << '\n';
+            }
+        }
+    }
+
+    void decode_body(int b, bool keep, bool one = false, bool pair_rows = false, bool tree = false,
+                     std::span<const std::uint32_t> sequences = {}) {
         const bool gemv_order = !keep && options.draft_gemv_order;
         workspace->reset();
         auto scope = workspace->scope();
@@ -3896,6 +3991,13 @@ struct Executor::Impl {
             auto layer_scope   = workspace->scope();
             if (kv_heads == 0) { // a rank past the KV heads: the block's rest
                 block_rest(li, h, nullptr, b, x, mlp_x, final_f32);
+                if (keep && !sequences.empty() && xchange_setting().first >= 0 &&
+                    std::int32_t(li) == xchange_setting().first) {
+                    xchange_apply(sequences, h, b, li);
+                    const bool last = li + 1 == layers.size();
+                    kernels::rms_norm(h, last ? final_norm : layers[li + 1].input_norm, hidden, b,
+                                      eps, x, last ? final_f32 : nullptr, stream);
+                }
                 continue;
             }
             auto* qkvg =
@@ -4041,6 +4143,13 @@ struct Executor::Impl {
                 decode_planes(p, q, qkvg, b, gated, pair_rows, tree);
             }
             block_rest(li, h, gated, b, x, mlp_x, final_f32, gemv_order);
+            if (keep && !sequences.empty() && xchange_setting().first >= 0 &&
+                std::int32_t(li) == xchange_setting().first) {
+                xchange_apply(sequences, h, b, li);
+                const bool last = li + 1 == layers.size();
+                kernels::rms_norm(h, last ? final_norm : layers[li + 1].input_norm, hidden, b,
+                                  eps, x, last ? final_f32 : nullptr, stream);
+            }
             store_tap(spine ? spine_tap_after[li] : -1, h, 0, b);
         }
         if (final_f32 != nullptr) { store_tap(spine_final_tap, final_f32, 0, b); }
@@ -4062,7 +4171,9 @@ struct Executor::Impl {
     // before the capture, then captured and replayed.
     template <typename Body>
     void run_graph(std::uint32_t key, Body&& body) {
-        if (!options.cuda_graphs) {
+        // Cross-stream exchange hooks run on the host inside decode_body (sync copies);
+        // captured graphs would replay without them, so every pass stays eager.
+        if (!options.cuda_graphs || xchange_setting().first >= 0) {
             body();
             return;
         }
@@ -4140,7 +4251,7 @@ struct Executor::Impl {
         }
         for (int i = 0; i < b; ++i) { back(sequences[i], positions[sequences[i]] + 1); }
         stage(tokens, pos, seq);
-        run_graph(std::uint32_t(b), [&] { decode_body(b, true); });
+        run_graph(std::uint32_t(b), [&] { decode_body(b, true, false, false, false, sequences); });
         for (int i = 0; i < b; ++i) {
             const std::uint32_t at = positions[sequences[i]]++;
             seal_rows(sequences[i], at, at + 1);
