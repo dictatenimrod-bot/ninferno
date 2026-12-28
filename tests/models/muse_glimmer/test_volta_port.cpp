@@ -285,8 +285,10 @@ void prepack_swiglu_case(std::mt19937& rng) {
 // The NINFER_MUSE_VOLTA_PLAIN_MLP route: the stacked GEMM writes its FP16 [gate; up] product,
 // prefill_glue.h's epilogue runs the SwiGLU in FP32 over those FP16 rows and stores BF16. The
 // fused kernel instead applies the epilogue to the GEMM's FP32 accumulators, so the two agree
-// only up to the plain route's FP16 rounding of gate and up: loose tolerances (rel 2e-2, abs
-// 0.1) cover it, while a layout or arithmetic mistake would not.
+// only up to the plain route's FP16 rounding of gate and up. That rounding is amplified by the
+// SwiGLU derivative (up to ~1.5x|up| on the gate term), so the absolute error grows with the
+// output magnitude while the relative error stays at FP16 level (~6e-3 measured): the bound is
+// relative only, and a layout or arithmetic mistake (rel ~1) still fails it by two orders.
 void plain_gemm_swiglu_case(std::mt19937& rng) {
     constexpr int inter = 128, k = 512, n = 2 * inter;
     std::vector<std::uint8_t> codes, scales;
@@ -322,7 +324,7 @@ void plain_gemm_swiglu_case(std::mt19937& rng) {
                 const double f = double(__half2float(fused[std::size_t(i) * inter + c]));
                 const double p = double(__bfloat162float(plain[std::size_t(i) * inter + c]));
                 const double e = std::fabs(p - f);
-                ok &= e <= 2e-2 * (std::fabs(f) + 1e-3) && e <= 0.1;
+                ok &= e <= 2e-2 * (std::fabs(f) + 1e-3);
                 worst_abs = std::max(worst_abs, e);
                 worst_rel = std::max(worst_rel, e / (std::fabs(f) + 1e-3));
             }
