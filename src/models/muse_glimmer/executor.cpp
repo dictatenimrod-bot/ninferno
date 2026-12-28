@@ -369,6 +369,11 @@ struct Executor::Impl {
     // fused kernel -- measured faster at the model's shape (6.23 vs 5.44 ms at M=1024,
     // N=19968, K=8192) and +2.3-2.7% prefill end to end.
     bool volta_plain_mlp_     = false;
+    // Startup warm_up only loads kernels; its prompt forward must not pack prepacks into
+    // the pool ahead of the CUDA graph captures, whose allocations then find the device
+    // out of memory on a large-context launch (measured: ctx 500k, conc 1, free 2.68 GiB
+    // against the 3072 MiB default pool).
+    bool volta_warmup_suppress_ = false;
     std::size_t volta_plane_cache_budget = 0;  // resolved on first volta_matrix call
     std::size_t volta_plane_cache_bytes  = 0;
     struct VoltaPlaneEntry {
@@ -1869,6 +1874,7 @@ struct Executor::Impl {
     // LRU above; null where the weight cannot take the route, whose own planes the other
     // routes keep reading.
     [[nodiscard]] const volta::VoltaNvfp4Matrix* volta_matrix(const Weight& w) {
+        if (volta_warmup_suppress_) { return nullptr; }  // startup warm_up only
         // Never pack (or evict) inside a CUDA graph capture: the cudaMalloc and cudaFree
         // there invalidate the capture. Graphs capture decode steps (t == 1), where the
         // volta routes never fire anyway; prefill chunks run uncaptured.
@@ -1920,6 +1926,16 @@ struct Executor::Impl {
                         std::max<std::size_t>(256U * 1024U * 1024U,
                                               std::size_t(v) * 1024U * 1024U));
                 }
+            }
+            // Never let the pool grow into memory the rest of the engine still needs:
+            // cap it at what is free now, minus a reserve, so a large-context launch
+            // keeps room for its workspaces and graphs.
+            std::size_t free_bytes = 0, total_bytes = 0;
+            if (cudaMemGetInfo(&free_bytes, &total_bytes) == cudaSuccess && free_bytes > 0) {
+                const std::size_t reserve = 512U * 1024U * 1024U;
+                const std::size_t headroom =
+                    free_bytes > reserve ? free_bytes - reserve : 256U * 1024U * 1024U;
+                volta_plane_cache_budget = std::min(volta_plane_cache_budget, headroom);
             }
         }
         // Best-fitting free pool slot, if any; else a fresh buffer while the budget allows;
@@ -3941,6 +3957,9 @@ struct Executor::Impl {
         // that wide passes take, then each decode batch's graph and each verification width's.
         // The drafter drafts at every width once. With the KV page pool only the batches whose
         // sequences it holds at once; the others capture while serving.
+        // No volta prepacks here: the prompt forward below would fill the pool ahead of the
+        // graph captures, and on a large-context launch the captures then run out of memory.
+        volta_warmup_suppress_ = true;
         if (spine) { spine->prepare(stream); }
         const std::vector<std::int32_t> prompt(std::min<std::uint32_t>(options.prefill_chunk, 16),
                                                2);
@@ -3992,6 +4011,7 @@ struct Executor::Impl {
         if (pages) {
             for (std::uint32_t s = 0; s < options.sequences; ++s) { pages->trim(s, 0); }
         }
+        volta_warmup_suppress_ = false;
     }
 
     // The rounds several requests share, one of each total that the plan's first rounds choose from
