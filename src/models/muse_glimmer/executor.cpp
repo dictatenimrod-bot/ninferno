@@ -21,6 +21,9 @@
 #include "models/muse_glimmer/rank_team.h"
 #include "models/muse_glimmer/vision.h"
 #include "models/muse_glimmer/vision_kernels.h"
+#include "models/muse_glimmer/volta/nvfp4_lm_head.h"
+#include "models/muse_glimmer/volta/nvfp4_prefill.h"
+#include "models/muse_glimmer/volta/prefill_glue.h"
 #include "models/sealed_sequences.h"
 #include "ninfer/ops/batch_rows.h"
 #include "ninfer/ops/candidate_selector.h"
@@ -29,6 +32,7 @@
 #include "ninfer/ops/nvfp4_decode.h"
 #include "ninfer/ops/weight_input.h"
 #include "ops/common/device_route_lookup.h"
+#include "ops/common/device_tier.h"
 #include "ops/kv_cache/row128_rotate.h"
 #include "ops/linear/gguf/ggml_fattn.h"
 #include "ops/linear/gguf/gguf_linear.h"
@@ -50,6 +54,10 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <deque>
+#include <list>
+#include <set>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -307,8 +315,22 @@ struct Executor::Impl {
     };
     RowRuns piped;
     // The rows of each run of a pass of `t` rows: whole 64-row blocks, but for the last.
-    [[nodiscard]] static int run_rows(int t) {
-        const int count = std::min<int>(int(TensorParallelExchange::kPieces), t / kRunRows);
+    [[nodiscard]] int run_rows(int t) const {
+        // NINFER_MUSE_VOLTA_PREFILL: the full piece count (runs of ~1k rows) overlaps the
+        // exchange reduce behind the next run's GEMMs; fewer runs leave the main stream
+        // waiting on take_back (measured: pieces 4 → ~857 tok/s vs 2 → ~760, 1 → ~668 on a
+        // 32k prompt). NINFER_MUSE_VOLTA_PIECES overrides (1..kPieces) for experiments.
+        int cap = int(TensorParallelExchange::kPieces);
+        if (volta_prefill_) {
+            if (const char* text = std::getenv("NINFER_MUSE_VOLTA_PIECES")) {
+                char* end = nullptr;
+                const long v = std::strtol(text, &end, 10);
+                if (end != text && v >= 1) {
+                    cap = int(std::min<long>(int(TensorParallelExchange::kPieces), v));
+                }
+            }
+        }
+        const int count = std::min<int>(cap, t / kRunRows);
         return count < 2 ? t : int(round_up(std::size_t((t + count - 1) / count), 64));
     }
     int hidden = 0, query_heads = 0, kv_heads = 0, head_dim = 0, vocab = 0, padded_vocab = 0,
@@ -327,6 +349,49 @@ struct Executor::Impl {
     // verification rows) take the NVFP4 int8 route while wider calls (prompt chunks) keep the
     // run's A16 route: NINFER_MUSE_NVFP4_INT8_MAX_TOKENS.
     int nvfp4_int8_max_tokens_ = 0;
+    // Volta NVFP4 prefill (NINFER_MUSE_VOLTA_PREFILL, default off): on an sm_70 card the wide
+    // passes of eligible NVFP4 projections run the QPN-K64 tensor-core GEMM
+    // (volta/nvfp4_prefill.h) over FP16 staging rows instead of the sm70 dequant-to-GMEM + cuBLAS
+    // route. Each eligible weight packs its native planes into its own QPN-K64 pair on first
+    // use, held in a byte-budgeted LRU (volta_plane_cache, keyed by the code plane) rather than
+    // for the whole run: keeping every pack resident would duplicate the whole weight set
+    // (~8.7 GiB per TP rank) beside the weights and KV and OOM the 16 GiB cards. Re-packing a
+    // matrix is one memory-bound pass over its codes and scales, far cheaper than the
+    // dequant+cuBLAS route it replaces. The staging buffers hold a call's BF16->FP16 rows, the
+    // GEMM's FP16 product, its FP32 form and the fused SwiGLU's inv_sh ones, grown where a
+    // wider call first needs them.
+    bool volta_prefill_       = false;
+    bool volta_tier_checked_  = false;
+    bool volta_tier_ok_       = false;
+    std::size_t volta_plane_cache_budget = 0;  // resolved on first volta_matrix call
+    std::size_t volta_plane_cache_bytes  = 0;
+    struct VoltaPlaneEntry {
+        const void* key;
+        volta::VoltaNvfp4Matrix mat;
+        std::size_t pool;  // index into volta_plane_pool_
+    };
+    std::list<VoltaPlaneEntry> volta_plane_cache;  // front = least recently used
+    std::unordered_map<const void*, std::list<VoltaPlaneEntry>::iterator> volta_plane_index;
+    // Plane buffers, allocated once and recycled by eviction: a cudaMalloc/cudaFree per
+    // repack stalls the host for milliseconds under memory pressure, dwarfing the repack
+    // kernel itself. Eviction returns the slot to volta_plane_free_ instead of freeing it.
+    std::deque<DeviceBuffer> volta_plane_pool_;
+    std::vector<std::size_t> volta_plane_free_;
+    DeviceBuffer volta_x_f16, volta_out_f16, volta_out_f32, volta_inv_sh;
+    // NINFER_MUSE_TIMING=1 diagnostic: event-timed section totals for one forward() chunk.
+    bool timing_enabled_ = false;
+    cudaEvent_t timing_start_ = nullptr;
+    cudaEvent_t timing_end_   = nullptr;
+    cudaEvent_t chunk_start_  = nullptr;
+    cudaEvent_t chunk_end_    = nullptr;
+    cudaEvent_t loop_start_   = nullptr;
+    cudaEvent_t loop_end_     = nullptr;
+    std::map<std::string, std::pair<double, long long>> timing_totals_;
+    std::chrono::steady_clock::time_point timing_last_mark_{};
+    double timing_host_between_us_ = 0.0;
+    long long timing_host_between_n_ = 0;
+    long long timing_host_big100_ = 0, timing_host_big1000_ = 0, timing_host_big5000_ = 0;
+    double timing_host_max_us_ = 0.0;
     // Decode page-screening budget (NINFER_MUSE_DECODE_SCREEN_PAGES, 0 = dense).
     int screen_budget_ = 0;
     // FMM-2 page-statistics foundation (NINFER_MUSE_FMM_STATS, default off): builds sum2 and
@@ -442,6 +507,12 @@ struct Executor::Impl {
             char* end  = nullptr;
             const long v = std::strtol(text, &end, 10);
             if (end != text && v > 0) { nvfp4_int8_max_tokens_ = int(v); }
+        }
+        if (const char* text = std::getenv("NINFER_MUSE_VOLTA_PREFILL")) {
+            volta_prefill_ = text[0] != '0' && text[0] != '\0';
+        }
+        if (const char* text = std::getenv("NINFER_MUSE_TIMING")) {
+            timing_enabled_ = text[0] != '0' && text[0] != '\0';
         }
         screen_budget_ = kernels::decode_screen_budget();
         fmm_stats_     = kernels::fmm_stats_enabled();
@@ -1676,12 +1747,252 @@ struct Executor::Impl {
         }
     }
 
+    // The Volta NVFP4 prefill branch (NINFER_MUSE_VOLTA_PREFILL): whether this rank's card runs
+    // sm_70, checked once. The branch itself also needs t >= 16, no gemv order, not the head, and
+    // a matrix that packs (volta_matrix); anything else keeps the routes below.
+    [[nodiscard]] bool volta_route_ok() {
+        if (!volta_prefill_) { return false; }
+        if (!volta_tier_checked_) {
+            volta_tier_checked_ = true;
+            volta_tier_ok_      = ops::current_device_volta();
+        }
+        return volta_tier_ok_;
+    }
+
+    // NINFER_MUSE_TIMING helpers: bracket a section with timing_begin() / timing_mark(name).
+    // timing_mark syncs the stream to read the elapsed time, so this only runs diagnostically.
+    bool timing_suppressed_ = false;  // a timing_begin() inside a graph capture
+    void timing_begin() {
+        if (!timing_enabled_) { return; }
+        cudaStreamCaptureStatus capture{};
+        if (cudaStreamIsCapturing(stream, &capture) == cudaSuccess &&
+            capture != cudaStreamCaptureStatusNone) {
+            timing_suppressed_ = true;
+            return;
+        }
+        timing_suppressed_ = false;
+        if (timing_start_ == nullptr) {
+            CUDA_CHECK(cudaEventCreate(&timing_start_));
+            CUDA_CHECK(cudaEventCreate(&timing_end_));
+        }
+        CUDA_CHECK(cudaEventRecord(timing_start_, stream));
+    }
+    void timing_mark(const char* name) {
+        if (!timing_enabled_ || timing_suppressed_) { timing_suppressed_ = false; return; }
+        const auto mark_t0 = std::chrono::steady_clock::now();
+        if (timing_last_mark_ != std::chrono::steady_clock::time_point{}) {
+            const double gap_us = std::chrono::duration<double, std::micro>(
+                                      mark_t0 - timing_last_mark_).count();
+            timing_host_between_us_ += gap_us;
+            ++timing_host_between_n_;
+            if (gap_us > 100.0) { ++timing_host_big100_; }
+            if (gap_us > 1000.0) { ++timing_host_big1000_; }
+            if (gap_us > 5000.0) { ++timing_host_big5000_; }
+            if (gap_us > timing_host_max_us_) { timing_host_max_us_ = gap_us; }
+        }
+        CUDA_CHECK(cudaEventRecord(timing_end_, stream));
+        CUDA_CHECK(cudaEventSynchronize(timing_end_));
+        timing_last_mark_ = std::chrono::steady_clock::now();
+        float ms = 0.0F;
+        CUDA_CHECK(cudaEventElapsedTime(&ms, timing_start_, timing_end_));
+        auto& slot = timing_totals_[name];
+        slot.first += double(ms) * 1000.0;
+        ++slot.second;
+        CUDA_CHECK(cudaEventRecord(timing_start_, stream));
+    }
+    void timing_flush(int t) {
+        if (!timing_enabled_ || timing_totals_.empty()) { return; }
+        fprintf(stderr, "[muse-timing] chunk t=%d\n", t);
+        for (const auto& [name, v] : timing_totals_) {
+            fprintf(stderr, "  %-16s %10.1f us  x%lld\n", name.c_str(), v.first, v.second);
+        }
+        fprintf(stderr, "  %-16s %10.1f us  x%lld\n", "host_between", timing_host_between_us_,
+                timing_host_between_n_);
+        fprintf(stderr, "  host_between big: >100us x%lld >1ms x%lld >5ms x%lld max %.0f us\n",
+                timing_host_big100_, timing_host_big1000_, timing_host_big5000_,
+                timing_host_max_us_);
+        timing_host_between_us_ = 0.0;
+        timing_host_between_n_  = 0;
+        timing_host_big100_     = timing_host_big1000_ = timing_host_big5000_ = 0;
+        timing_host_max_us_     = 0.0;
+        timing_last_mark_       = std::chrono::steady_clock::time_point{};
+        timing_totals_.clear();
+    }
+
+    // Second independent event pair for bracketing whole regions (nested timing_begin would
+    // clobber the first pair). loop_mark prints immediately.
+    void loop_begin() {
+        if (!timing_enabled_) { return; }
+        if (loop_start_ == nullptr) {
+            CUDA_CHECK(cudaEventCreate(&loop_start_));
+            CUDA_CHECK(cudaEventCreate(&loop_end_));
+        }
+        CUDA_CHECK(cudaEventRecord(loop_start_, stream));
+    }
+    void loop_mark(const char* name) {
+        if (!timing_enabled_) { return; }
+        CUDA_CHECK(cudaEventRecord(loop_end_, stream));
+        CUDA_CHECK(cudaEventSynchronize(loop_end_));
+        float ms = 0.0F;
+        CUDA_CHECK(cudaEventElapsedTime(&ms, loop_start_, loop_end_));
+        fprintf(stderr, "[muse-timing] %s %.1f ms\n", name, double(ms));
+    }
+
+    // w's QPN-K64 pack, made on its first call and cached by the weight's code plane in the
+    // LRU above; null where the weight cannot take the route, whose own planes the other
+    // routes keep reading.
+    [[nodiscard]] const volta::VoltaNvfp4Matrix* volta_matrix(const Weight& w) {
+        // Never pack (or evict) inside a CUDA graph capture: the cudaMalloc and cudaFree
+        // there invalidate the capture. Graphs capture decode steps (t == 1), where the
+        // volta routes never fire anyway; prefill chunks run uncaptured.
+        cudaStreamCaptureStatus capture{};
+        if (cudaStreamIsCapturing(stream, &capture) == cudaSuccess &&
+            capture != cudaStreamCaptureStatusNone) {
+            return nullptr;
+        }
+        if (const auto it = volta_plane_index.find(w.qdata); it != volta_plane_index.end()) {
+            if (it->second != std::prev(volta_plane_cache.end())) {
+                volta_plane_cache.splice(volta_plane_cache.end(), volta_plane_cache, it->second);
+            }
+            return &it->second->mat;
+        }
+        // weight_divisors is present on every BlockScaleK16M128x4 plane (weight_view.cpp:454);
+        // it only blocks the route when it carries more than one divisor (a stack, where
+        // weight_scale_divisor is just the first source's word). With weight_divisor_rows == n
+        // there is a single divisor for every row, and the GEMM applies its inverse itself.
+        if (w.qtype != QType::NVFP4 || w.layout != QuantLayout::BlockScaleK16M128x4 ||
+            w.qdata == nullptr || w.scales == nullptr || w.n % 128 != 0 || w.k % 64 != 0 ||
+            (w.weight_divisors != nullptr && w.weight_divisor_rows != w.n) ||
+            w.input_columns != nullptr || w.output_rows != nullptr ||
+            !(w.weight_scale_divisor > 0.0F) || !std::isfinite(w.weight_scale_divisor)) {
+            if (std::getenv("NINFER_MUSE_VOLTA_DEBUG") != nullptr) {
+                static std::set<const void*> reported;
+                if (reported.insert(w.qdata).second) {
+                    fprintf(stderr,
+                            "[volta-dbg] reject qdata=%p qtype=%d layout=%d n=%d k=%d "
+                            "divisors=%p divisor_rows=%zu input_cols=%p output_rows=%p "
+                            "divisor=%g\n",
+                            w.qdata, int(w.qtype), int(w.layout), w.n, w.k, w.weight_divisors,
+                            w.weight_divisor_rows, w.input_columns, w.output_rows,
+                            double(w.weight_scale_divisor));
+                }
+            }
+            return nullptr;
+        }
+        // One allocation for both planes: n * k / 2 code bytes then n * k / 16 scale bytes.
+        // N % 128 makes the code count a multiple of 64, so the scale plane keeps its 4-byte
+        // alignment, and cudaMalloc's 256 bytes cover the code plane's 16.
+        const std::size_t needed = volta::volta_nvfp4_prepack_scratch_bytes(w.n, w.k);
+        if (volta_plane_cache_budget == 0) {
+            volta_plane_cache_budget = 3072U * 1024U * 1024U;
+            if (const char* text = std::getenv("NINFER_MUSE_VOLTA_CACHE_MIB")) {
+                char* end = nullptr;
+                const long v = std::strtol(text, &end, 10);
+                if (end != text && v > 0) {
+                    volta_plane_cache_budget = std::min<std::size_t>(16384U * 1024U * 1024U,
+                        std::max<std::size_t>(256U * 1024U * 1024U,
+                                              std::size_t(v) * 1024U * 1024U));
+                }
+            }
+        }
+        // Best-fitting free pool slot, if any; else a fresh buffer while the budget allows;
+        // else evict least-recently-used entries until one fits.
+        auto fitting_slot = [&] {
+            std::size_t best = volta_plane_free_.size();
+            for (std::size_t i = 0; i < volta_plane_free_.size(); ++i) {
+                const std::size_t idx = volta_plane_free_[i];
+                if (volta_plane_pool_[idx].bytes >= needed &&
+                    (best == volta_plane_free_.size() ||
+                     volta_plane_pool_[idx].bytes < volta_plane_pool_[volta_plane_free_[best]].bytes)) {
+                    best = i;
+                }
+            }
+            return best;
+        };
+        // `slot` is a position in volta_plane_free_, or volta_plane_free_.size() for none.
+        std::size_t slot         = fitting_slot();
+        bool fresh               = false;
+        if (slot == volta_plane_free_.size() &&
+            volta_plane_cache_bytes + needed <= volta_plane_cache_budget) {
+            slot  = volta_plane_pool_.size();
+            fresh = true;
+            volta_plane_pool_.emplace_back(needed);
+        }
+        while (!fresh && slot == volta_plane_free_.size() && volta_plane_cache.size() > 1) {
+            volta_plane_index.erase(volta_plane_cache.front().key);
+            volta_plane_cache_bytes -= volta_plane_pool_[volta_plane_cache.front().pool].bytes;
+            volta_plane_free_.push_back(volta_plane_cache.front().pool);
+            volta_plane_cache.pop_front();
+            slot = fitting_slot();
+        }
+        if (!fresh) {
+            if (slot != volta_plane_free_.size()) {
+                const std::size_t pos = slot;
+                slot                  = volta_plane_free_[pos];
+                volta_plane_free_.erase(volta_plane_free_.begin() + std::ptrdiff_t(pos));
+            } else {
+                // No fitting free slot was ever pooled: allocate (temporarily over budget).
+                slot = volta_plane_pool_.size();
+                volta_plane_pool_.emplace_back(needed);
+            }
+        }
+        auto* codes              = static_cast<std::uint8_t*>(volta_plane_pool_[slot].p);
+        auto* scales             = codes + static_cast<std::size_t>(w.n) * w.k / 2;
+        timing_begin();
+        volta::volta_nvfp4_prepack(w.qdata, w.scales, codes, scales, w.n, w.k, stream);
+        timing_mark("prepack");
+        volta::VoltaNvfp4Matrix mat;
+        mat.codes              = codes;
+        mat.scales             = scales;
+        mat.inv_weight_divisor = 1.0F / w.weight_scale_divisor;
+        mat.n                  = w.n;
+        mat.k                  = w.k;
+        mat.prepacked          = true;
+        volta_plane_cache_bytes += volta_plane_pool_[slot].bytes;
+        auto inserted = volta_plane_cache.insert(volta_plane_cache.end(),
+                                                 VoltaPlaneEntry{w.qdata, mat, slot});
+        volta_plane_index.emplace(w.qdata, inserted);
+        return &inserted->mat;
+    }
+
+    // A call's FP16 staging: at least `bytes`, grown (its old readers finished first) where a
+    // wider call first needs them.
+    void* volta_stage(DeviceBuffer& buf, std::size_t bytes) {
+        if (buf.bytes < bytes) {
+            ninfer::wait_for_stream(stream);
+            buf = DeviceBuffer(round_up(bytes, kAlign));
+        }
+        return buf.p;
+    }
+
     // out FP32 [T][N] = w x for BF16 rows x [T][K].
     void project(const __nv_bfloat16* x, const ops::SingleProjectionWeight& w, float* out, int t,
                  bool gemv_order = false) {
         if (w.scaled_hadamard.input) {
             return ops::detail::scaled_project(w.weight, w.scaled_hadamard, x, t, out, w.weight.n,
                                                *workspace, stream);
+        }
+        // NINFER_MUSE_VOLTA_PREFILL: on an sm_70 card a wide pass of an eligible NVFP4 projection
+        // runs the QPN-K64 tensor-core GEMM (volta/nvfp4_prefill.h) over FP16 staging rows instead
+        // of the sm70 dequant-to-GMEM + cuBLAS route. The GEMM's product is [T][N] row-major like
+        // this one's (out[tok * N + n_idx], as sm70_epilogue.cuh writes it and swiglu and softcap
+        // read it), so the conversions around it are element-wise. Narrow rows, the head and
+        // every other route keep theirs.
+        if (volta_route_ok() && t >= 16 && !gemv_order && &w != &head) {
+            if (const volta::VoltaNvfp4Matrix* mat = volta_matrix(w.weight)) {
+                half* x_f16 = static_cast<half*>(
+                    volta_stage(volta_x_f16, std::size_t(t) * w.weight.k * sizeof(half)));
+                timing_begin();
+                volta::volta_prefill_bf16_to_fp16(x, x_f16, std::int64_t(t) * w.weight.k, stream);
+                half* out_f16 = static_cast<half*>(
+                    volta_stage(volta_out_f16, std::size_t(t) * w.weight.n * sizeof(half)));
+                timing_begin();
+                volta::volta_nvfp4_prefill_gemm(x_f16, *mat, out_f16, t, stream);
+                timing_mark("gemm_only");
+                volta::volta_prefill_f16_to_f32(out_f16, out, std::int64_t(t) * w.weight.n, stream);
+                timing_mark("volta_single");
+                return;
+            }
         }
         const Tensor in(const_cast<__nv_bfloat16*>(x), DType::BF16, {w.weight.k, t});
         Tensor o(out, DType::FP32, {w.weight.n, t});
@@ -1712,6 +2023,50 @@ struct Executor::Impl {
                 out += part.weight.n;
             }
             return;
+        }
+        // NINFER_MUSE_VOLTA_PREFILL: on an sm_70 card a wide pass whose every part packs runs one
+        // QPN-K64 GEMM per part over the shared FP16 staging rows, each part's FP32 product landing
+        // at its column `row` of the [t][w.rows] plane. Any part that cannot pack keeps the whole
+        // call on the GGUF route below.
+        if (volta_route_ok() && t >= 16 && !gemv_order && w.parts.size() > 1) {
+            std::vector<const volta::VoltaNvfp4Matrix*> mats(w.parts.size(), nullptr);
+            int row_total = 0;
+            bool eligible = true;
+            for (std::size_t i = 0; i < w.parts.size(); ++i) {
+                const auto& part = w.parts[i];
+                if (part.scaled_hadamard.input || part.weight.k != w.parts.front().weight.k ||
+                    (mats[i] = volta_matrix(part.weight)) == nullptr) {
+                    eligible = false;
+                    break;
+                }
+                row_total += part.weight.n;
+            }
+            if (eligible && row_total == w.rows) {
+                const int k = w.parts.front().weight.k;
+                half* x_f16 = static_cast<half*>(
+                    volta_stage(volta_x_f16, std::size_t(t) * k * sizeof(half)));
+                timing_begin();
+                volta::volta_prefill_bf16_to_fp16(x, x_f16, std::int64_t(t) * k, stream);
+                int row = 0;
+                for (std::size_t i = 0; i < w.parts.size(); ++i) {
+                    const int n = w.parts[i].weight.n;
+                    half* out_f16 = static_cast<half*>(
+                        volta_stage(volta_out_f16, std::size_t(t) * n * sizeof(half)));
+                    volta::volta_nvfp4_prefill_gemm(x_f16, *mats[i], out_f16, t, stream);
+                    float* staged = static_cast<float*>(
+                        volta_stage(volta_out_f32, std::size_t(t) * n * sizeof(float)));
+                    volta::volta_prefill_f16_to_f32(out_f16, staged, std::int64_t(t) * n, stream);
+                    // The GEMM's product is a dense [t][n] plane; this call's `out` is [t][w.rows],
+                    // so the part is copied at column `row` of every token row.
+                    CUDA_CHECK(cudaMemcpy2DAsync(out + row, std::size_t(w.rows) * sizeof(float),
+                                                  staged, std::size_t(n) * sizeof(float),
+                                                  std::size_t(n) * sizeof(float), std::size_t(t),
+                                                  cudaMemcpyDeviceToDevice, stream));
+                    row += n;
+                }
+                timing_mark("volta_joint");
+                return;
+            }
         }
         const Tensor in(const_cast<__nv_bfloat16*>(x), DType::BF16, {w.parts.front().weight.k, t});
         std::vector<ops::detail::GgufProduct> products(w.parts.size());
@@ -1751,8 +2106,10 @@ struct Executor::Impl {
                  bool gemv_order = false) {
         if (!int8) { return project(x, w, out, t, gemv_order); }
         const Tensor in(const_cast<__nv_bfloat16*>(x), DType::BF16, {int8->source->k, t});
+        timing_begin();
         if (!int8->written) { ops::detail::nvfp4_cublas_write(*int8, in, stream); }
         ops::detail::nvfp4_cublas_multiply(*int8, in, out, *workspace, stream);
+        timing_mark("int8_project");
     }
 
     // The attention sublayer's output y (FP32 [T][H]) into the residual: the ablation, the post
@@ -1813,6 +2170,36 @@ struct Executor::Impl {
             workspace->alloc_bytes(std::size_t(rows) * 2 * width * 4).data);
         const Tensor in(const_cast<__nv_bfloat16*>(mlp_x), DType::BF16, {hidden, t});
         const int slab = exact_slab(t);
+        // NINFER_MUSE_VOLTA_PREFILL: on an sm_70 card a wide pass of the single stacked [gate; up]
+        // matrix runs the fused QPN-K64 SwiGLU (volta/nvfp4_prefill.h) over FP16 staging rows at
+        // once, instead of the slab exact route below; the FP16 result reaches `mid` through the
+        // same FP32 plane kernels::swiglu's callers read. Narrow rows, a split gate_up and every
+        // other route keep theirs.
+        if (volta_route_ok() && !int8 && !gemv_order && t >= 16 &&
+            p.gate_up.parts.size() == 1 && !p.gate_up.parts.front().scaled_hadamard.input &&
+            width % 128 == 0) {
+            const Weight& w = p.gate_up.parts.front().weight;
+            if (const volta::VoltaNvfp4Matrix* mat = volta_matrix(w);
+                mat != nullptr && mat->n == 2 * width && mat->k == hidden) {
+                half* x_f16 = static_cast<half*>(
+                    volta_stage(volta_x_f16, std::size_t(t) * hidden * sizeof(half)));
+                timing_begin();
+                volta::volta_prefill_bf16_to_fp16(mlp_x, x_f16, std::int64_t(t) * hidden, stream);
+                half* h_out = static_cast<half*>(
+                    volta_stage(volta_out_f16, std::size_t(t) * width * sizeof(half)));
+                float* inv_sh = static_cast<float*>(
+                    volta_stage(volta_inv_sh, std::size_t(t) * sizeof(float)));
+                timing_begin();
+                volta::volta_nvfp4_prefill_swiglu(x_f16, *mat, h_out, inv_sh, t, stream);
+                timing_mark("mlp_gemm_only");
+                float* staged = static_cast<float*>(
+                    volta_stage(volta_out_f32, std::size_t(t) * width * sizeof(float)));
+                volta::volta_prefill_f16_to_f32(h_out, staged, std::int64_t(t) * width, stream);
+                kernels::f32_to_bf16(staged, mid, std::int64_t(t) * width, stream);
+                timing_mark("volta_mlp");
+                return;
+            }
+        }
         if (!int8 && !gemv_order && exact_middle(p.gate_up, t, t) &&
             ops::detail::nvfp4_cublas_exact_fits(*workspace, slab, hidden)) {
             // Every token against a slab of gate rows and the same up rows: a plane of tokens would
@@ -1867,11 +2254,15 @@ struct Executor::Impl {
     // next input.
     void settle_run(std::size_t index) {
         if (piped.block < 0) { return; }
+        timing_begin();
         const RowRun& run     = piped.runs[index];
         const std::int64_t at = std::int64_t(run.row) * hidden;
+        loop_begin();
         team->take_back(rank, index);
+        loop_mark("take_back");
         mlp_tail(std::size_t(piped.block), piped.h + at, piped.y + at, run.rows, piped.x + at,
                  piped.final_f32 == nullptr ? nullptr : piped.final_f32 + at, run.row);
+        timing_mark("settle_run");
     }
 
     // Every run of it.
@@ -1885,9 +2276,11 @@ struct Executor::Impl {
     void cross_run(std::size_t index, std::size_t contributors) {
         const RowRun& run     = piped.runs[index];
         const std::int64_t at = std::int64_t(run.row) * hidden;
+        timing_begin();
         team->exchange_piece(rank, {.index = index, .offset = at}, piped.y + at,
                              std::int64_t(run.rows) * hidden, contributors, partials,
                              index + 1 == piped.runs.size());
+        timing_mark("exchange_piece");
     }
 
     // The o-projection of run `index`'s gated attention rows (`gated`: the pass's; null past the KV
@@ -1912,16 +2305,52 @@ struct Executor::Impl {
         for (std::size_t i = 0; i < piped.runs.size(); ++i) {
             const RowRun& run     = piped.runs[i];
             const std::int64_t at = std::int64_t(run.row) * hidden;
-            team->take_back(rank, i);
-            attention_tail(p, piped.h + at, piped.y + at, run.rows, mlp_x + at, run.row);
-            {
-                auto scope = workspace->scope();
-                auto* mid  = static_cast<__nv_bfloat16*>(
-                    workspace->alloc_bytes(std::size_t(run.rows) * width * 2).data);
-                mlp_middle(p, mlp_x + at, run.rows, gate_up, mid, false);
-                project(mid, p.down, down, team->partial(rank) + at, run.rows);
+            if (timing_enabled_) {
+                const auto s0 = std::chrono::steady_clock::now();
+                team->take_back(rank, i);
+                const auto s1 = std::chrono::steady_clock::now();
+                attention_tail(p, piped.h + at, piped.y + at, run.rows, mlp_x + at, run.row);
+                const auto s2 = std::chrono::steady_clock::now();
+                {
+                    auto scope = workspace->scope();
+                    auto* mid  = static_cast<__nv_bfloat16*>(
+                        workspace->alloc_bytes(std::size_t(run.rows) * width * 2).data);
+                    mlp_middle(p, mlp_x + at, run.rows, gate_up, mid, false);
+                    const auto s3 = std::chrono::steady_clock::now();
+                    project(mid, p.down, down, team->partial(rank) + at, run.rows);
+                    const auto s4 = std::chrono::steady_clock::now();
+                    if (li % 13 == 0) {
+                        auto us = [](auto a, auto b) {
+                            return std::chrono::duration<double, std::micro>(
+                                b - a).count();
+                        };
+                        fprintf(stderr,
+                                "[muse-timing] piped_rest li=%zu i=%zu rows=%d take_back %.0f us "
+                                "tail %.0f us mlp %.0f us down %.0f us\n",
+                                li, i, run.rows, us(s0, s1), us(s1, s2), us(s2, s3), us(s3, s4));
+                    }
+                }
+                if (li % 13 == 0) {
+                    const auto c0 = std::chrono::steady_clock::now();
+                    cross_run(i, team->ranks());
+                    fprintf(stderr, "[muse-timing] piped_rest li=%zu i=%zu cross_run %.0f us\n",
+                            li, i, std::chrono::duration<double, std::micro>(
+                                     std::chrono::steady_clock::now() - c0).count());
+                } else {
+                    cross_run(i, team->ranks());
+                }
+            } else {
+                team->take_back(rank, i);
+                attention_tail(p, piped.h + at, piped.y + at, run.rows, mlp_x + at, run.row);
+                {
+                    auto scope = workspace->scope();
+                    auto* mid  = static_cast<__nv_bfloat16*>(
+                        workspace->alloc_bytes(std::size_t(run.rows) * width * 2).data);
+                    mlp_middle(p, mlp_x + at, run.rows, gate_up, mid, false);
+                    project(mid, p.down, down, team->partial(rank) + at, run.rows);
+                }
+                cross_run(i, team->ranks());
             }
-            cross_run(i, team->ranks());
         }
         piped.block = std::ptrdiff_t(li);
     }
@@ -1939,11 +2368,15 @@ struct Executor::Impl {
             auto* y = static_cast<float*>(workspace->alloc_bytes(std::size_t(t) * hidden * 4).data);
             if (team != nullptr) {
                 if (kv_heads > 0) { project(gated, p.output, output, team->partial(rank), t); }
+                timing_begin();
                 team->exchange(rank, y, std::int64_t(t) * hidden, attending, partials);
+                timing_mark("exchange");
             } else {
                 project(gated, p.output, output, y, t, gemv_order);
             }
+            timing_begin();
             attention_tail(p, h, y, t, mlp_x);
+            timing_mark("attn_tail");
         }
         auto scope = workspace->scope();
         auto* mid =
@@ -1958,11 +2391,15 @@ struct Executor::Impl {
         if (team != nullptr) {
             // Every rank's partial of its run of the middle rows, summed in FP32 into y.
             project(mid, p.down, down, team->partial(rank), t);
+            timing_begin();
             team->exchange(rank, y, std::int64_t(t) * hidden, team->ranks(), partials);
+            timing_mark("exchange");
         } else {
             project(mid, p.down, down, y, t, gemv_order);
         }
+        timing_begin();
         mlp_tail(li, h, y, t, x, final_f32);
+        timing_mark("mlp_tail");
     }
 
     // The head of `rows` final-normed rows x into logits_bf16 columns [first, first + rows), on
@@ -1974,14 +2411,64 @@ struct Executor::Impl {
             auto scope  = workspace->scope();
             auto* plane =
                 static_cast<float*>(workspace->alloc_bytes(std::size_t(n) * head_rows * 4).data);
-            project(rows_x + std::int64_t(at) * hidden, head, plane, n, gemv_order);
             const std::size_t bytes = std::size_t(n) * head_valid * sizeof(__nv_bfloat16);
             auto* out               = static_cast<__nv_bfloat16*>(
                 root() ? static_cast<void*>(static_cast<__nv_bfloat16*>(logits_bf16.p) +
                                             std::int64_t(first + at) * vocab)
                        : workspace->alloc_bytes(bytes).data);
-            kernels::softcap(plane, head_rows, head_valid, n, multiplier, cap, out,
-                             root() ? vocab : head_valid, stream);
+            // NINFER_MUSE_VOLTA_PREFILL: on an sm_70 card a wide pass over this rank's head
+            // shard runs the QPN-K64 LM head (volta/nvfp4_lm_head.h): it
+            // folds the weight divisor, the output multiplier and the tanh softcap into its
+            // HMMA kernels and writes the capped FP32 [n][head_valid] plane directly, which the
+            // BF16 conversion below turns into `out`. The rows carry no prescale (inv_sx = 1),
+            // as the BF16->FP16 staging is exact; the host chunks T > 16 into <= 16-token
+            // launches itself, so only one chunk's raw FP16 logits are staged. Divided heads,
+            // gemv order and every other route keep project + softcap.
+            // The kernel works on this rank's shard alone (`valid_vocab` = head_valid, no
+            // absolute column offset), so any fully valid shard takes it; the FP32 plane
+            // lands densely in a workspace segment and, on a divided root rank, is copied
+            // row by row into `out` at the vocab pitch before gather_logits collects peers.
+            if (volta_route_ok() && n >= 16 && !gemv_order && cap > 0.0f &&
+                head_valid == head_rows && !head.scaled_hadamard.input) {
+                if (const volta::VoltaNvfp4Matrix* mat = volta_matrix(head.weight)) {
+                    half* x_f16 = static_cast<half*>(
+                        volta_stage(volta_x_f16, std::size_t(n) * hidden * sizeof(half)));
+                    timing_begin();
+                    volta::volta_prefill_bf16_to_fp16(rows_x + std::int64_t(at) * hidden, x_f16,
+                                                      std::int64_t(n) * hidden, stream);
+                    float* inv_sx = static_cast<float*>(volta_stage(volta_inv_sh, std::size_t(n) * 4));
+                    std::array<float, kHeadRows> ones{};
+                    std::fill(ones.begin(), ones.begin() + n, 1.0f);
+                    CUDA_CHECK(cudaMemcpyAsync(inv_sx, ones.data(), std::size_t(n) * 4,
+                                               cudaMemcpyHostToDevice, stream));
+                    half* raw = static_cast<half*>(volta_stage(
+                        volta_out_f16, std::size_t(16) * head_rows * sizeof(half)));
+                    volta::nvfp4_lm_head_softcap(x_f16, inv_sx, *mat, head_valid, multiplier, cap,
+                                                 n, plane, nullptr, raw,
+                                                 std::size_t(16) * head_rows * sizeof(half), stream);
+                    if (root() && model.head_divided()) {
+                        auto* seg = static_cast<__nv_bfloat16*>(
+                            workspace->alloc_bytes(bytes).data);
+                        kernels::f32_to_bf16(plane, seg, std::int64_t(n) * head_valid, stream);
+                        CUDA_CHECK(cudaMemcpy2DAsync(
+                            out, std::size_t(vocab) * sizeof(__nv_bfloat16), seg,
+                            std::size_t(head_valid) * sizeof(__nv_bfloat16),
+                            std::size_t(head_valid) * sizeof(__nv_bfloat16), std::size_t(n),
+                            cudaMemcpyDeviceToDevice, stream));
+                    } else {
+                        kernels::f32_to_bf16(plane, out, std::int64_t(n) * head_valid, stream);
+                    }
+                    timing_mark("volta_head");
+                } else {
+                    project(rows_x + std::int64_t(at) * hidden, head, plane, n, gemv_order);
+                    kernels::softcap(plane, head_rows, head_valid, n, multiplier, cap, out,
+                                     root() ? vocab : head_valid, stream);
+                }
+            } else {
+                project(rows_x + std::int64_t(at) * hidden, head, plane, n, gemv_order);
+                kernels::softcap(plane, head_rows, head_valid, n, multiplier, cap, out,
+                                 root() ? vocab : head_valid, stream);
+            }
             if (model.head_divided()) { gather_logits(out, n, root() ? 0 : bytes); }
         }
     }
@@ -2051,7 +2538,28 @@ struct Executor::Impl {
                                                 .t          = t,
                                                 .logit_rows = int(logit_rows),
                                                 .state_at   = state_at}};
+        if (timing_enabled_) {
+            if (chunk_start_ == nullptr) {
+                CUDA_CHECK(cudaEventCreate(&chunk_start_));
+                CUDA_CHECK(cudaEventCreate(&chunk_end_));
+            }
+            CUDA_CHECK(cudaEventRecord(chunk_start_, stream));
+        }
+        const auto host_t0 = std::chrono::steady_clock::now();
         pass(pieces, tokens, branches, shared, score);
+        if (timing_enabled_) {
+            fprintf(stderr, "[muse-timing] chunk t=%d host_wall %.1f ms\n", t,
+                    std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - host_t0).count());
+        }
+        if (timing_enabled_) {
+            CUDA_CHECK(cudaEventRecord(chunk_end_, stream));
+            CUDA_CHECK(cudaEventSynchronize(chunk_end_));
+            float ms = 0.0F;
+            CUDA_CHECK(cudaEventElapsedTime(&ms, chunk_start_, chunk_end_));
+            fprintf(stderr, "[muse-timing] chunk t=%d total %.1f ms\n", t, double(ms));
+        }
+        timing_flush(t);
     }
 
     void forward_pieces(std::span<const PromptPiece> in) {
@@ -2181,9 +2689,19 @@ struct Executor::Impl {
                 Int8Matrix none;
                 for (std::size_t i = 0; i < piped.runs.size(); ++i) {
                     settle_run(i);
+                    timing_begin();
                     cross_attention(p, nullptr, i, none);
+                    timing_mark("cross_attn");
                 }
-                piped_rest(li, mlp_x);
+                const auto pr_t0 = std::chrono::steady_clock::now();
+            loop_begin();
+            piped_rest(li, mlp_x);
+            loop_mark("piped_rest_total");
+            if (timing_enabled_) {
+                fprintf(stderr, "[muse-timing] piped_rest host_wall %.1f ms\n",
+                        std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - pr_t0).count());
+            }
             }
             return true;
         }
@@ -2249,9 +2767,12 @@ struct Executor::Impl {
             g.width       = q_floats;
             g.tokens      = rows;
             g.out         = gated + std::int64_t(row) * q_floats;
-            kernels::gate(g, stream);
+            timing_begin();
+                kernels::gate(g, stream);
+                timing_mark("gate");
         };
         bool fmm_gated = false; // the piece's rows already gated by the FMM-2 kernel
+        loop_begin();
         for (const PassPiece& pc : pieces) {
             const int first = int(pc.first);
             kernels::QkvArgs qa;
@@ -2286,9 +2807,13 @@ struct Executor::Impl {
                 qa.sequence                  = 0;
                 qa.head_stride               = head_dim;
                 qa.slots                     = static_cast<const std::int32_t*>(d_row_slots.p);
+                timing_begin();
                 kernels::qkv_post(qa, stream);
+                timing_mark("qkv_post");
+                timing_begin();
                 sealed_piece(p, pc, qa.q_out, k, v, d_pos + pc.row, branches, shared,
                              attends ? gated + std::int64_t(pc.row) * q_floats : nullptr);
+                timing_mark("sealed_piece");
                 continue;
             }
             kernels::RingCopyArgs keep;
@@ -2305,7 +2830,9 @@ struct Executor::Impl {
                 keep.dst_ring        = prefill_ring;
                 keep.begin           = std::max(0, first - window);
                 keep.end             = first;
+                timing_begin();
                 kernels::ring_copy(keep, stream);
+                timing_mark("ring_copy");
                 qa.k_cache     = static_cast<__half*>(staging_k.p);
                 qa.v_cache     = static_cast<__half*>(staging_v.p);
                 qa.sequence    = 0;
@@ -2320,7 +2847,7 @@ struct Executor::Impl {
                 qa.seq_stride  = 0;
                 qa.head_stride = p.head_stride;
             }
-            if (!runs_attend) { kernels::qkv_post(qa, stream); }
+            if (!runs_attend) { timing_begin(); kernels::qkv_post(qa, stream); timing_mark("qkv_post"); }
             if (fmm_prefill_ && p.full) {
                 // The F16 rows qkv_post just wrote, into the dense shadow the FMM-2
                 // kernels read. qa.k_cache/v_cache address slots by position.
@@ -2346,7 +2873,9 @@ struct Executor::Impl {
                     stats.max_abs = static_cast<float*>(p.screen_max.p);
                 }
                 fill_fmm(stats, p);
-                kernels::update_page_stats_f16(stats, stream);
+                timing_begin();
+                    kernels::update_page_stats_f16(stats, stream);
+                    timing_mark("page_stats");
                 if (fmm_stats(p)) {
                     kernels::PageStatsV16Args vstats;
                     vstats.v_cache     = qa.v_cache;
@@ -2359,14 +2888,18 @@ struct Executor::Impl {
                     vstats.heads       = kv_heads;
                     vstats.pages       = screen_pages(p);
                     vstats.vmean       = static_cast<float*>(p.fmm_vmean.p);
+                    timing_begin();
                     kernels::update_page_vmean_f16(vstats, stream);
+                    timing_mark("page_stats");
                 }
             }
             if (quantized) {
                 // The piece's rows into the planes (slot = position, a branch pass's too), then
                 // every row up to the piece's end back into the staging as the planes hold them.
+                timing_begin();
                 store_rows(p, full_k, full_v, p.head_stride, first, pc.t, first,
                            int(pc.sequence), nullptr, nullptr);
+                timing_mark("store_rows");
                 if (screen_stats(p) || fmm_stats(p)) {
                     kernels::PageStatsPlaneArgs stats;
                     stats.k_plane  = p.k_plane;
@@ -2380,7 +2913,9 @@ struct Executor::Impl {
                         stats.max_abs = static_cast<float*>(p.screen_max.p);
                     }
                     fill_fmm(stats, p);
+                    timing_begin();
                     kernels::update_page_stats_plane(stats, stream);
+                    timing_mark("page_stats_plane");
                     if (fmm_stats(p)) {
                         kernels::PageStatsVPlaneArgs vstats;
                         vstats.v_plane   = p.v_plane;
@@ -2390,7 +2925,9 @@ struct Executor::Impl {
                         vstats.heads     = kv_heads;
                         vstats.pages     = screen_pages(p);
                         vstats.vmean     = static_cast<float*>(p.fmm_vmean.p);
-                        kernels::update_page_vmean_plane(vstats, stream);
+                        timing_begin();
+                    kernels::update_page_vmean_plane(vstats, stream);
+                    timing_mark("page_stats_plane");
                     }
                 }
                 for (const auto& [plane, dst] :
@@ -2404,13 +2941,17 @@ struct Executor::Impl {
                     load.heads           = kv_heads;
                     load.dst             = const_cast<__half*>(dst);
                     load.dst_head_stride = p.head_stride;
+                    timing_begin();
                     kernels::kv_load(load, stream);
+                    timing_mark("kv_load");
                 }
             }
             if (!attends) { continue; }
             float* piece_q = q + std::int64_t(pc.row) * q_floats;
             if (quantized && p.k_plane.rotated) {
+                timing_begin();
                 ops::kv128::rotate_queries(piece_q, std::int64_t(pc.t) * query_heads, stream);
+                timing_mark("rotate_queries");
             }
             gguf::FlashAttentionArgs fa;
             fa.head_dim       = head_dim;
@@ -2445,7 +2986,9 @@ struct Executor::Impl {
                     run_qa.q_out     = qa.q_out + std::int64_t(row) * q_floats;
                     run_qa.positions = qa.positions + row;
                     run_qa.tokens    = rows;
+                    timing_begin();
                     kernels::qkv_post(run_qa, stream);
+                    timing_mark("qkv_post");
                     if (p.full && (screen_stats(p) || fmm_stats(p))) {
                         kernels::PageStatsF16Args stats;
                         stats.k_cache     = run_qa.k_cache;
@@ -2462,7 +3005,9 @@ struct Executor::Impl {
                             stats.max_abs = static_cast<float*>(p.screen_max.p);
                         }
                         fill_fmm(stats, p);
-                        kernels::update_page_stats_f16(stats, stream);
+                        timing_begin();
+                    kernels::update_page_stats_f16(stats, stream);
+                    timing_mark("page_stats");
                         if (fmm_stats(p)) {
                             kernels::PageStatsV16Args vstats;
                             vstats.v_cache     = run_qa.v_cache;
@@ -2475,7 +3020,9 @@ struct Executor::Impl {
                             vstats.heads       = kv_heads;
                             vstats.pages       = screen_pages(p);
                             vstats.vmean       = static_cast<float*>(p.fmm_vmean.p);
-                            kernels::update_page_vmean_f16(vstats, stream);
+                            timing_begin();
+                    kernels::update_page_vmean_f16(vstats, stream);
+                    timing_mark("page_stats");
                         }
                     }
                     auto run_fa           = fa;
@@ -2486,20 +3033,30 @@ struct Executor::Impl {
                     run_fa.windows        = fa.windows + 2 * std::int64_t(row / tile);
                     run_fa.first_position = first + row;
                     run_fa.tokens         = rows;
+                    timing_begin();
                     gguf::flash_attention(run_fa, fa_space, fa_bytes, stream);
+                    timing_mark("attn_fa");
                     gate_rows(row, rows);
+                    timing_begin();
                     cross_attention(p, gated, i, output);
+                    timing_mark("cross_attn");
                 }
                 piped.block = -1;
             } else if (fmm_prefill_ && p.full && pieces.size() == 1 && !branching &&
                        pc.sequence == 0 && first >= fmm_adapter::kMinActivatePos) {
+                timing_begin();
                 fmm_gated = fmm_attend_piece(li, p, pc, first, piece_q,
                                              qkvg + std::int64_t(pc.row) * qkvg_rows,
                                              gated + std::int64_t(pc.row) * q_floats,
                                              d_pos + pc.row);
-                if (!fmm_gated) { gguf::flash_attention(fa, fa_space, fa_bytes, stream); }
-            } else {
+                timing_mark("fmm_attend");
+                if (!fmm_gated) { timing_begin();
                 gguf::flash_attention(fa, fa_space, fa_bytes, stream);
+                timing_mark("attn_fa"); }
+            } else {
+                timing_begin();
+                gguf::flash_attention(fa, fa_space, fa_bytes, stream);
+                timing_mark("attn_fa");
             }
             // The window that ends the sequence's rows of the piece goes back: all of them, or a
             // branch pass's shared rows (the branches' rows lie past them, later in the ring).
@@ -2514,23 +3071,38 @@ struct Executor::Impl {
                 back.dst_v = static_cast<__half*>(p.v.p) + seq_offset;
                 back.begin = std::max(0, kept - window);
                 back.end   = kept;
+                timing_begin();
                 kernels::ring_copy(back, stream);
+                timing_mark("ring_copy");
             }
         }
+        loop_mark("piece_loop");
         if (!attends) { return false; }
         if (!runs_attend && !fmm_gated) { gate_rows(0, t); }
         const int tap = spine ? spine_tap_after[li] : -1;
         if (piped.runs.empty()) {
+            loop_begin();
             block_rest(li, h, gated, t, x, mlp_x, final_f32);
+            loop_mark("block_rest_total");
         } else {
             if (!runs_attend) {
                 auto scope  = workspace->scope();
                 auto output = int8_matrix(p.output);
                 for (std::size_t i = 0; i < piped.runs.size(); ++i) {
+                    timing_begin();
                     cross_attention(p, gated, i, output);
+                    timing_mark("cross_attn");
                 }
             }
+            const auto pr_t0 = std::chrono::steady_clock::now();
+            loop_begin();
             piped_rest(li, mlp_x);
+            loop_mark("piped_rest_total");
+            if (timing_enabled_) {
+                fprintf(stderr, "[muse-timing] piped_rest host_wall %.1f ms\n",
+                        std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - pr_t0).count());
+            }
             // The drafter reads the residual after this block, whole.
             if (tap >= 0 && tap_rows > 0) { settle(); }
         }
@@ -2630,7 +3202,9 @@ struct Executor::Impl {
                 throw std::invalid_argument("muse_glimmer forward: context capacity exceeded");
             }
         }
+        timing_begin();
         for (const PassPiece& pc : pieces) { back(pc.sequence, pc.first + std::uint32_t(pc.t)); }
+        timing_mark("back");
         std::vector<std::int32_t> pos(t);
         for (const PassPiece& pc : pieces) {
             for (int i = 0; i < pc.t; ++i) { pos[pc.row + i] = std::int32_t(pc.first) + i; }
@@ -2657,14 +3231,18 @@ struct Executor::Impl {
                 std::fill_n(row_sequences.begin() + pc.row, pc.t, std::int32_t(pc.sequence));
             }
         }
+        timing_begin();
         stage(tokens, pos, row_sequences, slots, starts);
+        timing_mark("stage");
         const auto* d_branch_starts =
             branching ? static_cast<const std::int32_t*>(d_starts.p) : nullptr;
         const auto* d_pos = static_cast<const std::int32_t*>(d_positions.p);
         workspace->reset();
         auto scope = workspace->scope();
         auto* h    = static_cast<float*>(workspace->alloc_bytes(std::size_t(t) * hidden * 4).data);
+        timing_begin();
         embed(t, h);
+        timing_mark("embed");
         if (receives_media) {
             // Branch rows continue the sequence with proposed tokens: only a chunk's shared rows
             // can be a prompt's media.
@@ -2682,6 +3260,7 @@ struct Executor::Impl {
         auto* mask_full     = static_cast<__half*>(this->mask_full.p);
         std::size_t mask_at = 0;
         int widest          = 0;
+        timing_begin();
         for (PassPiece& pc : pieces) {
             pc.full_slots = int(round_up(pc.first + std::uint32_t(pc.t), 256));
             pc.mask_at    = mask_at;
@@ -2694,13 +3273,18 @@ struct Executor::Impl {
             kernels::build_mask(mask_full + pc.mask_at, pc.t, pc.full_slots, int(pc.first), 0, 0,
                                 stream, d_branch_starts, int(shared));
         }
+        timing_mark("build_mask");
+        timing_begin();
         const Windows windows = attention_windows(pieces, t, mask_ring, mask_full);
+        timing_mark("attn_windows");
         // Each block's normalized input rows; after the last block, the final-normed rows.
         auto* x = static_cast<__nv_bfloat16*>(
             workspace->alloc_bytes(std::size_t(t) * hidden * 2).data);
         auto* mlp_x = static_cast<__nv_bfloat16*>(
             workspace->alloc_bytes(std::size_t(t) * hidden * 2).data);
+        timing_begin();
         kernels::rms_norm(h, layers.front().input_norm, hidden, t, eps, x, nullptr, stream);
+        timing_mark("rms_norm");
         // The drafter's taps of the rows each piece keeps (a branch pass's shared rows), those
         // within its window before `state_at` (or the end of the kept rows): earlier positions
         // leave the ring before any checkpoint or draft reads them. The pass stores one run of
@@ -2924,7 +3508,9 @@ struct Executor::Impl {
                         stats.max_abs = static_cast<float*>(p.screen_max.p);
                     }
                     fill_fmm(stats, p);
+                    timing_begin();
                     kernels::update_page_stats_plane(stats, stream);
+                    timing_mark("page_stats_plane");
                     if (fmm_stats(p)) {
                         kernels::PageStatsVPlaneArgs vstats;
                         vstats.v_plane   = p.v_plane;
@@ -2934,7 +3520,9 @@ struct Executor::Impl {
                         vstats.heads     = kv_heads;
                         vstats.pages     = screen_pages(p);
                         vstats.vmean     = static_cast<float*>(p.fmm_vmean.p);
-                        kernels::update_page_vmean_plane(vstats, stream);
+                        timing_begin();
+                    kernels::update_page_vmean_plane(vstats, stream);
+                    timing_mark("page_stats_plane");
                     }
                 }
             } else {
@@ -2978,7 +3566,9 @@ struct Executor::Impl {
                         stats.max_abs = static_cast<float*>(p.screen_max.p);
                     }
                     fill_fmm(stats, p);
+                    timing_begin();
                     kernels::update_page_stats_f16(stats, stream);
+                    timing_mark("page_stats");
                     if (fmm_stats(p)) {
                         kernels::PageStatsV16Args vstats;
                         vstats.v_cache     = qa.v_cache;
@@ -2991,7 +3581,9 @@ struct Executor::Impl {
                         vstats.heads       = kv_heads;
                         vstats.pages       = screen_pages(p);
                         vstats.vmean       = static_cast<float*>(p.fmm_vmean.p);
-                        kernels::update_page_vmean_f16(vstats, stream);
+                        timing_begin();
+                    kernels::update_page_vmean_f16(vstats, stream);
+                    timing_mark("page_stats");
                     }
                 }
             }
@@ -3011,7 +3603,9 @@ struct Executor::Impl {
                 g.width       = q_floats;
                 g.tokens      = b;
                 g.out         = gated;
+                timing_begin();
                 kernels::gate(g, stream);
+                timing_mark("gate");
             } else {
                 decode_planes(p, q, qkvg, b, gated, pair_rows, tree);
             }

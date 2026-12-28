@@ -9,6 +9,12 @@ ninfer_add_test(ninfer_muse_kernels_test
 set_tests_properties(ninfer_muse_kernels_test PROPERTIES SKIP_RETURN_CODE 77)
 ninfer_op_oracle_options(ninfer_muse_kernels_test)
 
+ninfer_add_test(ninfer_muse_volta_port_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_volta_port.cpp"
+  LIBRARIES ninfer_model_runtime)
+set_tests_properties(ninfer_muse_volta_port_test PROPERTIES SKIP_RETURN_CODE 77)
+ninfer_op_oracle_options(ninfer_muse_volta_port_test)
+
 ninfer_add_test(ninfer_muse_rank_team_test STANDALONE
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_rank_team.cpp"
   LIBRARIES ninfer_model_runtime)
