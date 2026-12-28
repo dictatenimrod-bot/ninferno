@@ -35,6 +35,11 @@ void copy_floats(const float* src, float* dst, std::int64_t n, cudaStream_t stre
 void steer_add(float* h, const float* dir, int hidden, int tokens, float alpha,
                cudaStream_t stream);
 
+// Probe: set *hit (device int, zeroed by the caller) to 1 if the LAST row of the FP32
+// residual [T][hidden] has dot(row, key) > threshold.
+void probe_hit(const float* h, const float* key, int hidden, int tokens, float threshold,
+               int* hit, cudaStream_t stream);
+
 // out[t][i] = bf16(x[t][i] * rsqrt(mean_i x[t]^2 + eps) * w[i]); w null: no gamma. With q, the
 // same rows also (or, with out null, only) in q8_1 form.
 void rms_norm(const float* x, const float* w, int hidden, int tokens, float eps,

@@ -1525,6 +1525,29 @@ void copy_floats(const float* src, float* dst, std::int64_t n, cudaStream_t stre
     check_launch("copy floats");
 }
 
+// Single block: dot of the LAST residual row with the key; if it beats the threshold, raise
+// the hit flag. Only the last row carries the completed question (earlier rows are shared
+// prefix and separate nothing), so any-row matching false-hits on the weather control.
+__global__ void probe_hit_kernel(const float* __restrict__ h, const float* __restrict__ key,
+                                 int hidden, int tokens, float threshold, int* hit) {
+    ninfer::pdl::arch_enter_glue();
+    const float* row = h + std::int64_t(tokens - 1) * hidden;
+    float s          = 0.0f;
+    for (int i = threadIdx.x; i < hidden; i += blockDim.x) { s += row[i] * key[i]; }
+    const float total = block_sum(s); // every thread must reach the barriers
+    if (threadIdx.x == 0 && total > threshold) { *hit = 1; }
+}
+
+void probe_hit(const float* h, const float* key, int hidden, int tokens, float threshold,
+               int* hit, cudaStream_t stream) {
+    if (h == nullptr || key == nullptr || hit == nullptr || hidden <= 0 || tokens <= 0) {
+        return;
+    }
+    ninfer::pdl::launch_arch(dim3(1), dim3(256), 0, stream, probe_hit_kernel, h, key, hidden,
+                             tokens, threshold, hit);
+    check_launch("probe hit");
+}
+
 void steer_add(float* h, const float* dir, int hidden, int tokens, float alpha,
                cudaStream_t stream) {
     if (h == nullptr || dir == nullptr || hidden <= 0 || hidden % 4 != 0 || tokens <= 0 ||
