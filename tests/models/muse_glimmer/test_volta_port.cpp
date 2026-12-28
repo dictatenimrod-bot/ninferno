@@ -12,6 +12,11 @@
 //    the fused kernel's own FP16 output at the same shape.
 //  - prepack roundtrip: the QPN-K64 planes dequantized back to FP16 weights, versus the direct
 //    CPU decode of the native codes and scales -- exact at the test's shapes.
+//  - fused LM head softcap: the QPN-K64 head's small-T route (T = 1, 4, 16; multipliers 1.0 and
+//    0.7, softcap 30, valid_vocab = n, inv_sx all ones as the executor's head_logits stages),
+//    versus the native codes and scales decoded on the CPU, dotted with x and capped on the
+//    host; the T > 1 route stages its raw logits in FP16 before the cap, the T = 1 route
+//    keeps everything in FP32.
 //  - fused QK-norm + NeoX RoPE + FP16 KV append at the model's real head shape (32 query heads
 //    over 2 KV heads of width 128, stride 8704 -- the kernel's fixed layout), versus a weightless
 //    RMSNorm + NeoX rotation on the CPU, with and without the rotation; the V rows copied
@@ -23,6 +28,7 @@
 
 #include "core/device_buffer.h"
 #include "models/muse_glimmer/volta/norms_rope.h"
+#include "models/muse_glimmer/volta/nvfp4_lm_head.h"
 #include "models/muse_glimmer/volta/nvfp4_prefill.h"
 #include "models/muse_glimmer/volta/prefill_glue.h"
 
@@ -367,6 +373,80 @@ void prepack_roundtrip_case(std::mt19937& rng) {
                            ", max err " + num(worst));
 }
 
+// ---- fused LM head: QPN-K64 softcap logits versus the CPU decode ------------------------------------------------
+
+// The Volta LM head's small-T route, at the shapes the prefill decoder calls it with per chunk:
+// the QPN-K64 head's capped logits versus the native codes and scales decoded on the CPU,
+// dotted with x and capped on the host. The T = 1 kernel folds the divisor, inv_sx, the output
+// multiplier and the tanh softcap into one FP32 chain; T = 2..16 stages the raw logits in FP16
+// (the divisor fold is exact at kInvDiv) and the epilogue applies the multiplier and cap to
+// them. inv_sx is all ones and valid_vocab = n, exactly as the executor's head_logits builds
+// them (the BF16->FP16 staging is exact, so the rows carry no prescale).
+void lm_head_softcap_case(std::mt19937& rng) {
+    constexpr int n = 256, k = 512;
+    constexpr float softcap = 30.0f;
+    std::vector<std::uint8_t> codes, scales;
+    fill_native_nvfp4(rng, n, k, codes, scales);
+    const auto w = native_weights(codes, scales, n, k, kInvDiv);
+    std::normal_distribution<float> normal(0.0f, 1.0f);
+    auto d_codes = upload(codes), d_scales = upload(scales);
+    DeviceBuffer d_pack(std::size_t(n) * k / 2), d_pack_s(std::size_t(n) * k / 16);
+    vt::volta_nvfp4_prepack(d_codes.p, d_scales.p, d_pack.p, d_pack_s.p, n, k, nullptr);
+    const vt::VoltaNvfp4Matrix head{.codes = static_cast<const std::uint8_t*>(d_pack.p),
+                                    .scales = static_cast<const std::uint8_t*>(d_pack_s.p),
+                                    .inv_weight_divisor = kInvDiv,
+                                    .n                  = n,
+                                    .k                  = k,
+                                    .prepacked          = true};
+    // The executor's sizing: 16 chunks' worth of raw FP16 logits (the T = 1 route ignores it).
+    DeviceBuffer d_ws(std::size_t(16) * n * sizeof(half));
+    for (const int m : {1, 4, 16}) {
+        for (const float multiplier : {1.0f, 0.7f}) {
+            std::vector<half> x(std::size_t(m) * k);
+            for (auto& v : x) { v = __float2half(normal(rng)); }
+            std::vector<float> ones(std::size_t(m), 1.0f);
+            auto d_x      = upload(x);
+            auto d_inv_sx = upload(ones);
+            DeviceBuffer d_logits(std::size_t(m) * n * 4);
+            vt::nvfp4_lm_head_softcap(ptr<half>(d_x), ptr<float>(d_inv_sx), head, n, multiplier,
+                                      softcap, m, ptr<float>(d_logits), nullptr, d_ws.p,
+                                      d_ws.bytes, nullptr);
+            check(cudaDeviceSynchronize(), "nvfp4 lm head softcap");
+            const auto got = download<float>(d_logits, std::size_t(m) * n);
+            bool        ok = true;
+            double      worst_rel = 0, worst_abs = 0;
+            for (int i = 0; i < m; ++i) {
+                for (int j = 0; j < n; ++j) {
+                    double dot = 0;
+                    for (int kk = 0; kk < k; ++kk) {
+                        dot += double(__half2float(x[std::size_t(i) * k + kk])) *
+                               w[std::size_t(j) * k + kk];
+                    }
+                    // The T > 1 route rounds the raw logits through FP16 before the cap, the
+                    // T = 1 route does not; the reference follows each route.
+                    const double raw =
+                        m == 1 ? dot : double(__half2float(__float2half(float(dot))));
+                    const double want =
+                        softcap * std::tanh(double(multiplier) * raw / double(softcap));
+                    const double e = std::fabs(double(got[std::size_t(i) * n + j]) - want);
+                    // The T = 1 kernel accumulates its K16 groups in half2 and the T > 1
+                    // kernels stage the raw logits in FP16, so near-zero logits carry rounding
+                    // noise of order 1e-2 that a relative bound alone would flake on: rel 2e-2
+                    // for the bulk, abs 0.1 (~cap/300) for the rest. A layout or formula
+                    // mistake would move logits by O(1) and fail both.
+                    ok &= e <= 2e-2 * (std::fabs(want) + 1e-3) || e <= 0.1;
+                    worst_abs = std::max(worst_abs, e);
+                    worst_rel = std::max(worst_rel, e / (std::fabs(want) + 1e-3));
+                }
+            }
+            report(ok, "nvfp4 lm head softcap M=" + std::to_string(m) + " N=" +
+                           std::to_string(n) + " K=" + std::to_string(k) + " mult=" +
+                           num(multiplier) + " cap=" + num(softcap) + ": max rel " +
+                           num(worst_rel) + ", max abs " + num(worst_abs));
+        }
+    }
+}
+
 // ---- fused QK-norm + NeoX RoPE + KV append -------------------------------------------------------------------
 
 void qknorm_rope_case(std::mt19937& rng) {
@@ -479,6 +559,7 @@ int main() {
         prepack_swiglu_case(rng);
         plain_gemm_swiglu_case(rng);
         prepack_roundtrip_case(rng);
+        lm_head_softcap_case(rng);
         qknorm_rope_case(rng);
     } catch (const std::exception& error) {
         std::cout << "FAIL " << error.what() << '\n';
