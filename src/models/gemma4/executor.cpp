@@ -39,6 +39,9 @@
 
 #include <cuda_fp16.h>
 
+#include <fstream>
+#include <iostream>
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -344,6 +347,21 @@ struct Executor::Impl {
     // The blocks run a prompt chunk (forward), not a decode or verification pass, whose routers
     // take the route bias (ExecutorOptions::expert_route_bias).
     bool prompt_pass = false;
+    // NINFER_GEMMA4_DUMP_HIDDEN=<path>:<layers> (default off): dump each prompt
+    // block's residual h (FP32 [T][H]) to a file for hidden-state analysis.
+    std::string dump_hidden_path_;
+    std::string dump_hidden_layers_; // "all" or comma-separated layer indices
+    std::vector<char> dump_hidden_selected_;
+    std::ofstream dump_hidden_file_;
+    void* dump_hidden_host_ = nullptr;
+    std::size_t dump_hidden_host_bytes_ = 0;
+    int dump_forward_depth_ = 0; // > 0 only inside Impl::forward (initial prompt prefill)
+    // NINFER_GEMMA4_LOGIT_LENS=<layers> (default off): after each prompt block,
+    // apply the final norm + head to that block's residual and print the top-5
+    // token ids/logits for the last position (logit lens, no training).
+    std::string lens_layers_;
+    std::vector<char> lens_selected_;
+    void* lens_host_ = nullptr; // pinned [vocab] BF16 for the logit lens
     // Block-by-block prompt spans (forward_span): with host or disk experts, every chunk of a span
     // passes a block before any passes the next, so the block's missing experts cross the bus once
     // for the span instead of once a chunk. span_capacity: the most tokens the staging takes for
@@ -471,6 +489,17 @@ struct Executor::Impl {
         growing = !model.expert_banks().empty() && !options.expert_cache_bytes &&
                   !options.kv_page_budget_bytes && vmm::granularity(device_id) != 0;
         hidden      = int(config.hidden_size);
+        if (const char* v = std::getenv("NINFER_GEMMA4_DUMP_HIDDEN")) {
+            const std::string spec(v);
+            const auto colon = spec.find(':');
+            if (colon != std::string::npos && colon > 0 && colon + 1 < spec.size()) {
+                dump_hidden_path_   = spec.substr(0, colon);
+                dump_hidden_layers_ = spec.substr(colon + 1);
+            }
+        }
+        if (const char* v = std::getenv("NINFER_GEMMA4_LOGIT_LENS")) {
+            if (*v != '\0') { lens_layers_ = v; }
+        }
         query_heads = int(config.num_attention_heads);
         vocab       = int(config.vocab_size);
         eps         = config.rms_norm_eps;
@@ -2106,6 +2135,114 @@ struct Executor::Impl {
                          std::uint32_t(lo - base), stream);
     }
 
+    // Dump block `layer`'s residual h (FP32 [T][H], rows starting at position
+    // `first`) to the hidden-dump file, for prompt passes on rank 0 only.
+    // Format: header line, then per record "L <layer> <first> <t>" and raw bytes.
+    void dump_hidden(std::size_t layer, const float* h, int t, int first) {
+        if (dump_hidden_path_.empty() || dump_forward_depth_ == 0 || active_rank_ != 0 || t <= 0) {
+            return;
+        }
+        cudaStreamCaptureStatus capture;
+        if (cudaStreamIsCapturing(stream, &capture) == cudaSuccess &&
+            capture == cudaStreamCaptureStatusActive) {
+            return;
+        }
+        if (dump_hidden_selected_.empty()) {
+            dump_hidden_selected_.assign(layers.size(), 0);
+            if (dump_hidden_layers_ == "all") {
+                std::fill(dump_hidden_selected_.begin(), dump_hidden_selected_.end(), 1);
+            } else {
+                std::size_t at = 0;
+                while (at <= dump_hidden_layers_.size()) {
+                    const auto comma = dump_hidden_layers_.find(',', at);
+                    const auto tok   = dump_hidden_layers_.substr(
+                        at, comma == std::string::npos ? std::string::npos : comma - at);
+                    if (!tok.empty()) {
+                        const auto idx = std::size_t(std::strtoul(tok.c_str(), nullptr, 10));
+                        if (idx < dump_hidden_selected_.size()) { dump_hidden_selected_[idx] = 1; }
+                    }
+                    if (comma == std::string::npos) { break; }
+                    at = comma + 1;
+                }
+            }
+        }
+        if (layer >= dump_hidden_selected_.size() || !dump_hidden_selected_[layer]) { return; }
+        const std::size_t bytes = std::size_t(t) * std::size_t(hidden) * sizeof(float);
+        if (bytes > dump_hidden_host_bytes_) {
+            if (dump_hidden_host_) { cudaFreeHost(dump_hidden_host_); }
+            CUDA_CHECK(cudaHostAlloc(&dump_hidden_host_, bytes, cudaHostAllocDefault));
+            dump_hidden_host_bytes_ = bytes;
+        }
+        CUDA_CHECK(cudaMemcpyAsync(dump_hidden_host_, h, bytes, cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        if (!dump_hidden_file_.is_open()) {
+            dump_hidden_file_.open(dump_hidden_path_, std::ios::binary | std::ios::app);
+            if (!dump_hidden_file_) { return; }
+            dump_hidden_file_ << "# NINFER_GEMMA4_HIDDEN_V1 hidden=" << hidden
+                              << " dtype=FP32 layout=[layer][t][hidden]\n";
+        }
+        dump_hidden_file_ << "L " << layer << ' ' << first << ' ' << t << '\n';
+        dump_hidden_file_.write(static_cast<const char*>(dump_hidden_host_),
+                                std::streamsize(bytes));
+        dump_hidden_file_.flush();
+    }
+
+    // Logit lens: normalize this block's residual with the final norm and run
+    // it through the head; print the top-5 token ids/logits at the last
+    // position. Prompt passes on rank 0 only.
+    void logit_lens(std::size_t layer, const float* h, int t, int first) {
+        if (lens_layers_.empty() || dump_forward_depth_ == 0 || active_rank_ != 0 || t <= 0) {
+            return;
+        }
+        cudaStreamCaptureStatus capture;
+        if (cudaStreamIsCapturing(stream, &capture) == cudaSuccess &&
+            capture == cudaStreamCaptureStatusActive) {
+            return;
+        }
+        if (lens_selected_.empty()) {
+            lens_selected_.assign(layers.size(), 0);
+            if (lens_layers_ == "all") {
+                std::fill(lens_selected_.begin(), lens_selected_.end(), 1);
+            } else {
+                std::size_t at = 0;
+                while (at <= lens_layers_.size()) {
+                    const auto comma = lens_layers_.find(',', at);
+                    const auto tok   = lens_layers_.substr(
+                        at, comma == std::string::npos ? std::string::npos : comma - at);
+                    if (!tok.empty()) {
+                        const auto idx = std::size_t(std::strtoul(tok.c_str(), nullptr, 10));
+                        if (idx < lens_selected_.size()) { lens_selected_[idx] = 1; }
+                    }
+                    if (comma == std::string::npos) { break; }
+                    at = comma + 1;
+                }
+            }
+        }
+        if (layer >= lens_selected_.size() || !lens_selected_[layer]) { return; }
+        auto* rows = static_cast<__nv_bfloat16*>(
+            workspace->alloc_bytes(std::size_t(t) * std::size_t(hidden) * 2).data);
+        kernels::rms_norm(h, final_norm, hidden, t, eps, rows, stream, kernels::Q8Rows{});
+        head_logits(rows + std::int64_t(t - 1) * hidden, 1, 0);
+        if (!lens_host_) {
+            CUDA_CHECK(cudaHostAlloc(&lens_host_, std::size_t(vocab) * 2, cudaHostAllocDefault));
+        }
+        CUDA_CHECK(cudaMemcpyAsync(lens_host_, logits_bf16.p, std::size_t(vocab) * 2,
+                                   cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        auto* lens_host = static_cast<__nv_bfloat16*>(lens_host_);
+        std::vector<std::pair<float, int>> top;
+        for (int i = 0; i < vocab; ++i) {
+            top.emplace_back(__bfloat162float(lens_host[std::size_t(i)]), i);
+        }
+        std::partial_sort(top.begin(), top.begin() + std::min<std::size_t>(5, top.size()),
+                          top.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+        std::cerr << "LENS L" << layer << " pos" << (first + t - 1) << ':';
+        for (std::size_t k = 0; k < std::min<std::size_t>(5, top.size()); ++k) {
+            std::cerr << " " << top[k].second << ':' << top[k].first;
+        }
+        std::cerr << '\n';
+    }
+
     void draft(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> anchors,
                std::uint32_t k, std::span<std::int32_t> drafts, std::span<float> confidence,
                std::span<const ops::SamplingConfig> samplers = {}) {
@@ -3212,6 +3349,11 @@ struct Executor::Impl {
                  std::uint32_t logit_rows, std::span<const ChunkMedia> media = {},
                  std::span<const std::uint32_t> branches = {}, std::uint32_t state_at = 0,
                  runtime::VisionEmbeddingCache* media_cache = nullptr) {
+        ++dump_forward_depth_;
+        struct DumpForwardGuard {
+            Impl* self;
+            ~DumpForwardGuard() { --self->dump_forward_depth_; }
+        } dump_forward_guard{this};
         const int t = int(tokens.size());
         if (std::uint32_t(t) > options.prefill_chunk && media.empty() && branches.empty()) {
             forward_span(sequence, tokens, logit_rows);
@@ -3667,6 +3809,10 @@ struct Executor::Impl {
                        ? nullptr
                        : static_cast<__nv_bfloat16*>(x.data),
                    q8 ? &xq : nullptr);
+        if (!kv_only && !branching && !several) {
+            dump_hidden(li, h, t, pieces.front().first);
+            logit_lens(li, h, t, pieces.front().first);
+        }
         spine_tap(li, h, spine_row, t, spine_row);
         return true;
     }
@@ -3745,7 +3891,10 @@ struct Executor::Impl {
             combine.next_out  = next_out[r];
             combine.next_q    = next_q[r];
             kernels::ffn_combine(combine, stream);
-            if (r == 0) { spine_tap(li, h[r], spine_row, t, spine_row); }
+            if (r == 0) {
+                dump_hidden(li, h[r], t, spine_row);
+                spine_tap(li, h[r], spine_row, t, spine_row);
+            }
         }
     }
 
