@@ -348,7 +348,7 @@ __global__ void dflash2_embed_tokens_kernel(const std::int32_t* __restrict__ tok
 //    out[T, N] = x[T, K] @ W[N, K]^T (FP16 x FP16 -> FP32 acc -> FP16)
 //    4 warps/CTA, 32 output rows/CTA, 100% coalesced 128B warp loads into SMEM!
 // ---------------------------------------------------------------------------
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ == 700
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700
 template <int kWarps>
 __global__ void __launch_bounds__(kWarps * 32, 2)
 dflash2_fp16_hmma_small_t_kernel(const half* __restrict__ x_f16, const half* __restrict__ w_f16,
@@ -769,7 +769,7 @@ __global__ void dflash2_block_qknorm_rope_kernel(const half* __restrict__ q_in,
 //    4 warps/CTA share q_smem[32][65], each warp scans a strided slice of the 2048 ring,
 //    and split==0 warp==0 ALSO attends to the W draft block K/V tokens (non-causal!).
 // ---------------------------------------------------------------------------
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ == 700
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700
 __device__ __forceinline__ void dflash2_hmma_qk8_softmax_smemQ(
     const half2 (&q_tile)[32][kSmemStrideH2], const half2 (&k_tile)[8][kSmemStrideH2],
     const int (&k_pos)[8], int kv_valid_count, int q_pos_lo, int q_pos_hi, bool live_lo,

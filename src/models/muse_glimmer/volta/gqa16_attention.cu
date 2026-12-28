@@ -352,7 +352,7 @@ __device__ __forceinline__ void load_kv_row_warp(half2* __restrict__ smem_row, i
     }
 }
 
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ == 700
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700
 // Bank-conflict-free, zero-spill QK^T + online softmax reading Q from q_tile[32][65].
 __device__ __forceinline__ void volta_hmma_qk8_softmax_smemQ(
     const half2 (&q_tile)[32][kSmemStrideH2], const half2 (&k_tile)[8][kSmemStrideH2], int kv_base,

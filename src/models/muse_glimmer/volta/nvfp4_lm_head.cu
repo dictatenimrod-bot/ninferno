@@ -354,7 +354,7 @@ __global__ void f32_to_prescaled_f16_19968_kernel(const float* __restrict__ h_f3
 //     (union with smem_reduce -> ZERO extra SMEM, 32x fewer L1/L2 transactions!)
 //   - 128-byte coalesced uint4 codes + uint32 scales with 2-stage prefetching!
 // ---------------------------------------------------------------------------
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ == 700
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700
 __device__ __forceinline__ void hmma_group16_smem(std::uint32_t qx, std::uint32_t qy,
                                                   std::uint8_t sb, half2 div_folded,
                                                   const uint4& a0, const uint4& a1,

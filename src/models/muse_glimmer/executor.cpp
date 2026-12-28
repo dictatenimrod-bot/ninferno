@@ -376,6 +376,10 @@ struct Executor::Impl {
         std::size_t pool;  // index into volta_plane_pool_
     };
     std::list<VoltaPlaneEntry> volta_plane_cache;  // front = least recently used
+    // Keyed by the weight's code plane alone: a plane belongs to exactly one matrix in the
+    // current formats (NVFP4 is never sliced, weight_view.cpp:414), so qdata identifies
+    // (scales, n, k, divisor) too. A second view over one plane with another divisor would
+    // collide; do not introduce one without widening this key.
     std::unordered_map<const void*, std::list<VoltaPlaneEntry>::iterator> volta_plane_index;
     // Plane buffers, allocated once and recycled by eviction: a cudaMalloc/cudaFree per
     // repack stalls the host for milliseconds under memory pressure, dwarfing the repack
@@ -513,15 +517,20 @@ struct Executor::Impl {
             const long v = std::strtol(text, &end, 10);
             if (end != text && v > 0) { nvfp4_int8_max_tokens_ = int(v); }
         }
-        if (const char* text = std::getenv("NINFER_MUSE_VOLTA_PREFILL")) {
-            volta_prefill_ = text[0] != '0' && text[0] != '\0';
-        }
-        if (const char* text = std::getenv("NINFER_MUSE_VOLTA_PLAIN_MLP")) {
-            volta_plain_mlp_ = text[0] != '0' && text[0] != '\0';
-        }
-        if (const char* text = std::getenv("NINFER_MUSE_TIMING")) {
-            timing_enabled_ = text[0] != '0' && text[0] != '\0';
-        }
+        // Env booleans, same convention as fmm_stats_enabled(): unset, empty, "0", "off"
+        // or "false" (any case) turn the flag off; anything else turns it on.
+        const auto env_on = [](const char* name) {
+            if (const char* text = std::getenv(name)) {
+                if (text[0] == '\0') { return false; }
+                const std::string v(text);
+                return v != "0" && v != "off" && v != "false" && v != "OFF" && v != "FALSE" &&
+                       v != "no" && v != "NO";
+            }
+            return false;
+        };
+        volta_prefill_   = env_on("NINFER_MUSE_VOLTA_PREFILL");
+        volta_plain_mlp_ = env_on("NINFER_MUSE_VOLTA_PLAIN_MLP");
+        timing_enabled_  = env_on("NINFER_MUSE_TIMING");
         screen_budget_ = kernels::decode_screen_budget();
         fmm_stats_     = kernels::fmm_stats_enabled();
         fmm_prefill_   = fmm_adapter::fmm_prefill_enabled();
@@ -2060,7 +2069,12 @@ struct Executor::Impl {
                     const int n = w.parts[i].weight.n;
                     half* out_f16 = static_cast<half*>(
                         volta_stage(volta_out_f16, std::size_t(t) * n * sizeof(half)));
-                    volta::volta_nvfp4_prefill_gemm(x_f16, *mats[i], out_f16, t, stream);
+                    // Re-fetch at use: packing a later part may have evicted an earlier
+                    // part's cache entry (and reused its pool slot), so a pointer held
+                    // from the eligibility loop above is not guaranteed live here.
+                    const volta::VoltaNvfp4Matrix* mat = volta_matrix(w.parts[i].weight);
+                    if (mat == nullptr) { eligible = false; break; }
+                    volta::volta_nvfp4_prefill_gemm(x_f16, *mat, out_f16, t, stream);
                     float* staged = static_cast<float*>(
                         volta_stage(volta_out_f32, std::size_t(t) * n * sizeof(float)));
                     volta::volta_prefill_f16_to_f32(out_f16, staged, std::int64_t(t) * n, stream);
@@ -2072,8 +2086,12 @@ struct Executor::Impl {
                                                   cudaMemcpyDeviceToDevice, stream));
                     row += n;
                 }
-                timing_mark("volta_joint");
-                return;
+                if (eligible) {
+                    timing_mark("volta_joint");
+                    return;
+                }
+                // A re-fetch lost a pack (capture only): fall through to the GGUF route,
+                // which recomputes the whole call into `out`.
             }
         }
         const Tensor in(const_cast<__nv_bfloat16*>(x), DType::BF16, {w.parts.front().weight.k, t});
