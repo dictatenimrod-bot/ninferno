@@ -370,23 +370,26 @@ struct Executor::Impl {
     float steer_alpha_ = 0.0f;
     std::vector<char> steer_selected_;
     DeviceBuffer steer_dir_;
-    // NINFER_GEMMA4_MEMORY=<keyfile>:<payloadfile>:<probe_layer>:<threshold>:<layers>:<alpha>
-    // (default off): conditional memory. At probe_layer, if any residual row's dot with the
-    // key exceeds the threshold, add alpha * payload to the residual on <layers>. Rank 0,
-    // skipped during CUDA graph capture. Concurrency 1 assumed: the hit is executor state.
-    std::string mem_key_path_;
-    std::string mem_payload_path_;
+    // NINFER_GEMMA4_MEMORIES=<bundle.bin> (default off): conditional memory bundle
+    // (GEMMA4_MEMORIES_V1, see tools/gemma4_memories.py). At probe_layer, the last residual
+    // row is probed against every entry's key; on a hit, alpha * payload is added to the
+    // residual on that entry's layers. Rank 0, skipped during CUDA graph capture.
+    // Concurrency 1 assumed: the hit is executor state.
+    struct MemEntry {
+        std::string name;
+        std::vector<std::uint32_t> layers;
+        DeviceBuffer payload; // key lives in the packed mem_keys_ array
+    };
+    std::string mem_bundle_path_;
     int mem_probe_layer_ = -1;
     float mem_threshold_ = 0.0f;
-    std::string mem_layers_;
-    float mem_alpha_ = 0.0f;
-    std::vector<char> mem_selected_;
-    DeviceBuffer mem_key_;
-    DeviceBuffer mem_payload_;
-    DeviceBuffer mem_hit_buf_; // device int, zeroed before each probe
-    int mem_hit_host_ = 0;
-    bool mem_hit_ = false;
-    bool mem_loaded_ = false;
+    float mem_alpha_     = 0.0f;
+    std::vector<MemEntry> mem_entries_;
+    DeviceBuffer mem_keys_;       // [n][hidden] FP32, uploaded once
+    DeviceBuffer mem_scores_buf_; // device float[n], per-key last-row dots
+    int mem_hit_entry_ = -1; // winning entry of the current request, -1 = none
+    bool mem_loaded_   = false;
+    bool mem_disabled_ = false;
     // Block-by-block prompt spans (forward_span): with host or disk experts, every chunk of a span
     // passes a block before any passes the next, so the block's missing experts cross the bus once
     // for the span instead of once a chunk. span_capacity: the most tokens the staging takes for
@@ -525,25 +528,8 @@ struct Executor::Impl {
         if (const char* v = std::getenv("NINFER_GEMMA4_LOGIT_LENS")) {
             if (*v != '\0') { lens_layers_ = v; }
         }
-        if (const char* v = std::getenv("NINFER_GEMMA4_MEMORY")) {
-            const std::string spec(v);
-            std::vector<std::string> fields;
-            std::size_t at = 0;
-            while (true) {
-                const auto colon = spec.find(':', at);
-                fields.push_back(spec.substr(
-                    at, colon == std::string::npos ? std::string::npos : colon - at));
-                if (colon == std::string::npos) { break; }
-                at = colon + 1;
-            }
-            if (fields.size() == 6 && !fields[0].empty() && !fields[1].empty()) {
-                mem_key_path_     = fields[0];
-                mem_payload_path_ = fields[1];
-                mem_probe_layer_  = std::atoi(fields[2].c_str());
-                mem_threshold_    = std::strtof(fields[3].c_str(), nullptr);
-                mem_layers_       = fields[4];
-                mem_alpha_        = std::strtof(fields[5].c_str(), nullptr);
-            }
+        if (const char* v = std::getenv("NINFER_GEMMA4_MEMORIES")) {
+            if (*v != '\0') { mem_bundle_path_ = v; }
         }
         if (const char* v = std::getenv("NINFER_GEMMA4_STEER")) {
             const std::string spec(v);
@@ -2358,95 +2344,116 @@ struct Executor::Impl {
                            stream);
     }
 
-    // Load an FP32 [hidden] direction file into a device buffer; false (and a warning) on
-    // any bad input, so the caller disables the feature.
-    bool load_dir_file(const std::string& path, DeviceBuffer& buf) {
-        std::ifstream in(path, std::ios::binary);
+    // Load a GEMMA4_MEMORIES_V1 bundle (see tools/gemma4_memories.py): magic, version,
+    // n_entries, hidden, probe_layer, threshold, alpha, then per entry: name, layers,
+    // key FP32[hidden], payload FP32[hidden]. Any bad input disables memory with a warning.
+    bool load_memories_bundle() {
+        std::ifstream in(mem_bundle_path_, std::ios::binary);
         if (!in) {
-            std::cerr << "gemma4 memory: cannot open " << path << ", disabled\n";
+            std::cerr << "gemma4 memories: cannot open " << mem_bundle_path_ << ", disabled\n";
             return false;
         }
-        std::vector<float> host(std::size_t{hidden});
-        in.read(reinterpret_cast<char*>(host.data()), std::streamsize(host.size() * 4));
-        if (!in || in.gcount() != std::streamsize(host.size() * 4)) {
-            std::cerr << "gemma4 memory: " << path << " is not hidden=" << hidden << " FP32, "
-                      << "disabled\n";
+        std::uint32_t magic = 0, version = 0, n_entries = 0, bundle_hidden = 0;
+        std::int32_t probe_layer = -1;
+        auto read = [&](void* dst, std::streamsize n) {
+            in.read(static_cast<char*>(dst), n);
+            return bool(in);
+        };
+        if (!read(&magic, 4) || !read(&version, 4) || !read(&n_entries, 4) ||
+            !read(&bundle_hidden, 4) || !read(&probe_layer, 4) || !read(&mem_threshold_, 4) ||
+            !read(&mem_alpha_, 4) || magic != 0x474D454Du || version != 1 || n_entries == 0 ||
+            bundle_hidden != std::uint32_t(hidden)) {
+            std::cerr << "gemma4 memories: " << mem_bundle_path_ << " is not a v1 bundle for "
+                      << "hidden=" << hidden << ", disabled\n";
             return false;
         }
-        buf = DeviceBuffer(std::size_t(hidden) * 4);
-        CUDA_CHECK(cudaMemcpyAsync(static_cast<float*>(buf.p), host.data(),
-                                   std::size_t(hidden) * 4, cudaMemcpyHostToDevice, stream));
+        mem_probe_layer_ = probe_layer;
+        std::vector<float> keys(std::size_t{n_entries} * std::size_t{hidden});
+        mem_entries_.clear();
+        for (std::uint32_t e = 0; e < n_entries; ++e) {
+            MemEntry entry;
+            std::uint32_t name_len = 0, n_layers = 0;
+            if (!read(&name_len, 4) || name_len > 256) { return false; }
+            std::string name(name_len, '\0');
+            if (name_len && !read(name.data(), std::streamsize(name_len))) { return false; }
+            if (!read(&n_layers, 4) || n_layers == 0 || n_layers > 64) { return false; }
+            entry.layers.assign(n_layers, 0);
+            if (!read(entry.layers.data(), std::streamsize(n_layers * 4))) { return false; }
+            std::vector<float> vec(std::size_t{hidden});
+            if (!read(vec.data(), std::streamsize(hidden * 4))) { return false; }
+            std::copy(vec.begin(), vec.end(),
+                      keys.begin() + std::size_t{e} * std::size_t{hidden});
+            entry.name = std::move(name);
+            if (!read(vec.data(), std::streamsize(hidden * 4))) { return false; }
+            entry.payload = DeviceBuffer(std::size_t(hidden) * 4);
+            CUDA_CHECK(cudaMemcpyAsync(static_cast<float*>(entry.payload.p), vec.data(),
+                                       std::size_t(hidden) * 4, cudaMemcpyHostToDevice, stream));
+            mem_entries_.push_back(std::move(entry));
+        }
+        if (!in) { return false; }
+        mem_keys_       = DeviceBuffer(std::size_t{n_entries} * std::size_t{hidden} * 4);
+        mem_scores_buf_ = DeviceBuffer(std::size_t{n_entries} * 4);
+        CUDA_CHECK(cudaMemcpyAsync(static_cast<float*>(mem_keys_.p), keys.data(),
+                                   std::size_t{n_entries} * std::size_t{hidden} * 4,
+                                   cudaMemcpyHostToDevice, stream));
+        std::cerr << "gemma4 memories: " << n_entries << " entries from " << mem_bundle_path_
+                  << " probe=" << mem_probe_layer_ << " threshold=" << mem_threshold_
+                  << " alpha=" << mem_alpha_ << '\n';
         return true;
     }
 
-    // Conditional memory: probe at mem_probe_layer_ (any row's dot with the key above the
-    // threshold), inject the payload on mem_layers_ when hit. Capture guard as in steering.
+    // Conditional memory: probe the last residual row at mem_probe_layer_ against every
+    // entry key; on a hit, remember the first matching entry (sticky for the request).
     void memory_probe(std::size_t layer, const float* h, int t, int first = 0) {
-        if (mem_key_path_.empty() || mem_probe_layer_ < 0 || active_rank_ != 0 || t <= 0) {
+        if (mem_bundle_path_.empty() || mem_disabled_ || active_rank_ != 0 || t <= 0) {
             return;
         }
-        if (layer != std::size_t(mem_probe_layer_)) { return; }
-        if (first == 0) { mem_hit_ = false; } // first chunk of a new request: fresh state
         cudaStreamCaptureStatus capture;
         if (cudaStreamIsCapturing(stream, &capture) == cudaSuccess &&
             capture == cudaStreamCaptureStatusActive) {
             return;
         }
         if (!mem_loaded_) {
-            if (!load_dir_file(mem_key_path_, mem_key_) ||
-                !load_dir_file(mem_payload_path_, mem_payload_)) {
-                mem_key_path_.clear();
-                mem_payload_path_.clear();
+            if (!load_memories_bundle()) {
+                mem_disabled_ = true;
                 return;
             }
-            mem_hit_buf_ = DeviceBuffer(4);
-            mem_loaded_  = true;
-            std::cerr << "gemma4 memory: key=" << mem_key_path_ << " payload=" << mem_payload_path_
-                      << " probe=" << mem_probe_layer_ << " threshold=" << mem_threshold_
-                      << " layers=" << mem_layers_ << " alpha=" << mem_alpha_ << '\n';
+            mem_loaded_ = true;
         }
-        CUDA_CHECK(cudaMemsetAsync(mem_hit_buf_.p, 0, 4, stream));
-        kernels::probe_hit(h, static_cast<const float*>(mem_key_.p), hidden, t, mem_threshold_,
-                           static_cast<int*>(mem_hit_buf_.p), stream);
-        CUDA_CHECK(cudaMemcpyAsync(&mem_hit_host_, mem_hit_buf_.p, 4, cudaMemcpyDeviceToHost,
+        if (layer != std::size_t(mem_probe_layer_)) { return; }
+        if (first == 0) { mem_hit_entry_ = -1; } // first chunk of a new request: fresh state
+        kernels::probe_scores(h, static_cast<const float*>(mem_keys_.p), hidden, t,
+                              int(mem_entries_.size()),
+                              static_cast<float*>(mem_scores_buf_.p), stream);
+        std::vector<float> scores(mem_entries_.size());
+        CUDA_CHECK(cudaMemcpyAsync(scores.data(), mem_scores_buf_.p,
+                                   std::size_t(scores.size()) * 4, cudaMemcpyDeviceToHost,
                                    stream));
         CUDA_CHECK(cudaStreamSynchronize(stream));
-        if (mem_hit_host_ != 0 && !mem_hit_) {
-            std::cerr << "gemma4 memory: HIT at probe layer " << mem_probe_layer_ << '\n';
+        if (mem_hit_entry_ < 0) {
+            auto best = std::max_element(scores.begin(), scores.end());
+            if (best != scores.end() && *best > mem_threshold_) {
+                mem_hit_entry_ = int(std::distance(scores.begin(), best));
+                std::cerr << "gemma4 memory: HIT '" << mem_entries_[std::size_t(mem_hit_entry_)].name
+                          << "' score=" << *best << " at probe layer " << mem_probe_layer_
+                          << '\n';
+            }
         }
-        // Sticky within a forward() call: overlapping chunk passes re-probe, and a pass
-        // that does not cover the trigger position must not clear an earlier hit.
-        mem_hit_ = mem_hit_ || mem_hit_host_ != 0;
     }
 
     void memory_apply(std::size_t layer, float* h, int t) {
-        if (!mem_hit_ || mem_alpha_ == 0.0f || mem_payload_.p == nullptr || t <= 0) { return; }
+        if (mem_hit_entry_ < 0 || mem_alpha_ == 0.0f || t <= 0) { return; }
+        const MemEntry& entry = mem_entries_[std::size_t(mem_hit_entry_)];
+        if (std::find(entry.layers.begin(), entry.layers.end(), std::uint32_t(layer)) ==
+            entry.layers.end()) {
+            return;
+        }
         cudaStreamCaptureStatus capture;
         if (cudaStreamIsCapturing(stream, &capture) == cudaSuccess &&
             capture == cudaStreamCaptureStatusActive) {
             return;
         }
-        if (mem_selected_.empty()) {
-            mem_selected_.assign(layers.size(), 0);
-            if (mem_layers_ == "all") {
-                std::fill(mem_selected_.begin(), mem_selected_.end(), 1);
-            } else {
-                std::size_t at = 0;
-                while (at <= mem_layers_.size()) {
-                    const auto comma = mem_layers_.find(',', at);
-                    const auto tok   = mem_layers_.substr(
-                        at, comma == std::string::npos ? std::string::npos : comma - at);
-                    if (!tok.empty()) {
-                        const auto idx = std::size_t(std::strtoul(tok.c_str(), nullptr, 10));
-                        if (idx < mem_selected_.size()) { mem_selected_[idx] = 1; }
-                    }
-                    if (comma == std::string::npos) { break; }
-                    at = comma + 1;
-                }
-            }
-        }
-        if (layer >= mem_selected_.size() || !mem_selected_[layer]) { return; }
-        kernels::steer_add(h, static_cast<const float*>(mem_payload_.p), hidden, t, mem_alpha_,
+        kernels::steer_add(h, static_cast<const float*>(entry.payload.p), hidden, t, mem_alpha_,
                            stream);
     }
 

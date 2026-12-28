@@ -1548,6 +1548,30 @@ void probe_hit(const float* h, const float* key, int hidden, int tokens, float t
     check_launch("probe hit");
 }
 
+// Block k: dot of the LAST residual row with keys[k*hidden] into scores[k]. Only the last
+// row carries the completed question, so earlier rows (shared prefix) would false-hit.
+__global__ void probe_scores_kernel(const float* __restrict__ h, const float* __restrict__ keys,
+                                    int hidden, int tokens, float* scores) {
+    ninfer::pdl::arch_enter_glue();
+    const float* row = h + std::int64_t(tokens - 1) * hidden;
+    const float* key = keys + std::int64_t(blockIdx.x) * hidden;
+    float s          = 0.0f;
+    for (int i = threadIdx.x; i < hidden; i += blockDim.x) { s += row[i] * key[i]; }
+    const float total = block_sum(s); // every thread must reach the barriers
+    if (threadIdx.x == 0) { scores[blockIdx.x] = total; }
+}
+
+void probe_scores(const float* h, const float* keys, int hidden, int tokens, int n_keys,
+                  float* scores, cudaStream_t stream) {
+    if (h == nullptr || keys == nullptr || scores == nullptr || hidden <= 0 || tokens <= 0 ||
+        n_keys <= 0) {
+        return;
+    }
+    ninfer::pdl::launch_arch(dim3(n_keys), dim3(256), 0, stream, probe_scores_kernel, h, keys,
+                             hidden, tokens, scores);
+    check_launch("probe scores");
+}
+
 void steer_add(float* h, const float* dir, int hidden, int tokens, float alpha,
                cudaStream_t stream) {
     if (h == nullptr || dir == nullptr || hidden <= 0 || hidden % 4 != 0 || tokens <= 0 ||

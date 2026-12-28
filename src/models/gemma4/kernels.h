@@ -40,6 +40,11 @@ void steer_add(float* h, const float* dir, int hidden, int tokens, float alpha,
 void probe_hit(const float* h, const float* key, int hidden, int tokens, float threshold,
                int* hit, cudaStream_t stream);
 
+// Multi-key probe: block k dots the LAST residual row with keys[k*hidden] and writes the
+// dot to scores[k] (device float[n]). The host picks the argmax and applies the threshold.
+void probe_scores(const float* h, const float* keys, int hidden, int tokens, int n_keys,
+                  float* scores, cudaStream_t stream);
+
 // out[t][i] = bf16(x[t][i] * rsqrt(mean_i x[t]^2 + eps) * w[i]); w null: no gamma. With q, the
 // same rows also (or, with out null, only) in q8_1 form.
 void rms_norm(const float* x, const float* w, int hidden, int tokens, float eps,
