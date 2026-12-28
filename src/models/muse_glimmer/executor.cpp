@@ -363,10 +363,11 @@ struct Executor::Impl {
     bool volta_prefill_       = false;
     bool volta_tier_checked_  = false;
     bool volta_tier_ok_       = false;
-    // NINFER_MUSE_VOLTA_PLAIN_MLP (default off): the mlp_middle volta branch runs the plain
-    // QPN-K64 GEMM into the stacked [gate; up] FP16 product plus the element-wise SwiGLU
-    // epilogue (volta/prefill_glue.h) instead of the fused kernel -- measured faster at the
-    // model's shape (6.23 vs 5.44 ms at M=1024, N=19968, K=8192).
+    // NINFER_MUSE_VOLTA_PLAIN_MLP (default: follows NINFER_MUSE_VOLTA_PREFILL): the
+    // mlp_middle volta branch runs the plain QPN-K64 GEMM into the stacked [gate; up] FP16
+    // product plus the element-wise SwiGLU epilogue (volta/prefill_glue.h) instead of the
+    // fused kernel -- measured faster at the model's shape (6.23 vs 5.44 ms at M=1024,
+    // N=19968, K=8192) and +2.3-2.7% prefill end to end.
     bool volta_plain_mlp_     = false;
     std::size_t volta_plane_cache_budget = 0;  // resolved on first volta_matrix call
     std::size_t volta_plane_cache_bytes  = 0;
@@ -528,9 +529,18 @@ struct Executor::Impl {
             }
             return false;
         };
-        volta_prefill_   = env_on("NINFER_MUSE_VOLTA_PREFILL");
-        volta_plain_mlp_ = env_on("NINFER_MUSE_VOLTA_PLAIN_MLP");
-        timing_enabled_  = env_on("NINFER_MUSE_TIMING");
+        volta_prefill_  = env_on("NINFER_MUSE_VOLTA_PREFILL");
+        // The plain GEMM + epilogue route measures +2.3-2.7% over the fused kernel at both
+        // prompt lengths (4561 and 32161 tokens), so it is the volta route's default;
+        // NINFER_MUSE_VOLTA_PLAIN_MLP overrides it explicitly.
+        volta_plain_mlp_ = volta_prefill_;
+        if (const char* text = std::getenv("NINFER_MUSE_VOLTA_PLAIN_MLP")) {
+            volta_plain_mlp_ =
+                text[0] != '\0' && std::string(text) != "0" && std::string(text) != "off" &&
+                std::string(text) != "false" && std::string(text) != "OFF" &&
+                std::string(text) != "FALSE" && std::string(text) != "no" && std::string(text) != "NO";
+        }
+        timing_enabled_ = env_on("NINFER_MUSE_TIMING");
         screen_budget_ = kernels::decode_screen_budget();
         fmm_stats_     = kernels::fmm_stats_enabled();
         fmm_prefill_   = fmm_adapter::fmm_prefill_enabled();
