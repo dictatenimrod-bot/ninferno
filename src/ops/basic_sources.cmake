@@ -95,6 +95,7 @@ target_sources(ninfer_ops PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/moe_experts/expert_rotation.cu"
   "${CMAKE_CURRENT_LIST_DIR}/moe_experts/expert_sum.cu"
   "${CMAKE_CURRENT_LIST_DIR}/moe_experts/moe_experts_gguf.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/moe_experts/moe_v70_prefill.cu"
   "${CMAKE_CURRENT_LIST_DIR}/moe_experts/moe_experts_nvfp4_tc.cu"
   "${CMAKE_CURRENT_LIST_DIR}/moe_experts/moe_latent_gguf.cu"
   "${CMAKE_CURRENT_LIST_DIR}/moe_experts/moe_expert_prefetch.cu"

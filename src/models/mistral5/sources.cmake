@@ -5,6 +5,7 @@ target_sources(ninfer_model_runtime PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/lora.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/kernels.cu"
   "${CMAKE_CURRENT_LIST_DIR}/experts.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/mxfp4_fused_prefill.cu"
   "${CMAKE_CURRENT_LIST_DIR}/experts_e4m3.cu"
   "${CMAKE_CURRENT_LIST_DIR}/experts_gguf.cu"
   "${CMAKE_CURRENT_LIST_DIR}/experts_i8.cu"

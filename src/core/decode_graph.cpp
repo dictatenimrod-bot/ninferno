@@ -156,6 +156,45 @@ void DecodeGraphExecutable::instantiate(const DecodeGraphDefinition& definition)
     exec_ = exec;
 }
 
+basalt_port::CaptureRun DecodeGraphExecutable::capture_or_direct(
+    cudaStream_t stream, const std::function<void()>& body) {
+    if (!basalt_port::graph_oom_fallback_enabled()) {
+        DecodeGraphDefinition definition;
+        definition.capture(stream, body);
+        instantiate(definition);
+        return basalt_port::CaptureRun::Captured;
+    }
+    if (pause_.take()) {
+        body();
+        return basalt_port::CaptureRun::Direct;
+    }
+    std::string err;
+    cudaGraphExec_t exec = nullptr;
+    const basalt_port::CaptureRun run = basalt_port::capture_or_direct(
+        stream, body,
+        [&](std::string& e) {
+            if (pause_.start()) {
+                std::fprintf(stderr,
+                             "NINFER_GRAPH_OOM_FALLBACK: CUDA Graph capture/instantiate found no "
+                             "device memory; running eagerly for the next %d launches\n",
+                             pause_.launches());
+            }
+            e.clear();
+            return true;
+        },
+        err, &exec);
+    if (run == basalt_port::CaptureRun::Captured) {
+        reset();
+        exec_ = exec;
+        pause_.reset();
+        return run;
+    }
+    if (run == basalt_port::CaptureRun::Failed) {
+        throw std::runtime_error("CUDA Graph capture_or_direct failed: " + err);
+    }
+    return run; // Direct: body already ran exactly once
+}
+
 void DecodeGraphExecutable::update(const DecodeGraphDefinition& definition) {
     nvtx::ScopedRange update_range(nvtx::Name::CudaGraphUpdate, nvtx::Category::Graph);
     if (!ready() || !definition.ready()) {

@@ -6,6 +6,8 @@
 #include <cstdint>
 #include <span>
 
+#include "runtime/contract/honeycomb_spec_k.h"
+
 namespace ninfer::runtime {
 
 // Extra verification rows per decoding request of an Engine whose rounds no plan divides
@@ -27,10 +29,13 @@ inline constexpr std::array<std::uint32_t, 17> kSharedRoundTotals{
 // (--batch-draft-tokens): a round of two requests, of three and so on, the last cap for every
 // larger round. `uniform`: every request verifies the round's width, so that the share is rounded
 // down.
-constexpr std::uint32_t shared_round_drafts(std::size_t decoding, std::uint32_t widest,
-                                            std::uint32_t rows,
-                                            std::span<const std::uint32_t> caps = {},
-                                            bool uniform                        = false) noexcept {
+inline std::uint32_t shared_round_drafts(std::size_t decoding, std::uint32_t widest,
+                                         std::uint32_t rows,
+                                         std::span<const std::uint32_t> caps = {},
+                                         bool uniform                        = false) noexcept {
+    // Optional Honeycomb K(B) ladder + acceptance cap (NINFER_HONEYCOMB_ADAPTIVE_K, OFF by
+    // default: returns `widest` unchanged and keeps the original behavior bit-identical).
+    widest = honeycomb_spec_k::effective_widest(decoding, widest);
     if (decoding < 2) { return widest; }
     if (rows <= decoding) { return 0; }
     const auto requests = static_cast<std::uint32_t>(decoding);

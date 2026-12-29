@@ -2220,13 +2220,13 @@ struct Executor::Impl {
                 int row = 0;
                 for (std::size_t i = 0; i < w.parts.size(); ++i) {
                     const int n = w.parts[i].weight.n;
-                    half* out_f16 = static_cast<half*>(
-                        volta_stage(volta_out_f16, std::size_t(t) * n * sizeof(half)));
                     // Re-fetch at use: packing a later part may have evicted an earlier
                     // part's cache entry (and reused its pool slot), so a pointer held
                     // from the eligibility loop above is not guaranteed live here.
                     const volta::VoltaNvfp4Matrix* mat = volta_matrix(w.parts[i].weight);
                     if (mat == nullptr) { eligible = false; break; }
+                    half* out_f16 = static_cast<half*>(
+                        volta_stage(volta_out_f16, std::size_t(t) * n * sizeof(half)));
                     volta::volta_nvfp4_prefill_gemm(x_f16, *mat, out_f16, t, stream);
                     float* staged = static_cast<float*>(
                         volta_stage(volta_out_f32, std::size_t(t) * n * sizeof(float)));
@@ -4190,11 +4190,12 @@ struct Executor::Impl {
         if (!entry.executable.ready()) {
             // Its kernels release their dependents early (pdl::arch_enter_glue), so the captured
             // launches become programmatic dependents on an sm_90+ device.
-            entry.definition.capture(stream, [&] {
-                const pdl::ArchScope dependents;
-                body();
-            });
-            entry.executable.instantiate(entry.definition);
+            if (entry.executable.capture_or_direct(stream, [&] {
+                    const pdl::ArchScope dependents;
+                    body();
+                }) == basalt_port::CaptureRun::Direct) {
+                return; // body ran eagerly; no graph to replay
+            }
         }
         entry.executable.launch(stream);
     }

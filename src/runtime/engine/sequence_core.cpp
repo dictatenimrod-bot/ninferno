@@ -3250,6 +3250,10 @@ struct SequenceCore<Instance>::Impl {
                 ++r.speculative.rounds_per_window[window - 1];
                 if (mtp_controller->transitioned()) { ++r.speculative.window_transitions; }
             }
+            if (honeycomb_spec_k::acceptance_enabled()) {
+                honeycomb_spec_k::acceptance_ema().observe(draft_extents[j],
+                                                          std::uint32_t(drafts_n));
+            }
             for (std::int32_t i = 0; i < drafts_n; ++i) {
                 ++r.speculative.accepted_per_position[i];
             }

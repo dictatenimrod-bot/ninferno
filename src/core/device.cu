@@ -1,5 +1,6 @@
 #include "core/device.h"
 
+#include "core/basalt_peer_probe.h"
 #include "core/device_wait.h"
 #include "core/nvlink.h"
 #include "core/peer_preflight.h"
@@ -477,6 +478,24 @@ bool DeviceContext::same_physical_device(std::size_t a, std::size_t b) const {
 }
 
 bool DeviceContext::enable_peer(const RankContext& from, const RankContext& to) {
+    // Basalt/Lapilli P1 guard and stronger probe (basalt/src/core/card_link.cpp:26-46,286-288,
+    // 95-328), ported to src/core/basalt_peer_probe.{h,cu}. Unset keeps ninfer's existing
+    // behavior: P2P still requires probe_peer() below. NINFER_PEER_NO_P2P=1 refuses Volta
+    // direct P2P BEFORE any link is opened or probed; NINFER_PEER_NO_P2P=0 allows it and
+    // selects the 64 KiB 4-stage (DMA pull/push + UVA MRd/MWr) integrity probe.
+    const char* peer_env    = std::getenv("NINFER_PEER_NO_P2P");
+    const bool strict_probe = peer_env != nullptr && std::string_view(peer_env) == "0";
+    const bool p2p_off      = peer_env != nullptr && *peer_env != '\0' && !strict_probe;
+    if (p2p_off) {
+        const char* reason = nullptr;
+        if (basalt_port::peer_p2p_disabled_by_policy(std::max(from.device, to.device) + 1, &reason)) {
+            peer_notes_.push_back("CUDA device " + std::to_string(from.device) + " -> " +
+                                  std::to_string(to.device) + ": Volta direct P2P disabled by " +
+                                  (reason != nullptr ? reason : "NINFER_PEER_NO_P2P") +
+                                  "; their transfers stage through host memory");
+            return false;
+        }
+    }
     int can_access  = 0;
     cudaError_t err = cudaDeviceCanAccessPeer(&can_access, from.device, to.device);
     if (err != cudaSuccess) {
@@ -507,9 +526,12 @@ bool DeviceContext::enable_peer(const RankContext& from, const RankContext& to) 
         return refuse(std::string("enabling peer access failed: ") + cudaGetErrorName(err));
     }
     (void)cudaGetLastError();
-    const std::string failure = probe_peer(from.device, to.device);
+    const std::string failure = strict_probe
+                                    ? basalt_port::verify_peer_link(from.device, to.device)
+                                    : probe_peer(from.device, to.device);
     if (failure.empty()) { return true; }
     log_cuda_error("cudaDeviceDisablePeerAccess", cudaDeviceDisablePeerAccess(to.device));
+    if (strict_probe) { basalt_port::disable_pair_both_ways(from.device, to.device); }
     return refuse(failure);
 }
 

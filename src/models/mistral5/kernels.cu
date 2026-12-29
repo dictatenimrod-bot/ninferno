@@ -1078,7 +1078,14 @@ void attend(Attention a, void* cache, const int* position, int limit, int rows, 
     if (limit > index_top) { select_positions<G>(a, cache, position, limit, rows, n, stream); }
     if (!attend_tiles<G>(a, cache, position, parts, n, stream)) {
         // A decode or draft check: a block a head would leave the card nearly idle.
-        const int pieces  = n <= piece_tokens ? attention_pieces : 1;
+        // NINFER_MISTRAL5_ATTN_PIECES splits wide sm_70 attention into 2..16 pieces (OFF: 1),
+        // using the existing merge_kernel path to raise occupancy on the 2048-row score buffer.
+        static const int wide_pieces = [] {
+            const char* e = std::getenv("NINFER_MISTRAL5_ATTN_PIECES");
+            return e ? std::atoi(e) : 1;
+        }();
+        const int pieces  = n <= piece_tokens ? attention_pieces
+                                              : std::clamp(wide_pieces, 1, attention_pieces);
         with_form(a.form, [&](auto form) {
             attention_kernel<G, form()><<<dim3(n * (G::query_heads / kHeads), pieces), 256, 0,
                                           stream>>>(a, cache, position, parts);

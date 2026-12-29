@@ -6,6 +6,7 @@
 #include "ops/common/math.cuh"
 #include "ops/linear/sm70/sm70_dequantize.h"
 #include "ops/linear/sm70/sm70_epilogue.cuh"
+#include "ops/linear/sm70/basalt_v70_project.h"
 #include "ops/linear/sm70/sm70_gemm.cuh"
 #include "ops/linear/sm70/sm70_integer.h"
 #include "ops/linear/sm60/sm60_small.h"
@@ -96,6 +97,10 @@ void project(const Activation& x, const Weight& w, std::span<const Destination> 
         destinations.size() > kMaxDestinations || !dequantizable(w)) {
         throw std::invalid_argument("sm70 projection: unsupported weight or destinations");
     }
+    // Basalt/Lapilli in-place dequant -> shared -> HMMA.884 alternative (NINFER_BASALT_V70, OFF by default).
+    // Only dense wide projections of supported RowSplit/GGUF_Q8_0 weights are taken; everything else
+    // keeps the existing dequantize()+cublasGemmEx()+epilogue route.
+    if (basalt_v70::project(x, w, destinations, stream)) { return; }
     const auto dequantize = [&](std::int32_t row0, std::int32_t count, __half* dst) {
         dequantize_rows(w, row0, count, dst, stream);
         return static_cast<const __half*>(dst);

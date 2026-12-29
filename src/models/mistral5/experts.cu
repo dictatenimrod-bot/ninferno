@@ -6,6 +6,7 @@
 // zero, take the block's scale in FP32 and join the row's FP32 sum in column order: a sum depends
 // only on its row and its pair, not on the pairs around it.
 #include "models/mistral5/device_math.cuh"
+#include "models/mistral5/mxfp4_fused_prefill.h"
 
 #include "core/device_launch.h"
 #include "ops/common/device_tier.h"
@@ -1149,12 +1150,13 @@ void volta_experts(const void* const* table, int count, const ops::gguf::MoeRout
                    int routes, bool tiled, cudaStream_t stream) {
     constexpr int latent = G::latent, width = G::width;
     const auto product = [&]<bool Up>(const void* const* experts, int rows, int k, const B* x,
-                                      B* out) {
+                                      B* out, void* place) {
         const auto plan = ops::gguf::moe_matrix_activation(ops::gguf::GgmlType::MXFP4, k, false);
-        ops::gguf::quantize_moe_matrix_activation(plan, x, r, pairs, Up ? routes : 1, space,
+        ops::gguf::quantize_moe_matrix_activation(plan, x, r, pairs, Up ? routes : 1, place,
                                                   stream);
         auto* sums = reinterpret_cast<float*>(
-            space + round256(ops::gguf::moe_matrix_activation_bytes(k, pairs)));
+            static_cast<std::byte*>(place) +
+            round256(ops::gguf::moe_matrix_activation_bytes(k, pairs)));
         const ops::gguf::MoeTable bank{.experts   = experts,
                                        .row_bytes = std::int64_t(k / 32 * kBlock),
                                        .rows      = rows,
@@ -1167,7 +1169,47 @@ void volta_experts(const void* const* table, int count, const ops::gguf::MoeRout
                                                            reinterpret_cast<uint2*>(out), quads);
         CUDA_CHECK(cudaGetLastError());
     };
-    product.template operator()<true>(table, width, latent, input, intermediate);
+    if constexpr (G::down_tiles) {
+        if (tiled) {
+            const auto plan =
+                ops::gguf::moe_matrix_activation(ops::gguf::GgmlType::MXFP4, width, false);
+            // NINFER_MISTRAL5_MXFP4_FUSED=1: quantize the input once (as stock), then one launch
+            // for up MXFP4 + expert_relu2 + down activation quantization, hidden in shared, no
+            // FP32 hidden in HBM.
+            if (mxfp4_fused_prefill_enabled()) {
+                const auto plan_up =
+                    ops::gguf::moe_matrix_activation(ops::gguf::GgmlType::MXFP4, latent, false);
+                ops::gguf::quantize_moe_matrix_activation(plan_up, input, r, pairs, routes, space,
+                                                          stream);
+                const auto* plane_up = reinterpret_cast<const __half*>(space);
+                const float* factors_up = reinterpret_cast<const float*>(
+                    plane_up + std::size_t(pairs) * plan_up.k_padded);
+                auto* plane = reinterpret_cast<__half*>(
+                    space + round256(ops::gguf::moe_matrix_activation_bytes(plan_up.k, pairs)));
+                auto* factors = reinterpret_cast<float*>(
+                    plane + std::size_t(pairs) * plan.k_padded);
+                if (mxfp4_fused_prefill_up(table, width, latent, plan_up.k_padded,
+                                           plan.k_padded, pairs, routes, slots, r, plane_up,
+                                           factors_up, plane, factors, stream)) {
+                    const auto down = [&]<int J>(int list) {
+                        const dim3 grid(latent / 128, (pairs + J - 1) / J + slots);
+                        volta_tiled_kernel<width, latent, J><<<grid, 128, 0, stream>>>(
+                            table + 3 * count, plan.k_padded, plane, factors, r.sorted, r.bounds,
+                            r.tiles + std::int64_t(list) * r.tile_capacity, r.tile_count + list,
+                            products);
+                    };
+                    if ((pairs + slots - 1) / slots <= 48) {
+                        down.template operator()<32>(1);
+                    } else {
+                        down.template operator()<64>(2);
+                    }
+                    CUDA_CHECK(cudaGetLastError());
+                    return;
+                }
+            }
+        }
+    }
+    product.template operator()<true>(table, width, latent, input, intermediate, space);
     if constexpr (G::down_tiles) {
         if (tiled) {
             const auto plan =
@@ -1193,7 +1235,7 @@ void volta_experts(const void* const* table, int count, const ops::gguf::MoeRout
             return;
         }
     }
-    product.template operator()<false>(table + 3 * count, latent, width, intermediate, products);
+    product.template operator()<false>(table + 3 * count, latent, width, intermediate, products, space);
 }
 
 } // namespace

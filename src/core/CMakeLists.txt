@@ -3,6 +3,7 @@
 # nothing else from the core, so it is an archive of its own: the standalone tools in tools/ link
 # it, with the requirements declared here, instead of compiling copies of these units.
 add_library(ninfer_core_device STATIC
+  basalt_peer_probe.cu
   device.cu
   device_launch.cpp
   device_wait.cu

@@ -13,6 +13,9 @@ target_link_libraries(ninfer_ops PRIVATE ${NINFER_CUBLAS_TARGET})
 # below takes this unit for 70-real alone.
 if(NINFER_ARCH_VOLTA)
   target_sources(ninfer_ops PRIVATE "${CMAKE_CURRENT_LIST_DIR}/volta_fused_dequant_g64.cu")
+  # Honeycomb/NEUROMANCE zero-spill W4-g32 HMMA.884 GEMM/GEMV (sm_70 source, env-gated OFF).
+  target_sources(ninfer_ops PRIVATE
+    "${CMAKE_CURRENT_LIST_DIR}/honeycomb/honeycomb_w4g32_mma_sm70.cu")
 endif()
 
 # Warp-specialized SM120 NVFP4 kernels use setmaxnreg to transfer registers from
@@ -136,10 +139,10 @@ if(_ninfer_ops_architecture_count GREATER 1)
       "/linear/sm70/sm70_(gemm|dequantize|project|integer)\\.cu$")
   endif()
   if(NINFER_ARCH_VOLTA)
-    ninfer_ops_route_family(sm70 70-real "/linear/sm70/sm70_small\\.cu$|/volta_fused_dequant_g64\\.cu$")
+    ninfer_ops_route_family(sm70 70-real "/linear/sm70/sm70_small\\.cu$|/volta_fused_dequant_g64\\.cu$|/honeycomb/honeycomb_w4g32_mma_sm70\\.cu$")
   else()
     ninfer_ops_route_family(sm70 "${_ninfer_ops_first_architecture}-real"
-      "/linear/sm70/sm70_small\\.cu$|/volta_fused_dequant_g64\\.cu$")
+      "/linear/sm70/sm70_small\\.cu$|/volta_fused_dequant_g64\\.cu$|/honeycomb/honeycomb_w4g32_mma_sm70\\.cu$")
   endif()
   set(_ninfer_fp16_archs ${_ninfer_pascal_archs} ${_ninfer_fp16_core_archs})
   foreach(archs _ninfer_fp16_core_archs _ninfer_fp16_archs)

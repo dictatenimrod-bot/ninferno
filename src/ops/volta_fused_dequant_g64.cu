@@ -1,10 +1,17 @@
 #include "ops/volta_fused_dequant_g64.cuh"
 
+#include "ops/honeycomb/honeycomb_q4g64_prepack.cuh"
+#include "ops/honeycomb/honeycomb_w4g32_mma_sm70.cuh"
+#include "ops/honeycomb/honeycomb_w4g32_host.h"
+
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 
 #include <cstdlib>
+#include <mutex>
 #include <stdexcept>
+#include <string>
+#include <unordered_map>
 
 namespace ninfer::ops::detail {
 namespace {
@@ -28,6 +35,57 @@ __global__ void volta_g64_prep_act(const __nv_bfloat16* __restrict__ x, __half* 
 
 constexpr int kThreads = 128;
 constexpr int kGroupK  = 64;
+
+// Lazy, process-lifetime cache of the Q4_G64_FP16 -> W4-g32 packed plane.
+// Prepacking a dense FFN on every decode token would cost more than the GEMM;
+// weights are static in inference, so the packed copy is built once on first use
+// (during warmup/CUDA-graph capture) and its device pointer stays stable for replay.
+struct PackedKey {
+    const void* qdata;
+    const void* scales;
+    int rows;
+    int k;
+    bool operator==(const PackedKey& o) const noexcept {
+        return qdata == o.qdata && scales == o.scales && rows == o.rows && k == o.k;
+    }
+};
+struct PackedKeyHash {
+    std::size_t operator()(const PackedKey& key) const noexcept {
+        const auto h1 = std::hash<const void*>{}(key.qdata);
+        const auto h2 = std::hash<const void*>{}(key.scales);
+        return h1 ^ (h2 * 0x9E3779B97F4A7C15ull) ^
+               (std::hash<int>{}(key.rows) * 0x85EBCA6Bu) ^ std::hash<int>{}(key.k);
+    }
+};
+std::mutex g_hcomb_w4_mutex;
+std::unordered_map<PackedKey, std::uint8_t*, PackedKeyHash> g_hcomb_w4_cache;
+
+std::uint8_t* cached_honeycomb_w4_packed(const Weight& gate_up, cudaStream_t stream) {
+    const PackedKey key{gate_up.qdata, gate_up.scales, gate_up.n, gate_up.k};
+    std::lock_guard<std::mutex> lock(g_hcomb_w4_mutex);
+    const auto it = g_hcomb_w4_cache.find(key);
+    if (it != g_hcomb_w4_cache.end()) { return it->second; }
+    const std::size_t bytes = honeycomb_w4g32::prepacked_bytes(gate_up.n, gate_up.k);
+    if (bytes == 0) { throw std::invalid_argument("honeycomb_w4g32: invalid weight geometry"); }
+    std::uint8_t* packed = nullptr;
+    const cudaError_t alloc = cudaMalloc(&packed, bytes);
+    if (alloc != cudaSuccess) {
+        throw std::runtime_error(std::string("honeycomb_w4g32 cudaMalloc: ") +
+                                 cudaGetErrorString(alloc));
+    }
+    honeycomb_w4g32::prepack_q4g64_to_w4_launch(
+        static_cast<const std::uint8_t*>(gate_up.qdata),
+        static_cast<const std::uint16_t*>(gate_up.scales), packed, gate_up.n, gate_up.k,
+        1, stream);
+    const cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) {
+        cudaFree(packed);
+        throw std::runtime_error(std::string("honeycomb_w4g32 prepack: ") +
+                                 cudaGetErrorString(err));
+    }
+    g_hcomb_w4_cache.emplace(key, packed);
+    return packed;
+}
 
 } // namespace
 
@@ -54,6 +112,32 @@ bool volta_fused_dequant_g64_supported(const Weight& gate_up, std::int32_t token
 
 void volta_fused_dequant_g64_swiglu_launch(const Tensor& x, const Weight& gate_up, Tensor& out,
                                            WorkspaceArena& ws, cudaStream_t stream) {
+    // Opt-in Honeycomb W4-g32 HMMA.884 route for the native Q4_G64_FP16 RowSplit
+    // dense gate/up SwiGLU plane. Default OFF; original route untouched when off.
+    if (honeycomb_w4g32::enabled() && gate_up.layout == QuantLayout::RowSplit &&
+        x.dtype == DType::BF16 && out.dtype == DType::BF16 && x.is_contiguous() &&
+        out.is_contiguous() && x.ne[0] == gate_up.k && out.ne[0] == gate_up.n / 2 &&
+        out.ne[1] == x.ne[1] && volta_fused_dequant_g64_supported(gate_up, x.ne[1])) {
+        const std::int32_t tokens = x.ne[1];
+        const std::int32_t rows   = gate_up.n;
+        const std::int32_t k      = gate_up.k;
+        std::uint8_t* packed = cached_honeycomb_w4_packed(gate_up, stream);
+        auto scope = ws.scope();
+        Tensor act = ws.alloc(DType::FP16, {tokens, k});
+        const std::size_t act_elems = static_cast<std::size_t>(tokens) * k;
+        volta_g64_prep_act<<<static_cast<int>((act_elems + 255u) / 256u), 256, 0, stream>>>(
+            reinterpret_cast<const __nv_bfloat16*>(x.data), reinterpret_cast<__half*>(act.data),
+            k, tokens);
+        honeycomb_w4g32::linear_gated_silu_bf16(
+            packed, reinterpret_cast<const __half*>(act.data),
+            reinterpret_cast<__nv_bfloat16*>(out.data), tokens, rows, k, rows / 2, stream);
+        const cudaError_t err = cudaGetLastError();
+        if (err != cudaSuccess) {
+            throw std::runtime_error(std::string("honeycomb_w4g32 swiglu: ") +
+                                     cudaGetErrorString(err));
+        }
+        return;
+    }
     if (!volta_fused_dequant_g64_supported(gate_up, x.ne[1])) {
         throw std::invalid_argument("volta_fused_dequant_g64: unsupported weight or shape");
     }

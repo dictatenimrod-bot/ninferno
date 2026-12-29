@@ -12,7 +12,9 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <stdexcept>
+#include <string>
 
 namespace ninfer::models::muse_glimmer::volta {
 
@@ -61,6 +63,7 @@ __device__ __forceinline__ half2 decode_e4m3_shift_h2(std::uint8_t b) {
 //              -> 128 bytes/warp = 1 EXACT 128-byte cache line per ld.global.cs.u32!
 //   Reduces memory instructions per 64 weights from 8 down to 3 (2.67x fewer load ops)!
 // ---------------------------------------------------------------------------
+template <bool FastLoad>
 __global__ void prepack_qpn_k64_kernel(const std::uint8_t* __restrict__ input_codes,
                                        const std::uint8_t* __restrict__ input_scales,
                                        uint4* __restrict__ output_codes,
@@ -80,15 +83,38 @@ __global__ void prepack_qpn_k64_kernel(const std::uint8_t* __restrict__ input_co
 
     // Pack 4 consecutive K16 groups into 2 uint4s (groups 0,1 -> half 0; groups 2,3 -> half 1)
     std::uint8_t buf[32];
+    if constexpr (FastLoad) {
+        // NINFER_MUSE_VOLTA_FAST_PREPACK (default off): one 32-byte vector load replaces the
+        // 64 scalar byte loads above; the QPN nibble gather stays in registers, so the packed
+        // bytes are bit-identical to the scalar path.
+        const auto* window = reinterpret_cast<const uint4*>(source_row + chunk64 * 32);
+        const uint4 w0     = __ldg(window);
+        const uint4 w1     = __ldg(window + 1);
+        std::uint8_t in[32];
+        *reinterpret_cast<uint4*>(in)      = w0;
+        *reinterpret_cast<uint4*>(in + 16) = w1;
 #pragma unroll
-    for (int g = 0; g < 4; ++g) {
-        const int k_base = (chunk64 * 4 + g) * 16;
+        for (int g = 0; g < 4; ++g) {
 #pragma unroll
-        for (int b = 0; b < 8; ++b) {
-            const int lk     = k_base + order[2 * b];
-            const int hk     = k_base + order[2 * b + 1];
-            buf[g * 8 + b] = static_cast<std::uint8_t>(native_nibble(source_row, lk) |
-                                                       (native_nibble(source_row, hk) << 4));
+            for (int b = 0; b < 8; ++b) {
+                const int l = order[2 * b];
+                const int h = order[2 * b + 1];
+                buf[g * 8 + b] = static_cast<std::uint8_t>(
+                    ((in[g * 8 + (l >> 1)] >> ((l & 1) * 4)) & 0xfu) |
+                    (((in[g * 8 + (h >> 1)] >> ((h & 1) * 4)) & 0xfu) << 4));
+            }
+        }
+    } else {
+#pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            const int k_base = (chunk64 * 4 + g) * 16;
+#pragma unroll
+            for (int b = 0; b < 8; ++b) {
+                const int lk     = k_base + order[2 * b];
+                const int hk     = k_base + order[2 * b + 1];
+                buf[g * 8 + b] = static_cast<std::uint8_t>(native_nibble(source_row, lk) |
+                                                           (native_nibble(source_row, hk) << 4));
+            }
         }
     }
     const auto* u4_buf = reinterpret_cast<const uint4*>(buf);
@@ -627,10 +653,24 @@ void volta_nvfp4_prepack(const void* native_codes, const void* native_scales, vo
         throw std::invalid_argument("volta_nvfp4_prepack: shape must be N%32==0, K%64==0");
     }
     const std::int64_t tuples = static_cast<std::int64_t>(n / 32) * (k / 64) * 32;
-    prepack_qpn_k64_kernel<<<static_cast<int>((tuples + 255) / 256), 256, 0, stream>>>(
-        static_cast<const std::uint8_t*>(native_codes),
-        static_cast<const std::uint8_t*>(native_scales), reinterpret_cast<uint4*>(dst_codes),
-        reinterpret_cast<std::uint32_t*>(dst_scales), n, k);
+    const auto blocks         = static_cast<int>((tuples + 255) / 256);
+    static const bool fast_load = [] {
+        const char* text = std::getenv("NINFER_MUSE_VOLTA_FAST_PREPACK");
+        return text != nullptr && text[0] != '\0' && std::string(text) != "0" &&
+               std::string(text) != "off" && std::string(text) != "false" &&
+               std::string(text) != "OFF" && std::string(text) != "FALSE";
+    }();
+    if (fast_load) {
+        prepack_qpn_k64_kernel<true><<<blocks, 256, 0, stream>>>(
+            static_cast<const std::uint8_t*>(native_codes),
+            static_cast<const std::uint8_t*>(native_scales), reinterpret_cast<uint4*>(dst_codes),
+            reinterpret_cast<std::uint32_t*>(dst_scales), n, k);
+    } else {
+        prepack_qpn_k64_kernel<false><<<blocks, 256, 0, stream>>>(
+            static_cast<const std::uint8_t*>(native_codes),
+            static_cast<const std::uint8_t*>(native_scales), reinterpret_cast<uint4*>(dst_codes),
+            reinterpret_cast<std::uint32_t*>(dst_scales), n, k);
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -648,7 +688,7 @@ void prepack_nvfp4_qpn_inplace(VoltaNvfp4Matrix& mat, void* scratch, std::size_t
     auto* packed_codes        = static_cast<uint4*>(scratch);
     auto* packed_scales       = reinterpret_cast<std::uint32_t*>(static_cast<std::uint8_t*>(scratch) + code_bytes);
     const std::int64_t tuples = static_cast<std::int64_t>(mat.n / 32) * (mat.k / 64) * 32;
-    prepack_qpn_k64_kernel<<<static_cast<int>((tuples + 255) / 256), 256, 0, stream>>>(
+    prepack_qpn_k64_kernel<false><<<static_cast<int>((tuples + 255) / 256), 256, 0, stream>>>(
         mat.codes, mat.scales, packed_codes, packed_scales, mat.n, mat.k);
     CUDA_CHECK(cudaGetLastError());
     CUDA_CHECK(cudaMemcpyAsync(const_cast<std::uint8_t*>(mat.codes), packed_codes, code_bytes,
@@ -674,7 +714,7 @@ void prepack_nvfp4_qpn_stacked(const VoltaNvfp4Matrix* src_mats, int count, std:
         auto* pc = reinterpret_cast<uint4*>(dst_codes + c_off);
         auto* ps = reinterpret_cast<std::uint32_t*>(dst_scales + s_off);
         const std::int64_t tuples = static_cast<std::int64_t>(m.n / 32) * (m.k / 64) * 32;
-        prepack_qpn_k64_kernel<<<static_cast<int>((tuples + 255) / 256), 256, 0, stream>>>(
+        prepack_qpn_k64_kernel<false><<<static_cast<int>((tuples + 255) / 256), 256, 0, stream>>>(
             m.codes, m.scales, pc, ps, m.n, m.k);
         CUDA_CHECK(cudaGetLastError());
         c_off += static_cast<std::size_t>(m.n) * m.k / 2;

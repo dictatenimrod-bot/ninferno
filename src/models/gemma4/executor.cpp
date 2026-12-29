@@ -5323,11 +5323,12 @@ struct Executor::Impl {
         if (!entry.executable.ready()) {
             // Its kernels release their dependents early (pdl::arch_enter_glue), so the captured
             // launches become programmatic dependents on an sm_90+ device.
-            entry.definition.capture(stream, [&] {
-                const pdl::ArchScope dependents;
-                body();
-            });
-            entry.executable.instantiate(entry.definition);
+            if (entry.executable.capture_or_direct(stream, [&] {
+                    const pdl::ArchScope dependents;
+                    body();
+                }) == basalt_port::CaptureRun::Direct) {
+                return; // body ran eagerly; no graph to replay
+            }
         }
         entry.executable.launch(stream);
     }

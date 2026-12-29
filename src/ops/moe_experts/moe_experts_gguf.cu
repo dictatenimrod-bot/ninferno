@@ -20,6 +20,7 @@
 #include "ops/linear/gguf/matrix_activation.cuh"
 #include "ops/moe_experts/expert_rotation.h"
 #include "ops/moe_experts/expert_sum.h"
+#include "ops/moe_experts/moe_v70_prefill.h"
 #include "core/pdl_arch.cuh"
 #include "ops/moe_experts/moe_experts_nvfp4_tc.h"
 
@@ -278,6 +279,44 @@ void run_bank(const Tensor& routing_ids, std::int32_t pairs, std::int32_t expert
             "a call of more than eight tokens needs device-resident banks");
     auto scope = workspace.scope();
     const auto* ids_p = static_cast<const std::int32_t*>(routing_ids.data);
+    // Basalt/Lapilli moe_v70 prefill: gate+up -> SiLU -> FP16 hidden, then down, as two
+    // launches over the whole routed group (opt-in NINFER_MOE_V70_PREFILL=1).
+    if (moe_v70_prefill::supported(gate, up, down, hidden, width, tokens, pairs, device_resident,
+                                   scales, middle_signs, nullptr)) {
+        Tensor routing_bytes = workspace.alloc(
+            DType::U8, {static_cast<std::int32_t>(gguf::moe_routing_bytes(experts, pairs))});
+        const gguf::MoeRouting routing =
+            gguf::moe_sort_routes(ids_p, pairs, experts, routing_bytes.data, stream);
+        const auto plan = gguf::moe_matrix_activation(detail::gguf_type(gate.format), hidden, gate.a4);
+        Tensor x_plane = workspace.alloc(
+            DType::U8, {static_cast<std::int32_t>(gguf::moe_matrix_activation_bytes(hidden, pairs))});
+        gguf::quantize_moe_matrix_activation(plan, m, routing, pairs, per_token, x_plane.data, stream);
+        Tensor hidden_scratch =
+            workspace.alloc(DType::U8, {static_cast<std::int32_t>(std::int64_t(pairs) * width * 2)});
+        float* down_p = sum.plane;
+        if (down_p == nullptr) {
+            down_p = static_cast<float*>(workspace.alloc(DType::FP32, {hidden, pairs}).data);
+        }
+        Tensor tile0 = workspace.alloc(DType::I32, {experts + 1});
+        moe_v70_prefill::run(routing, experts, pairs, hidden, width, gate, up, down, x_plane.data,
+                             static_cast<__half*>(hidden_scratch.data), down_p,
+                             static_cast<std::int32_t*>(tile0.data), stream);
+        if (sum.plane != nullptr) { return; }
+        const bool whole = sum.out != nullptr;
+        detail::launch_expert_sum({.products       = down_p,
+                                   .weights        = pair_weights,
+                                   .ids            = ids_p,
+                                   .scales         = scales,
+                                   .per_token      = per_token,
+                                   .rows           = hidden,
+                                   .tokens         = tokens,
+                                   .shared         = sum.shared,
+                                   .shared_weights = sum.shared_weights,
+                                   .out            = whole ? sum.out : sum.fixed,
+                                   .to = whole ? sum.to : detail::SumTo::AddFixed},
+                                  stream);
+        return;
+    }
     const auto matrix = [&](const GgufExpertTable& t, bool gate_up, int rows, int k) {
         return matrix_capable(tokens, pairs, experts, iq1m_matrix, gate_up, t, rows, k);
     };
