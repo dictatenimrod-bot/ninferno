@@ -107,13 +107,103 @@ HttpServer::DecisionExecutionResult HttpServer::execute_decisions(
     resolve_decision_labels(request, [&](const std::string& text) {
         return lease.service().tokenize(text, false);
     });
+    GenerationService& service = lease.service();
+    const bool muse_logits = [&]() {
+        const std::string& arch = service.engine().load_summary().architecture;
+        return arch.find("MuseGlimmer") != std::string::npos || arch.find("muse_glimmer") != std::string::npos;
+    }();
+    // Muse-only readout for the logit path (forward(prompt) -> logits(last row) ->
+    // logsoftmax over readout ids; no generation, no content_logprobs). The generic
+    // decision_labels()/decision_read_nodes() path below is unchanged for other models.
+    // The readout ids themselves are the generic ones (bare "yes"/"no"/letters): the
+    // prompt, however, must be opened past Muse's answer header first. A decision
+    // prompt ends at "< |start|>assistant" (enable_thinking=false), and the model
+    // first writes the recipient and the ATEM opener (" to=user< |message|>", ids
+    // 328/76976/200023 on this tokenizer) and only then the label -- at the raw
+    // prompt end the top token is " to" (logp ~0) and every label carries ~1e-10
+    // mass, which answered "No" at random. Generation hides this because it feeds
+    // the header tokens and records the content token after them. So append the
+    // header, resolved through the model's tokenizer with special tokens parsed
+    // (tokenize(..., true); verified by token_bytes of the last id), and read the
+    // bare labels after it. If the header does not resolve to exactly that shape,
+    // fall back to the raw prompt end rather than guessing ids.
+    std::vector<ninfer::TokenId> muse_header;
+    if (muse_logits) {
+        // The ATEM opener is a special token spelled "<|message|>" (no spaces);
+        // build it from single characters so no stray space sneaks into the match.
+        const std::string message_tag = std::string("<") + "|" + "message" + "|" + ">";
+        std::vector<ninfer::TokenId> header =
+            service.tokenize(std::string(" to=user") + message_tag, true);
+        if (header.size() == 3 && service.token_bytes(header.back()) == message_tag) {
+            muse_header = std::move(header);
+        }
+    }
+    std::vector<std::optional<std::vector<ninfer::TokenId>>> muse_readouts;
+    if (muse_logits) {
+        muse_readouts.reserve(request.questions.size());
+        for (const DecisionQuestion& question : request.questions) {
+            std::vector<DecisionReadNode> nd = decision_read_nodes(decision_labels(question), token);
+            muse_readouts.push_back(nd.size() == 1
+                                        ? std::optional<std::vector<ninfer::TokenId>>(nd.front().readout)
+                                        : std::nullopt);
+        }
+    }
+    const bool use_muse_logits =
+        muse_logits && !muse_readouts.empty() &&
+        std::all_of(muse_readouts.begin(), muse_readouts.end(),
+                    [](const std::optional<std::vector<ninfer::TokenId>>& readout) {
+                        return readout.has_value();
+                    });
+    if (use_muse_logits) {
+        std::vector<DecisionAnswer> answers;
+        answers.reserve(request.questions.size());
+        for (std::size_t qi = 0; qi < request.questions.size(); ++qi) {
+            const DecisionQuestion& question = request.questions[qi];
+            DecisionLabels lab = decision_labels(question);
+            const std::vector<ninfer::TokenId>& readout = *muse_readouts[qi];
+            GenerationRequest greq = make_decision_read(request, question, readout, conversation);
+            std::vector<ninfer::TokenId> prompt_ids = service.prompt_token_ids(greq);
+            prompt_ids.insert(prompt_ids.end(), muse_header.begin(), muse_header.end());
+            // const_cast: readout_logprobs is logically const but Engine method not marked const
+            std::vector<float> lps = const_cast<ninfer::Engine&>(service.engine()).readout_logprobs(std::move(prompt_ids), readout);
+            // Build answer from logprobs (same math as read_decision).
+            const std::size_t options_n = 1 + *std::max_element(lab.option.begin(), lab.option.end());
+            DecisionAnswer answer;
+            answer.exact = true;
+            answer.probabilities.assign(options_n, 0.0);
+            for (std::size_t k = 0; k < lps.size() && k < lab.option.size(); ++k) {
+                const double p = std::isfinite(lps[k]) ? std::exp(static_cast<double>(lps[k])) : 0.0;
+                answer.probabilities[lab.option[k]] += p;
+                answer.label_mass += p;
+            }
+            if (answer.label_mass > 0.0) {
+                for (double& p : answer.probabilities) p /= answer.label_mass;
+            } else {
+                for (double& p : answer.probabilities) p = 1.0 / static_cast<double>(options_n);
+            }
+            // argmax over readout ids: pick max logprob among readout
+            std::size_t best_k = 0;
+            for (std::size_t k = 1; k < lps.size(); ++k) { if (lps[k] > lps[best_k]) best_k = k; }
+            answer.argmax_is_label = !lps.empty() && std::isfinite(lps[best_k]);
+            // margin
+            std::vector<double> sorted = answer.probabilities;
+            std::sort(sorted.begin(), sorted.end(), std::greater<double>());
+            answer.margin = sorted.size() >= 2 ? (sorted[0] - sorted[1]) : (sorted.empty() ? 0.0 : sorted[0]);
+            answers.push_back(std::move(answer));
+        }
+        DecisionExecutionResult result;
+        result.answers = std::move(answers);
+        result.input_tokens = 0;
+        result.output_tokens = 0;
+        return result;
+    }
+
     for (const DecisionQuestion& question : request.questions) {
         labels.push_back(decision_labels(question));
         nodes.push_back(decision_read_nodes(labels.back(), token));
         questions.push_back(
             make_decision_read(request, question, nodes.back().front().readout, conversation));
     }
-    GenerationService& service = lease.service();
     const auto cancelled       = [&req] { return client_disconnected(req); };
     // A read is never continued, so its own continuation is the first the cache evicts, and it
     // starts no session lineage.

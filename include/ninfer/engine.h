@@ -124,6 +124,15 @@ public:
     [[nodiscard]] std::vector<float> score_tokens(std::vector<TokenId> tokens,
                                                   std::uint32_t first_target);
 
+    // Returns the final-normed hidden state of the last token (float, length = hidden_size).
+    // Used by /v1/embeddings. Currently supported by Muse Glimmer generation cores.
+    [[nodiscard]] std::vector<float> embed_tokens(std::vector<TokenId> token_ids);
+
+    // Log-probabilities (natural log) for `readout` token ids of the next token after `prompt`.
+    // Returns readout.size() values. Muse Glimmer only (logit path, no generation).
+    [[nodiscard]] std::vector<float> readout_logprobs(std::vector<TokenId> prompt,
+                                                      const std::vector<TokenId>& readout);
+
     [[nodiscard]] std::uint32_t count_tokens(PromptInput input,
                                              const PreparationControl& control = {}) const;
     [[nodiscard]] ModelSamplingDefaults sampling_defaults() const;

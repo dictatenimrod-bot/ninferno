@@ -197,6 +197,7 @@ private:
     // and OpenAI's legacy POST /v1/completions, the same raw-prompt completion.
     void handle_tokenize(const httplib::Request& req, httplib::Response& res) const;
     void handle_detokenize(const httplib::Request& req, httplib::Response& res) const;
+    void handle_embeddings(const httplib::Request& req, httplib::Response& res);
     void handle_apply_template(const httplib::Request& req, httplib::Response& res) const;
     void handle_text_completion(const httplib::Request& req, httplib::Response& res,
                                 TextCompletionDialect dialect);

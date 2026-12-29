@@ -877,6 +877,34 @@ int GenerationService::count_prompt_tokens(const GenerationRequest& request,
     }
 }
 
+std::vector<ninfer::TokenId> GenerationService::prompt_token_ids(const GenerationRequest& request) const {
+    const bool request_has_media = request.media_item_count() != 0;
+    if (request_has_media && !options_.enable_vision) {
+        const std::invalid_argument error("Vision is disabled for this server");
+        throw_invalid_input(error, "vision_disabled");
+    }
+    const std::shared_ptr<RequestLifetime> lifetime = acquire_lifetime(
+        count_capacity_, DeadlinePolicy::ClientPendingTimeout, "request queue is full");
+    const Clock::time_point deadline        = lifetime->deadline;
+    const ResolvedPromptSemantics semantics = resolve_prompt_semantics(request, options_);
+    try {
+        std::size_t remaining_media_bytes =
+            std::min(options_.max_request_bytes, ninfer::kMaximumPromptMediaBytes);
+        ninfer::PromptInput input =
+            to_prompt_input(request, semantics, [&](const ContentPart& part) {
+                return acquire_media(part, deadline, {}, remaining_media_bytes,
+                                     options_.media_url_max_bytes);
+            });
+        const PreparationControl control{.deadline = deadline, .cancellation = CancellationView()};
+        const ninfer::PreparedPrompt prompt = engine_->prepare(std::move(input), control);
+        return std::vector<ninfer::TokenId>(prompt.token_ids().begin(), prompt.token_ids().end());
+    } catch (const ApiException&) { throw; } catch (const ninfer::RequestError& exception) {
+        throw_request_error(exception);
+    } catch (const std::invalid_argument& exception) {
+        throw_invalid_input(exception, "invalid_prompt");
+    }
+}
+
 std::string GenerationService::render_prompt(const GenerationRequest& request,
                                              std::function<bool()> is_cancelled) const {
     const bool request_has_media = request.media_item_count() != 0;

@@ -3746,6 +3746,122 @@ std::vector<float> SequenceCore<Instance>::score(models::qwen3_5::PreparedPrompt
 }
 
 template<class Instance>
+std::vector<float> SequenceCore<Instance>::readout_logprobs(models::qwen3_5::PreparedPrompt prompt,
+                                                            const std::vector<TokenId>& readout) {
+    if constexpr (!std::is_same_v<Instance, MuseGlimmerInstance>) {
+        (void)prompt; (void)readout;
+        throw std::invalid_argument("readout_logprobs (logit path) supported only for Muse Glimmer");
+    } else {
+        if (models::qwen3_5::PreparedPromptAccess::view(prompt).has_media()) {
+            throw std::invalid_argument("readout_logprobs: media prompts not supported");
+        }
+        const std::vector<TokenId> tokens(prompt.token_ids().begin(), prompt.token_ids().end());
+        {
+            std::lock_guard lock(impl_->queue_mutex);
+            if (impl_->stopping || impl_->failed) {
+                throw RequestError(RequestErrorKind::Unavailable, "inference engine is unavailable");
+            }
+            if (impl_->outstanding != 0) throw std::logic_error("readout_logprobs requires an idle Engine");
+            ++impl_->outstanding;
+        }
+        struct Release { Impl& impl; ~Release(){ std::lock_guard lock(impl.queue_mutex); --impl.outstanding; } } release{*impl_};
+        const DeviceWaitWatch watched(impl_->device, "readout caller");
+        impl_->device.bind_to_current_thread();
+        auto& executor = *impl_->instance.executor;
+        executor.reset(0);
+        impl_->forget(impl_->slots[0]);
+        impl_->hold_context(0, static_cast<std::uint32_t>(tokens.size()));
+        if constexpr (requires { impl_->instance.default_lora_key; }) {
+            executor.set_lora(0, impl_->instance.default_lora, impl_->instance.default_lora_key);
+        }
+        const auto step = executor.prompt_step();
+        for (std::size_t at = 0; at < tokens.size(); at += step) {
+            const auto part = std::span<const TokenId>(tokens).subspan(at, std::min<std::size_t>(step, tokens.size() - at));
+            const std::uint32_t rows = (at + part.size() == tokens.size()) ? 1u : 0u;
+            executor.forward(0, part, rows);
+        }
+        const Tensor logits = executor.logits(1);
+        const std::int32_t vocab = logits.ne[0];
+        // Read logits row to host, compute logsoftmax over full vocab, then pick readout ids.
+        std::vector<__nv_bfloat16> bf(static_cast<std::size_t>(vocab));
+        CUDA_CHECK(cudaMemcpyAsync(bf.data(), logits.data, bf.size() * sizeof(__nv_bfloat16),
+                                   cudaMemcpyDeviceToHost, executor.head_stream()));
+        CUDA_CHECK(ninfer::wait_for_stream(executor.head_stream()));
+        // log-softmax
+        double maxv = -1e300;
+        for (std::size_t i = 0; i < bf.size(); ++i) { double v = __bfloat162float(bf[i]); if (v > maxv) maxv = v; }
+        double sum = 0.0;
+        for (std::size_t i = 0; i < bf.size(); ++i) { sum += std::exp(double(__bfloat162float(bf[i])) - maxv); }
+        const double lse = maxv + std::log(sum);
+        std::vector<float> out;
+        out.reserve(readout.size());
+        for (TokenId id : readout) {
+            if (id < 0 || id >= vocab) { out.push_back(-std::numeric_limits<float>::infinity()); }
+            else { out.push_back(static_cast<float>(double(__bfloat162float(bf[static_cast<std::size_t>(id)])) - lse)); }
+        }
+        impl_->save_expert_profile();
+        return out;
+    }
+}
+
+template<class Instance>
+std::vector<float> SequenceCore<Instance>::embed(models::qwen3_5::PreparedPrompt prompt) {
+    if constexpr (!std::is_same_v<Instance, MuseGlimmerInstance>) {
+        (void)prompt;
+        throw std::invalid_argument("embeddings are supported only for Muse Glimmer in this build");
+    } else {
+        if (models::qwen3_5::PreparedPromptAccess::view(prompt).has_media()) {
+            throw std::invalid_argument("embeddings: media prompts not supported");
+        }
+        const std::vector<TokenId> tokens(prompt.token_ids().begin(), prompt.token_ids().end());
+        {
+            std::lock_guard lock(impl_->queue_mutex);
+            if (impl_->stopping || impl_->failed) {
+                throw RequestError(RequestErrorKind::Unavailable, "inference engine is unavailable");
+            }
+            if (impl_->outstanding != 0) {
+                throw std::logic_error("embed requires an idle Engine");
+            }
+            ++impl_->outstanding;
+        }
+        struct Release {
+            Impl& impl;
+            ~Release() { std::lock_guard lock(impl.queue_mutex); --impl.outstanding; }
+        } release{*impl_};
+
+        const DeviceWaitWatch watched(impl_->device, "embedding caller");
+        impl_->device.bind_to_current_thread();
+
+        auto& executor = *impl_->instance.executor;
+        if (tokens.empty() || tokens.size() > impl_->max_context) {
+            throw std::invalid_argument("embed: invalid token count");
+        }
+        executor.reset(0);
+        impl_->forget(impl_->slots[0]);
+        impl_->hold_context(0, static_cast<std::uint32_t>(tokens.size()));
+        if constexpr (requires { impl_->instance.default_lora_key; }) {
+            executor.set_lora(0, impl_->instance.default_lora, impl_->instance.default_lora_key);
+        }
+        const auto step = executor.prompt_step();
+        for (std::size_t at = 0; at < tokens.size(); at += step) {
+            const auto part = std::span<const TokenId>(tokens).subspan(at, std::min<std::size_t>(step, tokens.size() - at));
+            const std::uint32_t rows = (at + part.size() == tokens.size()) ? 1u : 0u;
+            executor.forward(0, part, rows);
+        }
+        const Tensor h = executor.hidden_state(1);
+        const std::int32_t hidden = h.ne[0];
+        std::vector<__nv_bfloat16> bf(static_cast<std::size_t>(hidden));
+        CUDA_CHECK(cudaMemcpyAsync(bf.data(), h.data, bf.size() * sizeof(__nv_bfloat16),
+                                   cudaMemcpyDeviceToHost, executor.head_stream()));
+        CUDA_CHECK(ninfer::wait_for_stream(executor.head_stream()));
+        std::vector<float> out(static_cast<std::size_t>(hidden));
+        for (std::size_t i = 0; i < out.size(); ++i) { out[i] = __bfloat162float(bf[i]); }
+        impl_->save_expert_profile();
+        return out;
+    }
+}
+
+template<class Instance>
 MemorySummary SequenceCore<Instance>::memory_summary() const {
     const auto& stats = impl_->instance.model->storage_stats();
     const auto memory = impl_->instance.executor->memory();

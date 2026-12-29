@@ -95,6 +95,13 @@ public:
     [[nodiscard]] std::vector<float> score(models::qwen3_5::PreparedPrompt prompt,
                                            std::uint32_t first_target);
 
+    // Final-normed hidden of the last token (Muse Glimmer): float[hidden].
+    [[nodiscard]] std::vector<float> embed(models::qwen3_5::PreparedPrompt prompt);
+
+    // Log-probs for readout ids at next token (Muse Glimmer).
+    [[nodiscard]] std::vector<float> readout_logprobs(models::qwen3_5::PreparedPrompt prompt,
+                                                      const std::vector<TokenId>& readout);
+
     [[nodiscard]] MemorySummary memory_summary() const;
     [[nodiscard]] RuntimeStats runtime_stats() const;
     [[nodiscard]] bool is_available() const;

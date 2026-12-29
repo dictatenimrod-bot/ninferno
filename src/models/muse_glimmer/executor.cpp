@@ -499,6 +499,10 @@ struct Executor::Impl {
     // the previous copies have read it (a prompt chunk that keeps no logits is not synchronized).
     std::unique_ptr<CudaCompletionEvent> staged;
     DeviceBuffer logits_bf16;
+    // Last logit rows' final-normed hidden state (BF16 [rows, hidden]), captured on prompt forward
+    // when logit_rows>0 so embeddings/decide can read it without re-running the head.
+    DeviceBuffer hidden_bf16;
+    std::uint32_t hidden_rows_captured = 0;
     std::unique_ptr<WorkspaceArena> workspace;
     std::size_t workspace_bytes = 0;
     // Whether the workspace holds BF16 rows for cuBLAS (nvfp4_cublas_exact), the one part of it that
@@ -1148,6 +1152,8 @@ struct Executor::Impl {
         staged      = team != nullptr ? std::make_unique<CudaCompletionEvent>(device.rank(rank))
                                       : std::make_unique<CudaCompletionEvent>(device);
         if (root()) { logits_bf16 = DeviceBuffer(std::size_t(vocab) * kMaxLogitRows * 2); }
+        // Hidden-state capture for embeddings / logit-scoring (all ranks keep a copy; x is replicated).
+        hidden_bf16 = DeviceBuffer(std::size_t(kMaxLogitRows) * hidden * 2);
         int8_prompts    = std::any_of(layers.begin(), layers.end(), [&](const LayerPlan& p) {
             const int t = int(options.prefill_chunk);
             return int8_bytes(p.gate_up, t) != 0 || int8_bytes(p.down, t) != 0 ||
@@ -3770,6 +3776,20 @@ struct Executor::Impl {
         settle();
         piped = {};
         if (finished && last_tap) { store_tap(spine_final_tap, final_f32, tap_first, tap_rows); }
+        // Capture final-normed hidden for the logit rows (embeddings/logit-decide). Only the simple
+        // single-piece prompt forward used by those paths; branching/score/kv_only leave it untouched.
+        hidden_rows_captured = 0;
+        if (finished && score == nullptr && !branching && !kv_only && !several && !pieces.empty()) {
+            const PassPiece& pc = pieces.front();
+            if (pc.logit_rows > 0) {
+                const std::uint32_t rows = static_cast<std::uint32_t>(pc.logit_rows);
+                const std::size_t bytes = std::size_t(rows) * hidden * 2;
+                CUDA_CHECK(cudaMemcpyAsync(static_cast<std::byte*>(hidden_bf16.p),
+                                           x + std::int64_t(t - pc.logit_rows) * hidden, bytes,
+                                           cudaMemcpyDeviceToDevice, stream));
+                hidden_rows_captured = rows;
+            }
+        }
         if (spine && tap_rows > 0) {
             for (const PassPiece& pc : pieces) {
                 const int from = tap_from(pc);
@@ -5096,6 +5116,14 @@ Tensor Executor::logits(std::uint32_t rows) const {
     }
     return Tensor(impl_->logits_bf16.p, DType::BF16,
                   {impl_->vocab, static_cast<std::int32_t>(rows)});
+}
+
+Tensor Executor::hidden_state(std::uint32_t rows) const {
+    if (rows == 0 || rows > impl_->hidden_rows_captured) {
+        throw std::invalid_argument("muse_glimmer hidden_state: rows not captured by the last forward");
+    }
+    return Tensor(impl_->hidden_bf16.p, DType::BF16,
+                  {impl_->hidden, static_cast<std::int32_t>(rows)});
 }
 
 cudaStream_t Executor::head_stream() const noexcept { return impl_->stream; }

@@ -2225,6 +2225,50 @@ std::vector<float> Engine::score_tokens(std::vector<TokenId> tokens, std::uint32
     return result;
 }
 
+std::vector<float> Engine::embed_tokens(std::vector<TokenId> token_ids) {
+    if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
+    if (token_ids.empty() || token_ids.size() > impl_->options.max_context) {
+        throw std::invalid_argument("embed_tokens token count must be in [1,max_context]");
+    }
+    PreparedPrompt prompt = prepare_tokens(std::move(token_ids), false);
+    impl_->note_use();
+    const std::shared_ptr<void> clock_floor = impl_->clock_floor.hold();
+    return std::visit(
+        [&](auto& core) -> std::vector<float> {
+            using CoreState = std::remove_cvref_t<decltype(core)>;
+            if constexpr (std::is_same_v<CoreState, std::unique_ptr<Impl::MuseGlimmerCore>>) {
+                return core->embed(std::move(prompt.impl_->value));
+            } else {
+                throw std::invalid_argument("embeddings are supported only for Muse Glimmer in this build");
+            }
+        },
+        impl_->core);
+}
+
+std::vector<float> Engine::readout_logprobs(std::vector<TokenId> prompt,
+                                            const std::vector<TokenId>& readout) {
+    if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
+    if (prompt.empty() || prompt.size() > impl_->options.max_context) {
+        throw std::invalid_argument("readout_logprobs: bad prompt length");
+    }
+    if (readout.empty() || readout.size() > kMaximumReadoutTokens) {
+        throw std::invalid_argument("readout_logprobs: bad readout size");
+    }
+    PreparedPrompt p = prepare_tokens(std::move(prompt), false);
+    impl_->note_use();
+    const std::shared_ptr<void> clock_floor = impl_->clock_floor.hold();
+    return std::visit(
+        [&](auto& core) -> std::vector<float> {
+            using CoreState = std::remove_cvref_t<decltype(core)>;
+            if constexpr (std::is_same_v<CoreState, std::unique_ptr<Impl::MuseGlimmerCore>>) {
+                return core->readout_logprobs(std::move(p.impl_->value), readout);
+            } else {
+                throw std::invalid_argument("readout_logprobs (logit path) supported only for Muse Glimmer");
+            }
+        },
+        impl_->core);
+}
+
 std::uint32_t Engine::count_tokens(PromptInput input, const PreparationControl& control) const {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
     return impl_->frontend().count_tokens(std::move(input), control);

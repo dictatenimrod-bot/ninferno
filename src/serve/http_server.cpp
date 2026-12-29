@@ -778,6 +778,9 @@ void HttpServer::register_routes() {
     register_post("/detokenize", [this](const httplib::Request& req, httplib::Response& res) {
         handle_detokenize(req, res);
     });
+    register_post(api_route_pattern("/embeddings"), [this](const httplib::Request& req, httplib::Response& res) {
+        handle_embeddings(req, res);
+    });
     register_post("/apply-template", [this](const httplib::Request& req, httplib::Response& res) {
         handle_apply_template(req, res);
     });
@@ -1872,4 +1875,73 @@ HttpServer::~HttpServer() {
     stop_stats_reporter();
 }
 
+
+void HttpServer::handle_embeddings(const httplib::Request& req, httplib::Response& res) {
+    try {
+        const RequestJson body = parse_json_body(req);
+        const std::string requested = body.contains("model") && body["model"].is_string() ? body["model"].get<std::string>() : std::string();
+        ModelRegistry::Lease lease = lease_model(requested, req, nullptr);
+        if (!body.contains("input")) {
+            ApiError e; e.status=400; e.param="input"; e.message="input is required"; throw ApiException(std::move(e));
+        }
+        std::vector<std::string> inputs;
+        if (body["input"].is_string()) {
+            inputs.push_back(body["input"].get<std::string>());
+        } else if (body["input"].is_array()) {
+            for (const auto& v : body["input"]) {
+                if (v.is_string()) inputs.push_back(v.get<std::string>());
+                else if (v.is_array()) {
+                    std::string text;
+                    for (const auto& t : v) {
+                        if (!t.is_number_integer()) { ApiError e; e.status=400; e.param="input"; e.message="input token ids must be integers"; throw ApiException(std::move(e)); }
+                        text += lease.service().token_bytes(static_cast<ninfer::TokenId>(t.get<int>()));
+                    }
+                    inputs.push_back(std::move(text));
+                } else {
+                    ApiError e; e.status=400; e.param="input"; e.message="input must be string, array of strings, or token arrays"; throw ApiException(std::move(e));
+                }
+            }
+        } else {
+            ApiError e; e.status=400; e.param="input"; e.message="input must be string or array"; throw ApiException(std::move(e));
+        }
+        if (inputs.empty()) { ApiError e; e.status=400; e.param="input"; e.message="input must not be empty"; throw ApiException(std::move(e)); }
+
+        nlohmann::ordered_json data = nlohmann::ordered_json::array();
+        std::size_t prompt_tokens = 0;
+        for (std::size_t i = 0; i < inputs.size(); ++i) {
+            if (client_disconnected(req)) {
+                ApiError e; e.status=499; e.type="request_cancelled"; e.code="client_disconnected"; e.message="client disconnected"; throw ApiException(std::move(e));
+            }
+            std::vector<ninfer::TokenId> ids = lease.service().tokenize(inputs[i], false);
+            if (ids.empty()) {
+                ApiError e; e.status=400; e.param="input"; e.message="input produced no tokens"; throw ApiException(std::move(e));
+            }
+            prompt_tokens += ids.size();
+            std::vector<float> emb = const_cast<ninfer::Engine&>(lease.service().engine()).embed_tokens(std::move(ids));
+            double ss = 0.0;
+            for (float v : emb) ss += double(v) * double(v);
+            const float inv = ss > 0.0 ? float(1.0 / std::sqrt(ss)) : 1.0f;
+            for (float& v : emb) v *= inv;
+            nlohmann::ordered_json item;
+            item["object"] = "embedding";
+            item["index"] = i;
+            item["embedding"] = emb;
+            data.push_back(std::move(item));
+        }
+        nlohmann::ordered_json out;
+        out["object"] = "list";
+        out["data"] = std::move(data);
+        out["model"] = requested.empty() ? "model" : requested;
+        out["usage"] = {{"prompt_tokens", prompt_tokens}, {"total_tokens", prompt_tokens}};
+        res.set_content(out.dump(), kJsonType);
+    } catch (const ApiException& e) {
+        write_openai_error(res, e.error());
+    } catch (const ninfer::RequestError& e) {
+        write_openai_error(res, request_error_to_api_error(e));
+    } catch (const std::invalid_argument& e) {
+        ApiError err; err.status=400; err.message=e.what(); write_openai_error(res, err);
+    } catch (const std::exception& e) {
+        ApiError err; err.status=500; err.type="server_error"; err.message=e.what(); write_openai_error(res, err);
+    }
+}
 } // namespace ninfer::serve

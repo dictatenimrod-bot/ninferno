@@ -233,9 +233,14 @@ public:
         return engine_->token_bytes(token);
     }
 
+    [[nodiscard]] const ninfer::Engine& engine() const { return *engine_; }
+
     // The prompt a chat request renders to, as text (/apply-template); generation does not run.
     [[nodiscard]] std::string render_prompt(const GenerationRequest& request,
                                             std::function<bool()> is_cancelled) const;
+
+    // Token ids the model would see for this request's prompt (chat template applied), no generation.
+    [[nodiscard]] std::vector<ninfer::TokenId> prompt_token_ids(const GenerationRequest& request) const;
 
     // Model residency (--model-suspend).
     ninfer::ResidencyStatus suspend(std::optional<bool> auto_resume) {

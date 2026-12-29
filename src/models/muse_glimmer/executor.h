@@ -235,6 +235,9 @@ public:
     void decode(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> tokens);
     // BF16 [vocab, rows], ready on head_stream().
     [[nodiscard]] Tensor logits(std::uint32_t rows) const;
+    // Final-normed hidden of the last `rows` of the previous simple forward(logit_rows>=rows):
+    // BF16 [hidden, rows], replicated across ranks, ready on head_stream(). For embeddings.
+    [[nodiscard]] Tensor hidden_state(std::uint32_t rows) const;
 
     [[nodiscard]] std::uint32_t draft_tokens() const noexcept;
     [[nodiscard]] std::uint32_t verify_tokens() const noexcept;
