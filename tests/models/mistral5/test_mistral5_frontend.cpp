@@ -1176,11 +1176,149 @@ void test_least_image_tokens() {
     }
 }
 
+// Vibe (NemoChonk) template: same tekken-v15 token markers as mistral5.jinja, but injects a
+// Mistral Vibe operating contract into [SYSTEM_PROMPT] and has no preserve_thinking / tool-result
+// reordering / response_format-schema logic. Source: jackjusko/NemoChonk-Nano-95B-Vibe-Chat-Template,
+// vendored as tools/chat_templates/mistral5-vibe.jinja.
+void test_vibe_template() {
+    const std::string vibe = read_source("tools/chat_templates/mistral5-vibe.jinja");
+    const auto chat = fi::CompiledChatTemplate::resolve(vibe);
+    auto render = [&](std::vector<fi::ChatMessage> messages, fi::ChatRenderOptions options = {}) {
+        options.tool_call_syntax = fi::ToolCallSyntax::Mistral5;
+        return chat.render(messages, options).text;
+    };
+
+    // (a) system + user: Vibe contract appended after system text, settings present.
+    {
+        std::vector<fi::ChatMessage> messages{
+            {.role = ninfer::ChatRole::System, .parts = {fi::ChatPart::text_part("S")}},
+            {.role = ninfer::ChatRole::User, .parts = {fi::ChatPart::text_part("U")}}};
+        const auto text = render(messages);
+        expect(text.find("<s>") == 0, "vibe: starts with bos");
+        expect(text.find("[SYSTEM_PROMPT]S") != std::string::npos, "vibe: system text kept");
+        expect(text.find("Mistral 5 Nano / Flash operating contract (Vibe-derived harness guidance)")
+                   != std::string::npos,
+               "vibe: operating contract injected");
+        expect(text.find("[/SYSTEM_PROMPT]") != std::string::npos, "vibe: system closed");
+        expect(text.find(R"([MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS])")
+                   != std::string::npos,
+               "vibe: default high reasoning in model settings");
+        expect(text.find("[INST]U[/INST]") != std::string::npos, "vibe: user turn rendered");
+        // system + contract in the same [SYSTEM_PROMPT] block.
+        const auto sys_open = text.find("[SYSTEM_PROMPT]");
+        const auto sys_close = text.find("[/SYSTEM_PROMPT]");
+        const auto contract = text.find("Vibe-derived harness guidance");
+        if (!(sys_open != std::string::npos && contract != std::string::npos &&
+                   sys_close != std::string::npos && sys_open < contract && contract < sys_close)) {
+            std::cerr << "DEBUG sys_open="<<sys_open<<" contract="<<contract<<" sys_close="<<sys_close<<"\n";
+            std::cerr << "DEBUG TEXT:\n"<<text.substr(0,800)<<"\n---\n";
+        }
+        expect(sys_open != std::string::npos && contract != std::string::npos &&
+                   sys_close != std::string::npos && sys_open < contract && contract < sys_close,
+               "vibe: contract inside system block");
+    }
+
+    // (b) multi-turn with reasoning_content: preserved as [THINK]...[/THINK].
+    {
+        std::vector<fi::ChatMessage> messages{
+            {.role = ninfer::ChatRole::User, .parts = {fi::ChatPart::text_part("Q1")}},
+            {.role = ninfer::ChatRole::Assistant,
+             .parts = {fi::ChatPart::text_part("A1")},
+             .reasoning_content = "old plan"},
+            {.role = ninfer::ChatRole::User, .parts = {fi::ChatPart::text_part("Q2")}}};
+        const auto text = render(messages);
+        expect(text.find("[THINK]old plan[/THINK]") != std::string::npos,
+               "vibe: prior reasoning preserved as THINK block");
+        expect(text.find("A1</s>") != std::string::npos, "vibe: assistant turn closed");
+        expect(text.find("[INST]Q2[/INST]") != std::string::npos, "vibe: second user turn");
+    }
+
+    // (c) tool_calls + tool result: [TOOL_CALLS]name[ARGS]json and [TOOL_RESULTS]...[/TOOL_RESULTS].
+    {
+        std::vector<fi::ChatMessage> messages{
+            {.role = ninfer::ChatRole::User, .parts = {fi::ChatPart::text_part("weather?")}},
+            {.role = ninfer::ChatRole::Assistant,
+             .parts = {},
+             .tool_calls = {{.id = "c1", .name = "get_weather", .arguments_json = "{\"city\":\"Oslo\"}"}}}};
+        fi::ChatMessage tool{.role = ninfer::ChatRole::Tool,
+                             .parts = {fi::ChatPart::text_part("{\"temp\":1}")},
+                             .tool_call_id = "c1"};
+        messages.push_back(std::move(tool));
+        fi::ChatRenderOptions options;
+        options.tool_call_syntax = fi::ToolCallSyntax::Mistral5;
+        options.tool_jsons = {
+            R"({"type":"function","function":{"name":"get_weather","description":"Get weather","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}})"};
+        const auto text = chat.render(messages, options).text;
+        expect(text.find("[AVAILABLE_TOOLS][") != std::string::npos, "vibe: tools declared");
+        expect(text.find("\"name\": \"get_weather\"") != std::string::npos ||
+                   text.find("\"name\":\"get_weather\"") != std::string::npos,
+               "vibe: tool name in available tools");
+        const bool tool_ok = text.find("[TOOL_CALLS]get_weather[ARGS]{\"city\":\"Oslo\"}") != std::string::npos ||
+                             text.find("[TOOL_CALLS]get_weather[ARGS]{\"city\": \"Oslo\"}") != std::string::npos;
+        if (!tool_ok) {
+            auto p=text.find("[TOOL_CALLS]");
+            std::cerr<<"DEBUG TOOL SNIP: "<<(p==std::string::npos?std::string("NONE"):text.substr(p,160))<<"\n";
+        }
+        expect(tool_ok, "vibe: tool call rendered");
+        expect(text.find("[TOOL_RESULTS]{\"temp\":1}[/TOOL_RESULTS]") != std::string::npos,
+               "vibe: tool result rendered");
+        // tool result follows the assistant call turn.
+        const auto call_pos = text.find("[TOOL_CALLS]get_weather[ARGS]");
+        const auto res_pos = text.find("[TOOL_RESULTS]");
+        expect(call_pos != std::string::npos && res_pos != std::string::npos && call_pos < res_pos,
+               "vibe: tool result after call");
+    }
+
+    // (d) reasoning_effort low/max reflected in [MODEL_SETTINGS].
+    {
+        std::vector<fi::ChatMessage> messages{
+            {.role = ninfer::ChatRole::User, .parts = {fi::ChatPart::text_part("hi")}}};
+        fi::ChatRenderOptions low;
+        low.tool_call_syntax = fi::ToolCallSyntax::Mistral5;
+        low.reasoning_effort = ninfer::ReasoningEffort::Low;
+        const auto low_text = chat.render(messages, low).text;
+        expect(low_text.find(R"("reasoning_effort": "low")") != std::string::npos,
+               "vibe: low effort in model settings");
+        fi::ChatRenderOptions max;
+        max.tool_call_syntax = fi::ToolCallSyntax::Mistral5;
+        max.reasoning_effort = ninfer::ReasoningEffort::Max;
+        const auto max_text = chat.render(messages, max).text;
+        expect(max_text.find(R"("reasoning_effort": "max")") != std::string::npos,
+               "vibe: max effort in model settings");
+        // enable_thinking false -> low
+        fi::ChatRenderOptions off;
+        off.tool_call_syntax = fi::ToolCallSyntax::Mistral5;
+        off.enable_thinking = false;
+        const auto off_text = chat.render(messages, off).text;
+        expect(off_text.find(R"("reasoning_effort": "low")") != std::string::npos,
+               "vibe: enable_thinking=false maps to low");
+    }
+
+    // No-system case: contract becomes the system prompt.
+    {
+        std::vector<fi::ChatMessage> messages{
+            {.role = ninfer::ChatRole::User, .parts = {fi::ChatPart::text_part("hi")}}};
+        const auto text = render(messages);
+        expect(text.find("[SYSTEM_PROMPT]") != std::string::npos, "vibe: system prompt emitted");
+        if (text.find("Vibe-derived harness guidance") == std::string::npos) {
+            std::cerr<<"DEBUG NOSYS: "<<text.substr(0,500)<<"\n";
+        }
+        expect(text.find("Vibe-derived harness guidance") != std::string::npos,
+               "vibe: contract used as system when no system message");
+        // contract should be right after [SYSTEM_PROMPT] (no user system text before it)
+        const auto pos = text.find("[SYSTEM_PROMPT]");
+        const auto contract = text.find("## Mistral 5 Nano / Flash operating contract");
+        expect(pos != std::string::npos && contract != std::string::npos && contract - pos < 40,
+               "vibe: contract is the system content when no system msg");
+    }
+}
+
 } // namespace
 
 int main() {
     try {
         test_prompt();
+        test_vibe_template();
         test_image_cache_boundary();
         test_least_image_tokens();
         test_decoder();
