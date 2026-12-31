@@ -54,7 +54,7 @@ from tools.artifact.formats import GGUF_FORMATS_BY_TYPE, GGUF_P5_1, GGUF_T3_2
 
 from .methods import cast_direct, grouped_absmax, import_encoded
 from .official_recipes import Q4, Q5, Q6, Q8
-from .sources.gguf import TYPE_BF16, TYPE_F16, TYPE_F32, TYPE_PTQ1_0, GGUFFile, decode_ptq1_0
+from .sources.gguf import TYPE_BF16, TYPE_F16, TYPE_F32, TYPE_PTQ1_0, TYPE_TQ1_G, GGUFFile, decode_ptq1_0
 from .sources.logical import EncodedRows, LogicalSource, array_source
 from .ternary import (
     ATTENTION_HEAD_DIM,
